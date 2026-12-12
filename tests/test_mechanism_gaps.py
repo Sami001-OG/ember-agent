@@ -82,7 +82,8 @@ class MechanismTests(unittest.TestCase):
     def test_interrupt_during_tool_kills_the_child_process_group(self) -> None:
         pidfile = self.root / "child.pid"
         script = ("import os, sys, time\n"
-                  "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                  "with open(sys.argv[1] + '.tmp', 'w') as f: f.write(str(os.getpid()))\n"
+                  "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
                   "time.sleep(30)\n")
         real_sleep = time.sleep
         state = {"interrupted": False}
