@@ -99,7 +99,7 @@ COMMANDS = [
 ]
 
 COMMAND_HELP = [
-    ("/help", "Show this help"),
+    ("/help [query|keys]", "Search commands or show keyboard shortcuts"),
     ("/status", "Model, session, steps and token usage"),
     ("/model [query]", "Switch model (fuzzy; favorite subcommand)"),
     ("/mode [auto|hybrid|approval]", "Change the permission mode"),

@@ -44,6 +44,26 @@ class CacheAlignmentTests(unittest.TestCase):
         agent.llm = agent.context.llm = llm
         return agent, llm
 
+    def test_portable_prefix_keeps_project_rules_and_relocates_only_path(self) -> None:
+        for model in ("openai/offline", "anthropic/offline", "nim/offline",
+                      "gemini/offline", "deepseek/offline", "custom-test/offline"):
+            with self.subTest(model=model):
+                agent = Agent(replace(self.config, model=model, api_key="fixture",
+                                      fallback_models=["anthropic/alternate"]))
+                self.addCleanup(agent.close)
+                rules = self.root / "AGENTS.md"
+                rules.write_text("Use formatter A.", encoding="utf-8")
+                first = agent._system_prompt("Inspect this project")
+                rules.write_text("Use formatter B.", encoding="utf-8")
+                second = agent._system_prompt("Inspect this project")
+                self.assertEqual(first.split("Use formatter A.")[0],
+                                 second.split("Use formatter B.")[0])
+                self.assertLess(first.index("Autonomy mode:"), first.index("Use formatter A."))
+                self.assertNotIn(str(self.root), first)
+                agent.config.prompt_cache = False
+                self.assertIn(str(self.root), agent._system_prompt("Inspect this project"))
+                self.assertFalse(agent.llm.retain_final_tools())
+
     def test_guided_snapshots_replay_without_changing_prompt_authority(self) -> None:
         (self.root / "SPEC.md").write_text("Implement `answer()`.\n", encoding="utf-8")
         (self.root / "AGENTS.md").write_text("Use the project formatter.\n", encoding="utf-8")

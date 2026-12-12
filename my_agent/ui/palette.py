@@ -66,7 +66,7 @@ class CommandPaletteScreen(ModalScreen[str]):
     def compose(self):
         with Vertical(id="palette"):
             yield Static("◆  COMMAND PALETTE", id="palette-title", markup=False)
-            yield Input(placeholder="Type a command…", id="palette-filter", compact=True)
+            yield Input(placeholder="Search commands or descriptions…", id="palette-filter", compact=True)
             yield VerticalScroll(id="palette-list")
             yield Static("↑↓ select · enter run · esc close", id="palette-hint")
 
@@ -79,9 +79,16 @@ class CommandPaletteScreen(ModalScreen[str]):
         entries = list(COMMAND_HELP) + self.extra
         self.rows = [(cmd, desc) for cmd, desc in entries
                      if not needle or needle in cmd.lower() or needle in desc.lower()]
+        if needle:
+            def rank(entry):
+                name = entry[0].split()[0].lstrip("/").lower()
+                return (name != needle, not name.startswith(needle), needle not in name)
+            self.rows.sort(key=rank)
         self.selected = max(0, min(self.selected, max(0, len(self.rows) - 1)))
         view = self.query_one("#palette-list", VerticalScroll)
         view.remove_children()
+        if not self.rows:
+            view.mount(Static("No matches. Try a shorter search.", markup=False))
         for index, (cmd, desc) in enumerate(self.rows):
             row = Static(_picker_label(cmd, desc), classes="palette-row", markup=False)
             if index == self.selected:
@@ -89,8 +96,10 @@ class CommandPaletteScreen(ModalScreen[str]):
             view.mount(row)
         if self.selected < len(view.children):
             view.scroll_to_widget(view.children[self.selected], animate=False)
-        self.query_one("#palette-hint", Static).update(
-            f"{len(self.rows)} matches  ·  ↑↓ select · enter run · esc close")
+        hint = "↑↓ select · enter run · esc close" if self.rows else "esc close"
+        if self.app.size.width < 52:
+            hint = "↑↓ · Enter · Esc" if self.rows else "Esc close"
+        self.query_one("#palette-hint", Static).update(f"{len(self.rows)}  ·  {hint}")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -109,7 +118,7 @@ class CommandPaletteScreen(ModalScreen[str]):
 
     def action_choose(self) -> None:
         if self.rows:
-            self.dismiss(self.rows[self.selected][0])
+            self.dismiss(self.rows[self.selected][0].split()[0])
 
     def action_cancel(self) -> None:
         self.dismiss("")

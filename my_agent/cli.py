@@ -447,16 +447,16 @@ def models(refresh: bool = typer.Option(False, "--refresh", "-r",
         ("source", {"style": DIM}),
         ("freshness", {"style": DIM}),
         ("auth", {"style": DIM}),
-        title=f"models · {len(choices)} selectable · ./ember run -m <query>",
+        title=f"models · {len(choices)} selectable · ember run -m <query>",
     )
     for choice in choices:
         state = "current" if choice.current else ("favorite" if choice.favorite else "")
         auth = ("ready" if choice.key_set or choice.provider in LOCAL_PROVIDERS
-                else "no key · ./ember connect")
+                else "no key · ember connect")
         table.add_row(choice.provider, choice.name, state, choice.source,
                       "stale" if choice.stale else "fresh", auth)
     console.print(table)
-    _notice("Connect a provider with ./ember connect to discover more models", DIM)
+    _notice("Connect a provider with ember connect to discover more models", DIM)
 
 
 @app.command("connect")
@@ -486,7 +486,7 @@ def connect_cmd(provider: str = typer.Argument("", help="Provider id, e.g. nim")
                           "connected" if connected else "not connected",
                           spec.env or "—")
         console.print(table)
-        _notice("./ember connect <provider>")
+        _notice("ember connect <provider>")
         return
     if provider.lower() == "custom":
         from .auth import AuthStore as _Auth
@@ -526,7 +526,7 @@ def connect_cmd(provider: str = typer.Argument("", help="Provider id, e.g. nim")
 
             _Models(cfg).set_models(name, found)
             _notice("models: " + ", ".join(found[:10]))
-            _notice(f"try: ./ember run -m {name}/{found[0]} '<goal>'")
+            _notice(f"try: ember chat -m {name}/{found[0]}")
         return
     spec = next((item for item in specs
                  if item.id == provider or item.name.lower() == provider.lower()),
@@ -535,7 +535,7 @@ def connect_cmd(provider: str = typer.Argument("", help="Provider id, e.g. nim")
         _error(f"unknown provider: {provider}")
         raise typer.Exit(code=2)
     if spec.custom:
-        _notice("custom endpoints are managed with ./ember custom-model", WARNING)
+        _notice("custom endpoints are managed with ember custom-model", WARNING)
         return
     if spec.id in LOCAL_PROVIDERS:
         from .models import ModelCatalog
@@ -568,7 +568,6 @@ def connect_cmd(provider: str = typer.Argument("", help="Provider id, e.g. nim")
     except Exception as exc:  # noqa: BLE001
         _notice(f"{spec.name}: saved; could not verify ({type(exc).__name__})", WARNING)
     auth.set(spec.id, key)
-    os.environ[spec.env] = key if spec.env else ""
     if models:
         from .models import ModelCatalog as _Models
 
@@ -576,7 +575,7 @@ def connect_cmd(provider: str = typer.Argument("", help="Provider id, e.g. nim")
     _notice(f"connected {spec.name}" + (f" · {len(models)} models" if models else ""),
             SUCCESS)
     if models:
-        _notice(f"try: ./ember run -m {spec.id}/{models[0]} '<goal>'")
+        _notice(f"try: ember chat -m {spec.id}/{models[0]}")
 
 
 @app.command("disconnect")
@@ -611,7 +610,7 @@ def sessions(
         _notice(f"pruned {report['removed']} session(s); {report['kept']} kept", SUCCESS)
     rows = Session.list(cfg.session_dir)
     if not rows:
-        _notice("no sessions yet — start one with ./run.sh")
+        _notice("no sessions yet — start one with ember")
         return
     table = _table(
         ("session", {"style": f"bold {ACCENT}", "no_wrap": True}),
@@ -638,7 +637,7 @@ def memory(
     store = Memory(cfg.memory_file)
     if action == "add":
         if not text.strip():
-            _error("usage: ./run.sh memory add \"a fact to remember\"")
+            _error("usage: ember memory add \"a fact to remember\"")
             return
         item_id = store.add(text.strip())
         _notice(f"remembered · {item_id}", SUCCESS)
