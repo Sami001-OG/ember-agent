@@ -1,0 +1,3052 @@
+"""Ember's terminal UI: a compact status line, transcript, and composer."""
+
+
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+import difflib
+import json
+import os
+import threading
+import time
+from dataclasses import replace
+from typing import Any, Callable
+
+from rich import box
+from rich.cells import cell_len, set_cell_size
+from rich.table import Table
+from rich.text import Text
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+from textual.widget import Widget
+from textual.widgets import Button, Input, Static
+
+from .config import Config, load_config
+from .context import ContextManager
+from .graph import Agent, _progress_note
+from .efforts import levels_for
+from .llm import LLM, effort_support, sanitize_effort
+from .auth import AuthStore
+from .memory import Memory
+from .models import ModelCatalog, model_label, probe_models, provider_label, provider_specs
+from .policy import PolicyGate
+from .pricing import cost_breakdown
+from .safety import is_control, is_sensitive, scrub
+from .session import Session
+from .turn_presentation import completion_claim
+
+# --------------------------------------------------------------------------- #
+# Shared UI components
+# --------------------------------------------------------------------------- #
+
+from .ui.approval import ApprovalReviewScreen, PermissionBar
+from .ui.effort import EffortBar
+from .ui.branding import FIRE_PULSE, LANDING_WIDTH, landing_hero, run_flame
+from .custom_commands import load_custom_commands
+from .ui.commands import COMMAND_REGISTRY, HANDLERS
+from .ui.events import HANDLERS as EVENT_HANDLERS
+from .ui.widgets import (ActivityGroup, AnswerBlock, Composer, ProgressRow,
+                         ThoughtRow, ToolCard, UserMessage, WaitRow,
+                         activity_category)
+from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
+                         SessionDialogScreen)
+from .ui.theme import (
+    ACCENT, DETAIL_KEYS, DIM, ERROR, FAINT, SUCCESS,
+    TEXT, THEME, THEME_LIGHT, TITLES, WARNING, _one_line, _plural,
+)
+
+# --------------------------------------------------------------------------- #
+# Main application
+# --------------------------------------------------------------------------- #
+
+
+class BoundedList(list):
+    """A list that keeps the newest items within count and byte budgets."""
+
+    def __init__(self, limit: int, items=None, max_chars: int = 0) -> None:
+        super().__init__()
+        self.limit = max(1, int(limit))
+        self.max_chars = max(0, int(max_chars))
+        self._chars = 0
+        for item in items or []:
+            self.append(item)
+
+    def _size(self, item) -> int:
+        return len(item) if isinstance(item, str) else len(str(item))
+
+    def append(self, item) -> None:
+        super().append(item)
+        self._chars += self._size(item)
+        while len(self) > self.limit:
+            self._chars -= self._size(self.pop(0))
+        while self.max_chars and self._chars > self.max_chars and len(self) > 1:
+            self._chars -= self._size(self.pop(0))
+
+    def clear(self) -> None:
+        super().clear()
+        self._chars = 0
+
+
+class MessagesView(VerticalScroll):
+    """Transcript viewport that follows output only while the user is at the end.
+
+    Content growth changes ``max_scroll_y`` without changing ``scroll_y``. If we
+    asked "is the viewport at the bottom?" after every streamed delta, a reader
+    who was following the output would suddenly look like they had scrolled
+    away. Keep a flag that changes only when ``scroll_y`` itself changes.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.following = True
+        self.new_entries = 0
+        super().__init__(*args, **kwargs)
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self.following = new_value >= self.max_scroll_y
+
+    def follow_end(self) -> None:
+        self.following = True
+        self.new_entries = 0
+        self.scroll_end(animate=False)
+
+
+class AgentApp(App[None]):
+    WAIT_NOTICE_SECONDS = 15
+
+    CSS = """
+    Screen {
+        layout: vertical;
+        background: $background;
+        color: $foreground;
+    }
+
+    /* ------------------------------------------------------ safety banner */
+    #banner-band { width: 1fr; height: auto; align-horizontal: center; }
+    #plan-banner {
+        height: auto;
+        width: 1fr;
+        max-width: 88;
+        padding: 0 3;
+        background: $selection;
+        color: $warning;
+        display: none;
+    }
+
+    /* -------------------------------------------------------- transcript */
+    #workspace, #workspace-main { height: 1fr; }
+    #workspace-main { width: 1fr; align-horizontal: center; }
+    #messages {
+        width: 1fr;
+        height: 1fr;
+        padding: 1 2;
+        align-horizontal: center;
+        scrollbar-visibility: hidden;
+        scrollbar-size-vertical: 0;
+    }
+    AgentApp.narrow #messages { padding: 1; }
+    #messages > * { width: 1fr; max-width: 88; }
+    #messages > .user, #messages > .table { margin: 1 0; }
+
+    .user {
+        height: auto;
+        padding: 1;
+        background: $user-fill;
+    }
+    AgentApp.short .user { padding: 0 1; }
+    .user-chevron { width: 2; height: 1; color: $prompt-accent; text-style: bold; }
+    .user-text {
+        width: 1fr;
+        height: auto;
+        color: $foreground;
+    }
+
+    .toggle {
+        width: 2;
+        height: auto;
+        color: $secondary-text;
+        text-align: center;
+        text-style: bold;
+    }
+    .toggle:hover { color: $primary; }
+    .thought-row {
+        height: auto;
+        margin: 0;
+        padding: 0 1;
+        background: transparent;
+    }
+    .thought-row > .thought-prefix {
+        width: 2;
+        height: auto;
+        color: $accent2;
+    }
+    .thought-row > .thought-text {
+        width: 1fr;
+        height: auto;
+        color: $text-muted;
+        text-style: none;
+    }
+    .progress-row {
+        height: auto;
+        margin-top: 1;
+        padding: 0 1;
+    }
+    .progress-row > .progress-spark {
+        width: 2;
+        height: 1;
+        color: $primary;
+    }
+    .progress-row > .progress-text {
+        width: 1fr;
+        height: auto;
+        color: $progress-ink;
+    }
+    .wait-row {
+        height: auto;
+        padding: 0 3;
+    }
+    .wait-row > .wait-text {
+        width: 1fr;
+        height: auto;
+        color: $text-muted;
+    }
+    .tool {
+        height: auto;
+        margin: 0;
+        padding: 0 1;
+        background: transparent;
+    }
+    .tool-head-row { height: 1; }
+    .tool-head {
+        width: 1fr;
+        height: 1;
+        color: $secondary-text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    .tool-state { width: auto; height: 1; margin-left: 1; color: $muted; }
+    .tool.running .tool-state { color: $primary; }
+    .tool.ok .tool-state { color: $success; }
+    .tool.error .tool-state { color: $error; }
+    .tool-output-row { display: none; height: auto; margin-left: 1; }
+    .tool.expanded .tool-output-row { display: block; }
+    .tool-output-row > .tool-gutter {
+        width: 2;
+        height: auto;
+        color: $text-muted;
+    }
+    .tool-output-row > .tool-output {
+        width: 1fr;
+        height: auto;
+        color: $secondary-text;
+        padding: 0 1;
+    }
+    .system { height: auto; padding: 0 2; color: $secondary-text; }
+    #messages > .error { height: auto; padding: 0 2; color: $error; }
+    .table {
+        height: auto;
+        padding: 0 1;
+        background: $surface2;
+        border: round $border2;
+    }
+    .answer-row {
+        height: auto;
+        margin: 1 0;
+        padding: 0 3;
+    }
+    AgentApp.short .answer-row { margin: 1 0 0 0; }
+    .answer-row > Markdown {
+        width: 1fr;
+        height: auto;
+        padding: 0;
+        margin: 0;
+        background: transparent;
+    }
+    .answer MarkdownHeader {
+        content-align: left middle;
+        color: $foreground;
+        background: transparent;
+        text-style: bold;
+        margin: 1 0 0 0;
+    }
+    .answer MarkdownH1 { color: $heading; }
+    .answer MarkdownH2 { color: $primary; }
+    .answer MarkdownFence {
+        background: $surface3;
+        color: $foreground;
+        margin: 0 0 1 0;
+    }
+    .answer MarkdownFence > Label { padding: 0; }
+    .answer MarkdownBlock > .code_inline {
+        background: $surface3;
+        color: $foreground;
+    }
+    .answer-row > .stream {
+        width: 1fr;
+        height: auto;
+        color: $foreground;
+    }
+
+    /* --------------------------------------------------------- suggestions */
+    #jump {
+        height: 1;
+        padding: 0 1;
+        width: 1fr;
+        max-width: 88;
+        display: none;
+        color: $warning;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+        text-align: right;
+        text-style: bold;
+    }
+    .search-hit { background: $selection; outline: $warning; }
+    #suggestions {
+        display: none;
+        height: auto;
+        max-height: 8;
+        margin: 0 2;
+        padding: 0 1;
+        background: $surface3;
+        scrollbar-size-vertical: 1;
+    }
+    AgentApp.short #suggestions { max-height: 3; }
+    #suggestions.visible { display: block; }
+    #suggestions .suggestion-row {
+        height: 1;
+        padding: 0 1;
+        color: $muted;
+    }
+    #suggestions .suggestion-row.selected {
+        background: $selection;
+        color: $foreground;
+        text-style: bold;
+    }
+
+    /* ----------------------------------------------------------- composer */
+    #run-indicator {
+        display: none;
+        height: 1;
+        width: 1fr;
+        padding: 0 3;
+        color: $secondary-text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #composer {
+        height: auto;
+        width: 1fr;
+        padding: 1 3;
+        background: $prompt-fill;
+    }
+    #composer:focus-within { background: $surface3; }
+    AgentApp.short #composer { padding: 0 3; }
+    AgentApp.short #prompt { max-height: 3; }
+    #prompt {
+        width: 1fr;
+        height: auto;
+        max-height: 5;
+        border: none;
+        background: transparent;
+        padding: 0;
+    }
+    #prompt:focus {
+        border: none;
+        background: transparent;
+        background-tint: transparent;
+    }
+    #prompt .text-area--placeholder { color: $secondary-text; }
+    #prompt .text-area--cursor-line { background: transparent; }
+
+    /* ----------------------------------------------------------- landing */
+    #input-dock {
+        height: auto;
+        width: 1fr;
+        align-horizontal: center;
+        padding: 0 2 1 2;
+    }
+    AgentApp.narrow #input-dock { padding: 0 1 1 1; }
+    #input-area { height: auto; width: 1fr; max-width: 88; align-horizontal: center; }
+    #footer {
+        width: 1fr;
+        height: auto;
+        padding: 0 3;
+        color: $secondary-text;
+    }
+    AgentApp.hide-footer #footer { display: none; }
+    #input-area #suggestions { width: 1fr; margin: 0; }
+    #hero-band {
+        display: none;
+        width: 1fr;
+        height: auto;
+        margin-bottom: 1;
+        align-horizontal: center;
+    }
+    #landing-hero {
+        width: auto;
+        height: auto;
+        max-width: 100%;
+    }
+    #landing-tagline, #landing-workspace {
+        display: none;
+        width: 1fr;
+        height: 1;
+        color: $secondary-text;
+        text-align: center;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #landing-workspace { margin-bottom: 1; }
+    #landing-actions {
+        display: none;
+        width: 1fr;
+        height: 1;
+        align-horizontal: center;
+        margin-top: 1;
+    }
+    #landing-actions Button {
+        color: $foreground;
+        background: $surface2;
+        width: auto;
+        min-width: 1;
+        height: 1;
+        border: none;
+        padding: 0 1;
+        margin: 0 1;
+    }
+    #landing-actions Button:hover, #landing-actions Button:focus {
+        background: $selection;
+        color: $primary;
+    }
+    #landing-detail {
+        display: none;
+        width: 1fr;
+        height: auto;
+        padding: 0 3;
+        color: $secondary-text;
+        text-align: center;
+    }
+    AgentApp.landing #landing-tagline,
+    AgentApp.landing #landing-workspace { display: block; }
+    AgentApp.landing.short #landing-tagline,
+    AgentApp.landing.short #landing-workspace,
+    AgentApp.landing.suggesting #landing-tagline,
+    AgentApp.landing.suggesting #landing-workspace { display: none; }
+    AgentApp.landing #suggestions { max-height: 4; }
+    AgentApp.landing.short #suggestions { max-height: 3; }
+    AgentApp.landing #landing-actions,
+    AgentApp.landing #landing-detail.has-notice { display: block; }
+    AgentApp.landing.suggesting #landing-actions,
+    AgentApp.landing.tiny #landing-actions,
+    AgentApp.landing.slim #landing-actions,
+    AgentApp.landing.tiny #landing-detail { display: none; }
+    AgentApp.tiny.suggesting #hero-band {
+        display: none;
+    }
+    AgentApp.landing #messages,
+    AgentApp.landing #jump {
+        display: none;
+    }
+    AgentApp.landing #input-dock { height: 1fr; align-vertical: middle; }
+    AgentApp.landing #input-area { max-width: 64; }
+    AgentApp.landing #composer { border-left: tall $prompt-accent; padding: 1 3 1 2; }
+    AgentApp.landing.short #composer { padding: 0 3 0 2; }
+    AgentApp.landing #composer:focus-within { border-left: tall $primary; }
+    AgentApp.landing #footer { text-align: center; }
+    AgentApp.landing #hero-band { display: block; }
+
+    /* ----------------------------------------------------------- activity */
+    .activity {
+        height: auto;
+        padding: 0 1;
+        background: transparent;
+    }
+    .activity-head { height: 1; }
+    .activity-toggle {
+        width: 2;
+        height: 1;
+        color: $secondary-text;
+        text-style: bold;
+    }
+    .activity-summary {
+        width: 1fr;
+        height: 1;
+        color: $secondary-text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    .activity.has-errors .activity-toggle,
+    .activity.has-errors .activity-summary { color: $error; }
+    .activity-head:hover .activity-summary { color: $foreground; text-style: underline; }
+    .activity-body {
+        display: none;
+        margin-left: 2;
+        margin-top: 1;
+        height: auto;
+    }
+    .activity.expanded .activity-body { display: block; }
+    .activity-body > * { margin-bottom: 0; }
+    .activity:focus, .tool:focus, .thought-row:focus { background: transparent; }
+    .tool:focus, .thought-row:focus { outline: $primary; }
+    .activity:focus .activity-summary { color: $foreground; text-style: underline; }
+    .activity:focus .activity-toggle { color: $foreground; text-style: bold underline; }
+    .thought-row:focus .thought-text { color: $foreground; }
+
+    /* ------------------------------------------------------------- effort */
+    #effort {
+        display: none;
+        height: auto;
+        width: 1fr;
+        max-width: 88;
+        margin: 0 2;
+        padding: 0 1;
+        border: round $border2;
+        background: $surface3;
+    }
+    #effort.visible { display: block; }
+    #effort-title { height: 1; text-style: bold; color: $primary; }
+    #effort-tabs { height: 1; }
+    .effort-tab {
+        width: auto;
+        height: 1;
+        margin-right: 1;
+        padding: 0 1;
+        color: $muted;
+    }
+    .effort-tab.selected {
+        background: $primary;
+        color: $background;
+        text-style: bold;
+    }
+    .effort-tab:hover { color: $foreground; }
+    #effort-hint { height: 1; color: $muted; }
+    AgentApp.narrow #effort { margin: 0 1; }
+
+    /* --------------------------------------------------------- permission */
+    #permission {
+        display: none;
+        height: auto;
+        width: 1fr;
+        max-width: 88;
+        max-height: 14;
+        margin: 0 2;
+        padding: 0 1;
+        border: round $warning;
+        background: $surface3;
+    }
+    #permission.visible { display: block; }
+    #permission.question { border: round $primary; }
+    #permission.question #permission-actions { display: none; }
+    #permission.question #permission-meta,
+    #permission.question #permission-target { display: none; }
+    #permission.question #permission-json { display: block; }
+    #permission-options { display: none; height: auto; }
+    #permission.question #permission-options { display: block; }
+    .permission-option { height: 1; color: $muted; }
+    .permission-option:hover, .permission-option.selected {
+        color: $foreground;
+        text-style: bold;
+    }
+    #permission-title { height: 1; color: $warning; text-style: bold; }
+    #permission-meta, #permission-target { height: 1; color: $muted; }
+    #permission-detail {
+        height: auto;
+        max-height: 6;
+        margin: 0 0 1 0;
+        padding: 0 1;
+        overflow-y: auto;
+        background: $selection;
+    }
+    #permission-actions { height: 1; }
+    .permission-action { width: auto; margin-right: 2; color: $muted; }
+    .permission-action:hover { color: $foreground; }
+    #permission-json { display: none; height: 1; }
+    #permission.editing #permission-json { display: block; }
+    #permission-hint { height: 1; color: $muted; }
+    AgentApp.short #permission-detail { max-height: 3; }
+    AgentApp.narrow #permission { margin: 0 1; }
+
+    /* ------------------------------------------------------------- sidebar */
+    #sidebar {
+        display: none;
+        width: 31;
+        height: 1fr;
+        padding: 1 2;
+        background: $surface2;
+        color: $secondary-text;
+    }
+    AgentApp.roomy #sidebar { display: block; }
+    AgentApp.short #sidebar { display: none; }
+    AgentApp.landing #sidebar { display: none; }
+    AgentApp.sidebar-off #sidebar { display: none; }
+
+    """
+
+    BINDINGS = [
+        Binding("escape", "interrupt", "Stop"),
+        Binding("pageup", "page_up", "Scroll up", show=False, priority=True),
+        Binding("pagedown", "page_down", "Scroll down", show=False, priority=True),
+        Binding("ctrl+o", "toggle_tools", "Tool output", show=False),
+        Binding("ctrl+s", "stash", "Stash prompt", show=False),
+        Binding("ctrl+tab", "tab_next", "Next session", show=False),
+        Binding("ctrl+p", "palette", "Commands", show=False, priority=True),
+        Binding("ctrl+l", "model_picker", "Model", show=False),
+        Binding("ctrl+g", "agent_picker", "Agent", show=False),
+        Binding("f7", "turn_checks", "Last turn checks", show=False),
+        Binding("f8", "verification_modal", "Verification evidence", show=False),
+        Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=False),
+        Binding("alt+up", "prompt_history(-1)", "Previous prompt", show=False),
+        Binding("alt+down", "prompt_history(1)", "Next prompt", show=False),
+        Binding("ctrl+r", "session_picker", "Sessions", show=False, priority=True),
+        Binding("ctrl+f", "search_next", "Find", show=False),
+        Binding("ctrl+m", "toggle_mini", "Mini mode", show=False),
+        Binding("f6", "toggle_mini", "Mini mode", show=False),
+        Binding("ctrl+t", "toggle_thinking", "Thinking", show=False),
+        Binding("ctrl+c", "quit", "Quit", priority=True),
+    ]
+
+    def __init__(self, config: Config, session: Session | None = None) -> None:
+        super().__init__()
+        config = replace(config, model_led=True, toolsets={"all"},
+                         tool_catalog_mode="all", compaction_llm_summary=False)
+        self.register_theme(THEME)
+        self.register_theme(THEME_LIGHT)
+        self._theme_mode = os.getenv("EMBER_THEME", "auto").lower()
+        self.theme = self._resolve_theme()
+        self.config = config
+        self.session = session or Session.new(config.session_dir)
+        self.memory = Memory(config.memory_file)
+        self.policy = PolicyGate(config)
+        self.agent = Agent(config, session=self.session, memory=self.memory,
+                           policy=self.policy)
+        self.cancelled = threading.Event()
+        self._approval_event: threading.Event | None = None
+        self._approval_value = "d"
+        self._busy = False
+        self._plan = False
+        self._base_deny = set(config.deny_tools)
+        self._tools: dict[str, dict[str, Any]] = {}
+        self._live: Static | None = None
+        self._live_row: AnswerBlock | None = None
+        self._live_text = ""
+        self._live_refresh_pending = False
+        self._activity: ActivityGroup | None = None
+        self._reasoning_row: ThoughtRow | None = None
+        self._reasoning_text = ""
+        self._reasoning_streamed = False
+        self._reasoning_timer = None
+        self._history: list[str] = BoundedList(1000, max_chars=2_000_000)
+        self._prompt_history: list[str] = BoundedList(200, max_chars=100_000)
+        self._prompt_index = 0
+        self._history_draft = ""
+        self._history_cursor = (0, 0)
+        self._turn_results: dict[str, dict] = {}
+        self._turn_checks: list[dict] = []
+        self._show_turn_metrics = os.getenv("EMBER_TURN_METRICS", "").lower() in {"1", "true", "yes"}
+        self.custom_commands = load_custom_commands(config)
+        self.commands = COMMAND_REGISTRY.with_custom(self.custom_commands)
+        self._suggestions: list[str] = []
+        self._suggestion_rows: list[Static] = []
+        self._suggestion_index = 0
+        self._show_thinking = True
+        self._queue: list[str] = BoundedList(64)
+        self._steer_inbox: list[str] = BoundedList(64)
+        self._search_term = ""
+        self._search_matches: list[Widget] = []
+        self._search_index = 0
+        self._mini = False
+        self._landing = not self.session.messages
+        self._landing_notice: tuple[str, str] | None = None
+        self._stash: list[str] = BoundedList(20)
+        self.sessions: list[Session] = [self.session]
+        self.session_index = 0
+        self._ctx_percent: float | None = None
+        self._ctx_used: int | None = None
+        self._ctx_budget: int | None = None
+        self._ctx_source = "estimate"
+        self._last_size = (-1, -1)
+        self._jump_count = 0
+        self._alive = threading.Event()
+        self._alive.set()
+        self._closing = False
+        self._async_generation = 0
+        self._sidebar_visible = False
+        self._last_sidebar_refresh = 0.0
+        self._wait_row: WaitRow | None = None
+        self._show_wait_status = True
+        self._run_indicator_frame: tuple[str, int, bool] | None = None
+        self._wait_second = -1
+        self._last_visible = time.monotonic()
+        self._last_update_text = ""
+        self._model_activity_text = ""
+
+    def _begin_async(self) -> int:
+        """Mint a token for a background task; newer work invalidates older."""
+        self._async_generation += 1
+        return self._async_generation
+
+    def _async_stale(self, token: int) -> bool:
+        return self._closing or token != self._async_generation
+
+    # ------------------------------------------------------------------ #
+    # Layout
+    # ------------------------------------------------------------------ #
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="workspace"):
+            with Vertical(id="workspace-main"):
+                with Vertical(id="banner-band"):
+                    yield Static("", id="plan-banner", markup=False)
+                yield MessagesView(id="messages")
+                yield Static("↓ jump to latest", id="jump", markup=False)
+                yield EffortBar()
+                yield PermissionBar()
+                with Vertical(id="input-dock"):
+                    with Vertical(id="input-area"):
+                        with Vertical(id="hero-band"):
+                            hero = Static("", id="landing-hero", markup=False)
+                            hero.tooltip = "Ember"
+                            yield hero
+                        yield Static("", id="landing-tagline", markup=False)
+                        yield Static("", id="landing-workspace", markup=False)
+                        yield VerticalScroll(id="suggestions")
+                        yield Static("", id="run-indicator", markup=False)
+                        with Vertical(id="composer"):
+                            yield Composer(placeholder="Ask anything…", id="prompt")
+                        yield Static("", id="footer", markup=False)
+                        with Horizontal(id="landing-actions"):
+                            yield Button("Commands", id="landing-commands", action="app.palette",
+                                         compact=True, tooltip="Command palette · Ctrl+P")
+                            yield Button("Models", id="landing-models", action="app.model_picker",
+                                         compact=True, tooltip="Choose a model · Ctrl+L")
+                            yield Button("Sessions", id="landing-sessions", action="app.session_picker",
+                                         compact=True, tooltip="Resume a session · Ctrl+R")
+                        yield Static("", id="landing-detail", markup=False)
+            yield Static("", id="sidebar", markup=False)
+
+    def _apply_context(self, stats: dict) -> float | None:
+        percent = stats.get("percent")
+        self._ctx_percent = percent
+        self._ctx_used = stats.get("used")
+        self._ctx_budget = stats.get("budget")
+        self._ctx_source = str(stats.get("source") or "estimate")
+        return percent
+
+    def _initial_context(self) -> float | None:
+        try:
+            return self._apply_context(self.agent.context_stats(inspect_workspace=False))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return None
+
+    def _resolve_theme(self) -> str:
+        mode = getattr(self, "_theme_mode", "auto")
+        if mode == "dark":
+            return "ember"
+        if mode == "light":
+            return "ember-light"
+        colorfgbg = os.getenv("COLORFGBG", "")
+        if colorfgbg:
+            try:
+                background = int(colorfgbg.rsplit(";", 1)[-1])
+                if background in {7, 15, 16, 231, 255}:
+                    return "ember-light"
+            except ValueError:
+                pass
+        return "ember"
+
+    def on_mount(self) -> None:
+        self.title = "Ember"
+        self._ctx_percent = self._initial_context()
+        if self.session.messages:
+            self._apply_layout()
+            self._replay_session()
+        else:
+            self._set_landing(True)
+        self.query_one("#prompt", Composer).focus()
+        self.set_interval(0.15, self._tick)
+
+    # ------------------------------------------------------------------ #
+    # Static decoration
+    # ------------------------------------------------------------------ #
+    def _short_model(self) -> str:
+        name = model_label(self.config.model)
+        return name if len(name) <= 34 else name[:33] + "…"
+
+    def _mode(self) -> tuple[str, str]:
+        if self._plan:
+            return "plan", WARNING
+        mode = self.config.autonomy_mode
+        color = {"auto": SUCCESS, "hybrid": ACCENT, "approval": WARNING}.get(mode, DIM)
+        return mode, color
+
+    def _context_label(self) -> str:
+        used = self._ctx_used
+        if used is None:
+            return "—"
+        if used < 1000:
+            return f"{used} tokens"
+        if used < 1_000_000:
+            return f"{used / 1000:.1f}k tokens"
+        return f"{used / 1_000_000:.2f}M tokens"
+
+    def _context_percent_label(self) -> str:
+        if self._ctx_percent is None:
+            return "—"
+        return f"{self._ctx_percent:.2f}%"
+
+    def _session_cost(self) -> float | None:
+        """Cumulative estimated cost for the current session."""
+        usage_by_model = getattr(self.agent, "usage_by_model", {}) or {}
+        if usage_by_model:
+            total = 0.0
+            for model, values in usage_by_model.items():
+                breakdown = cost_breakdown(values or {}, model)
+                if breakdown.get("total") is None:
+                    return None
+                total += float(breakdown["total"])
+            return total
+        breakdown = cost_breakdown(
+            getattr(self.agent, "total_usage", {}) or {}, self.config.model)
+        return breakdown.get("total")
+
+    def _cost_label(self) -> str:
+        cost = self._session_cost()
+        return "$—" if cost is None else f"${cost:.4f}"
+
+    def _effort_label(self) -> str:
+        return ("auto" if self.config.reasoning_effort_auto
+                else (self.config.reasoning_effort or "auto"))
+
+    def _sidebar_text(self) -> Text:
+        text = Text(no_wrap=False)
+        theme = self.current_theme
+
+        def section(label: str, *rows: tuple[str, str | None]) -> None:
+            if text:
+                text.append("\n\n")
+            text.append(label, style=f"bold {theme.primary}")
+            for value, style in rows:
+                text.append("\n")
+                text.append(value, style=style)
+        mode, _ = self._mode()
+        provider = self.config.model.partition("/")[0]
+        section("Model", (provider_label(provider), theme.foreground),
+                (f"Effort: {self._effort_label()}", None))
+        section("Permissions", (mode, None))
+        if self._ctx_budget is not None:
+            source = "provider usage" if self._ctx_source == "provider" else "estimated"
+            section("Context", (f"Budget: {self._ctx_budget:,} tokens", None), (source, None))
+        goal = self.agent.goals.goal
+        if goal:
+            section("Goal", (_one_line(goal.objective, 64), None))
+        return text
+
+    def _provider_connected(self, provider: str) -> bool:
+        if self.config.api_key and provider == self._provider_id():
+            return True
+        spec = next((item for item in provider_specs(self.config)
+                     if item.id == provider), None)
+        if spec is None:
+            return bool(AuthStore().get(provider))
+        if spec.custom:
+            endpoint = self.agent.providers.endpoints.get(provider)
+            return bool(endpoint and endpoint.key())
+        if spec.id in {"ollama", "vllm", "lmstudio", "llamacpp", "sglang"}:
+            return True
+        return bool(AuthStore().get(spec.id) or
+                    (spec.env and os.getenv(spec.env)))
+
+    def _provider_id(self) -> str:
+        provider, separator, _ = str(self.config.model).partition("/")
+        return provider if separator else "openai"
+
+    def _footer_text(self, connected: bool | None = None) -> Text:
+        model, effort = self._short_model(), self._effort_label()
+        if connected is None:
+            connected = self._provider_connected(self._provider_id())
+        if not connected:
+            model = f"○ {model}"
+        width = self.size.width
+        if self._sidebar_visible and self.has_class("roomy") and not self._landing:
+            width -= 31
+        gutter = 2 if self.has_class("narrow") else 4
+        width = min(width - gutter, LANDING_WIDTH if self._landing else 88) - 6
+        sep = " · "
+        if self._landing:
+            mode, color = self._mode()
+            # Mode stays visible even when a long model name has to be shortened.
+            separator = (sep + effort if width >= 50 else "") + sep
+            mode_text = f"{mode.capitalize()} mode" if width >= 50 else mode.capitalize()
+            available = max(1, width - cell_len(separator + mode_text))
+            if cell_len(model) > available:
+                model = set_cell_size(model, available - 1).rstrip() + "…"
+            return Text.assemble(
+                (model, self.current_theme.foreground if connected else self.current_theme.warning),
+                separator, (mode_text, color),
+            )
+        tokens, percent, cost = (
+            self._context_label(), self._context_percent_label(), self._cost_label())
+        usage = sep.join((tokens, percent, cost))
+        # Reserve the same number of rows throughout a turn at a given width.
+        split = width < 68
+        model_width = max(1, width - cell_len(sep + effort + ("" if split else sep + usage)))
+        if cell_len(model) > model_width:
+            model = set_cell_size(model, model_width - 1).rstrip() + "…"
+        if split and cell_len(usage) > width:
+            usage = sep.join((tokens.removesuffix(" tokens"), percent, cost))
+        text = Text()
+        if connected:
+            text.append(model, style=self.current_theme.foreground)
+        else:
+            text.append(model, style=self.current_theme.warning)
+        text.append(sep + effort + ("\n" if split else sep) + usage)
+        return text
+
+    def _placeholder(self) -> str:
+        if self._busy:
+            queued = f" · {len(self._queue)} queued" if self._queue else ""
+            return "Queue a follow-up…" + queued
+        if self._landing:
+            return ("Ask about this project or describe a change…"
+                    if self.size.width >= 54 else "Ask or describe a change…")
+        return "Ask anything…"
+
+    def _verdict(self, result: dict) -> tuple[str, str]:
+        outcome = result.get("outcome")
+        theme = self.current_theme
+        if result.get("limit"):
+            return "Limit reached", theme.warning
+        if result.get("show_verdict") is False:
+            return "Chat turn", theme.secondary
+        if outcome in {"error", "verification_failed"}:
+            return ("Verification failed" if outcome == "verification_failed" else "Failed",
+                    theme.error)
+        if outcome == "blocked" and result.get("verification") == "blocked":
+            return "Verification blocked", theme.warning
+        if outcome == "limit_reached":
+            return "Limit reached", theme.warning
+        if outcome in {"blocked", "incomplete", "timeout"}:
+            return outcome.capitalize(), theme.warning
+        if outcome == "cancelled":
+            return "Cancelled", theme.warning
+        if result.get("verification") == "passed":
+            # Passing checks are evidence about what was exercised, not a
+            # guarantee that every behavior in a free-form request works.
+            return "Checks passed", theme.success
+        if result.get("verification") == "blocked":
+            return "Check blocked", theme.warning
+        if self.config.model_led and outcome == "complete":
+            # No automatic check ran, so "unverified" is not a failure state.
+            return "Done", theme.success
+        return "Unverified", theme.secondary
+
+    def _turn_result(self, data: dict) -> None:
+        if data.get("_replay"):
+            checks = list(data.get("checks") or [])
+        else:
+            checks = list(data.get("checks") or self._turn_checks)
+        replay = bool(data.get("_replay"))
+        self._turn_results[self.session.id] = {
+            **{key: value for key, value in data.items() if key != "_replay"},
+            "checks": checks,
+            "replay": replay,
+        }
+        title, color = self._verdict(data)
+        model = " ".join(str(data.get("model") or "unknown").split())[:120]
+        duration = data.get("duration")
+        rate = data.get("tokens_per_second")
+        elapsed = (f"{duration:.1f}s" if type(duration) in (int, float)
+                   else "time unknown")
+        speed = (f"{rate:.1f} tok/s" if type(rate) in (int, float)
+                 else "tok/s unknown")
+        text = f"{title}  ·  {model}  ·  {elapsed}  ·  {speed}"
+        if self._show_turn_metrics:
+            tokens = data.get("tokens")
+            if type(tokens) in (int, float):
+                text += f"  ·  {int(tokens):,} tokens"
+            cache_rate = data.get("cache_hit_rate")
+            if type(cache_rate) in (int, float):
+                text += f"  ·  cache {cache_rate:.0f}%"
+            if data.get("cost") is not None:
+                text += f"  ·  ${data['cost']:.6f} {data.get('cost_source', 'estimated')}"
+        self._notice(text, color)
+
+    def action_toggle_sidebar(self) -> None:
+        self._sidebar_visible = not self._sidebar_visible
+        self.set_class(not self._sidebar_visible, "sidebar-off")
+        if self._sidebar_visible and not self.has_class("roomy"):
+            self._notice("Sidebar needs 110 columns and 20 rows outside mini mode.")
+        self._refresh()
+
+    def action_verification_modal(self) -> None:
+        result = self._turn_results.get(self.session.id)
+        if not result:
+            self._notice("No turn results in this session.", DIM)
+            return
+        from .ui.verification import VerificationScreen
+
+        self.push_screen(VerificationScreen(result))
+
+    def action_turn_checks(self) -> None:
+        result = self._turn_results.get(self.session.id)
+        if not result:
+            self._notice("No turn results in this session.", DIM)
+            return
+        title, color = self._verdict(result)
+        self._notice(title, color)
+        for entry in result.get("requirements", []):
+            self._notice(f"{entry['name']} · {entry['evidence']}", color)
+        for check in result.get("checks", []):
+            command = check.get("command") or "Project check"
+            label = "passed" if check.get("passed") else "failed"
+            output = str(check.get("output") or "")[:1500]
+            self._notice(f"{command} · {label}\n{output}", color)
+
+    def _refresh(self) -> None:
+        try:
+            self._update_run_indicator()
+            sidebar = self.query_one("#sidebar", Static)
+            if sidebar.display:
+                sidebar.update(self._sidebar_text())
+                self._last_sidebar_refresh = time.monotonic()
+            banner = self.query_one("#plan-banner", Static)
+            banner.display = self._plan or self.config.dangerously_skip_permissions
+            warnings = []
+            if self._plan:
+                warnings.append("Read-only plan · /build")
+            if self.config.dangerously_skip_permissions:
+                warnings.append("Permission prompts disabled")
+            banner.update(" · ".join(warnings))
+            prompt = self.query_one("#prompt", Composer)
+            prompt.placeholder = self._placeholder()
+            provider = self._provider_id()
+            connected = self._provider_connected(provider)
+            if self._landing:
+                theme = self.current_theme
+                gutters = 2 if self.has_class("narrow") else 4
+                width = min(self.size.width - gutters, LANDING_WIDTH)
+                self.query_one("#landing-hero", Static).update(landing_hero(
+                    foreground=theme.foreground, dark=theme.dark,
+                    width=width, height=self.size.height))
+                tagline = (Text.assemble(
+                    ("Explore the code. ", f"bold {theme.foreground}"),
+                    ("Make the change.", theme.variables["heading"]),
+                ) if width >= 34 else Text("Your coding workspace.", style=f"bold {theme.foreground}"))
+                self.query_one("#landing-tagline", Static).update(tagline)
+                workspace = Text("Workspace  ", style=theme.primary)
+                workspace.append(
+                    self.config.workdir.name or str(self.config.workdir),
+                    style=theme.foreground)
+                self.query_one("#landing-workspace", Static).update(workspace)
+                for suffix, label, short, key in (
+                    ("commands", "Commands", "Menu", "Ctrl+P"),
+                    ("models", "Models", "Model", "Ctrl+L"),
+                    ("sessions", "Sessions", "Sessions", "Ctrl+R"),
+                ):
+                    self.query_one(f"#landing-{suffix}", Button).label = (
+                        Text.assemble(label, (f"  {key}", "dim")) if width >= 58 else short)
+                detail = Text()
+                if self._landing_notice is not None:
+                    message, style = self._landing_notice
+                    detail.append(message, style=style)
+                elif not connected and not self.config.fallback_models:
+                    detail.append("Provider not configured · /connect",
+                                  style=theme.warning)
+                elif "config" in self.agent.mcp.errors:
+                    detail.append("MCP configuration invalid · /mcp",
+                                  style=theme.warning)
+                notice = self.query_one("#landing-detail", Static)
+                notice.update(detail)
+                notice.set_class(bool(detail), "has-notice")
+            footer = self.query_one("#footer", Static)
+            footer.update(self._footer_text(connected))
+            state = "configured" if connected else "not configured"
+            footer.tooltip = Text(f"{self.config.model}\nProvider {state}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+
+    def _apply_layout(self) -> None:
+        width, height = self.size
+        if (width, height) == self._last_size:
+            return
+        self._last_size = (width, height)
+        self.set_class(height < 18, "short")
+        self.set_class(height < 12, "tiny")
+        self.set_class(width < 31, "slim")
+        self.set_class(width < 60, "narrow")
+        self.set_class(width >= 110 and height >= 20 and not self._mini, "roomy")
+        self.set_class(not self._sidebar_visible, "sidebar-off")
+        self._refresh()
+
+    def _set_landing(self, show: bool) -> None:
+        if show:
+            self._landing_notice = None
+        self._landing = show
+        if show:
+            self.add_class("landing")
+        else:
+            self.remove_class("landing")
+        self._last_size = (-1, -1)
+        self._apply_layout()
+
+    def on_resize(self, _event: events.Resize) -> None:
+        # Apply after Textual has updated App.size for this event.
+        self.call_later(self._apply_layout)
+
+    def on_click(self, event: events.Click) -> None:
+        widget = event.widget
+        identifier = getattr(widget, "id", "") or ""
+        if "suggestion-row" in getattr(widget, "classes", set()):
+            if widget in self._suggestion_rows:
+                self._execute_slash(self._suggestions[self._suggestion_rows.index(widget)])
+            event.stop()
+            return
+        if identifier.startswith("effort-tab-"):
+            self._apply_effort(identifier[len("effort-tab-"):])
+            event.stop()
+            return
+        if identifier.startswith("permission-option-"):
+            index = identifier.rsplit("-", 1)[-1]
+            bar = self.query_one("#permission", PermissionBar)
+            if index.isdigit() and int(index) < len(bar.options):
+                self._resolve_permission(bar.options[int(index)])
+            event.stop()
+            return
+        if identifier.startswith("permission-"):
+            if identifier == "permission-hint" and self._show_permission_review():
+                event.stop()
+                return
+            action = {"permission-allow": "a", "permission-always": "y",
+                      "permission-deny": "d"}.get(identifier)
+            if action:
+                self._resolve_permission(action)
+                event.stop()
+                return
+        if isinstance(self.screen, ModalScreen):
+            return
+        if widget is not None and widget.id == "jump":
+            self._view().follow_end()
+            return
+        if widget is not None and (
+                "activity-head" in widget.classes
+                or (widget.parent is not None
+                    and "activity-head" in widget.parent.classes)):
+            target: Any = widget
+            while target is not None and not isinstance(target, ActivityGroup):
+                target = target.parent
+            if isinstance(target, ActivityGroup):
+                target.toggle_expanded()
+            event.stop()
+            return
+        if widget is not None and "toggle" in widget.classes:
+            target = widget
+            while target is not None and not (
+                    "tool" in target.classes or "thought-row" in target.classes):
+                target = target.parent
+            if target is not None:
+                if "toggle-tool" in widget.classes and hasattr(target, "toggle_expanded"):
+                    target.toggle_expanded()
+                elif "toggle-thought" in widget.classes and hasattr(target, "toggle_expanded"):
+                    target.toggle_expanded()
+            event.stop()
+            return
+        # Clicking the transcript should return focus to the composer.
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return
+        if prompt.has_focus:
+            return
+        if widget is not None and (
+                widget is self._view() or self._view() in widget.ancestors):
+            prompt.focus()
+
+    def _tick(self) -> None:
+        self._apply_layout()
+        try:
+            self._update_run_indicator()
+            self._update_jump(self._view())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        if not self._busy:
+            self._clear_wait()
+            return
+        try:
+            self._update_wait()
+            if (time.monotonic() - self._last_sidebar_refresh >= 0.5
+                    and self.query_one("#sidebar", Static).display):
+                self.query_one("#sidebar", Static).update(self._sidebar_text())
+                self._last_sidebar_refresh = time.monotonic()
+        except NoMatches:
+            # The transcript may be covered by a modal or unmounting.
+            pass
+
+    def _update_run_indicator(self) -> None:
+        state = None
+        if self._busy and self._show_wait_status:
+            frame = 0
+            if self.cancelled.is_set():
+                label = "Stopping…"
+            elif self._approval_event is not None:
+                label = "Awaiting input"
+            else:
+                now = time.monotonic()
+                label = self._model_activity_text or "Agent running"
+                if (self._model_activity_text and not label.startswith("Retrying model")
+                        and now - self._last_visible >= self.WAIT_NOTICE_SECONDS):
+                    label = "Waiting on model stream"
+                frame = int(now * 6) % len(FIRE_PULSE)
+            state = label, frame, self.current_theme.dark
+        if state == self._run_indicator_frame:
+            return
+        widget = self.query_one("#run-indicator", Static)
+        if state is not None:
+            label, frame, dark = state
+            widget.update(run_flame(frame, dark=dark, label=label))
+        widget.display = state is not None
+        self._run_indicator_frame = state
+
+    # ------------------------------------------------------------------ #
+    # Transcript primitives
+    # ------------------------------------------------------------------ #
+    def _view(self) -> MessagesView:
+        return self.query_one("#messages", MessagesView)
+
+    def _update_jump(self, view: MessagesView) -> None:
+        jump = self.query_one("#jump", Static)
+        if view.following:
+            view.new_entries = 0
+        if view.new_entries != self._jump_count:
+            self._jump_count = view.new_entries
+            count = "999+" if self._jump_count > 999 else str(self._jump_count)
+            jump.update(f"↓ {count} new · latest" if self._jump_count else "↓ jump to latest")
+        jump.display = not self._landing and not view.following
+
+    def _add(self, widget: Widget, focus_top: bool = False) -> None:
+        if self._landing:
+            self._set_landing(False)
+        view = self._view()
+        stick = view.following
+        if not stick:
+            view.new_entries = min(1000, view.new_entries + 1)
+        view.mount(widget)
+        if focus_top or stick:
+            def scroll() -> None:
+                if focus_top:
+                    view.scroll_to_widget(widget, top=True, animate=False)
+                elif stick and view.following:
+                    view.follow_end()
+            if focus_top:
+                # The widget must be laid out before scroll_to_widget can
+                # find its virtual region; one short timer guarantees that.
+                self.set_timer(0.05, scroll, name=f"scroll-{time.monotonic()}")
+            else:
+                self.call_after_refresh(scroll)
+
+    def _add_activity(self, widget: Widget, category: str) -> None:
+        if self._activity is None:
+            self._activity = ActivityGroup()
+            self._add(self._activity)
+        self._activity.add(widget, category)
+
+    def _end_activity(self) -> None:
+        self._activity = None
+        self._reasoning_row = None
+        self._reasoning_text = ""
+        self._reasoning_streamed = False
+        if self._reasoning_timer is not None:
+            try:
+                self._reasoning_timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+            self._reasoning_timer = None
+
+    def _stream_reasoning(self, text: str) -> None:
+        """Put provider thinking in the normal, collapsible thought row."""
+        if not text:
+            return
+        self._reasoning_streamed = True
+        self._reasoning_text = (self._reasoning_text + text)[-20_000:]
+        if not self._show_thinking:
+            return
+        if self._reasoning_row is None:
+            self._reasoning_row = ThoughtRow(self._reasoning_text)
+            self._add_activity(self._reasoning_row, "thought")
+        if self._reasoning_timer is None:
+            self._reasoning_timer = self.set_timer(0.08, self._flush_reasoning)
+
+    def _flush_reasoning(self) -> None:
+        self._reasoning_timer = None
+        if self._reasoning_row is not None:
+            self._reasoning_row.set_text(self._reasoning_text)
+            self._scroll_if_sticky()
+
+    def _reset_reasoning(self) -> None:
+        self._reasoning_row = None
+        self._reasoning_text = ""
+        self._reasoning_streamed = False
+        if self._reasoning_timer is not None:
+            try:
+                self._reasoning_timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+            self._reasoning_timer = None
+
+    def _finish_reasoning(self, text: str) -> bool:
+        if self._reasoning_timer is not None:
+            try:
+                self._reasoning_timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+            self._reasoning_timer = None
+        if self._reasoning_row is not None or self._reasoning_streamed:
+            final = text.strip() or self._reasoning_text
+            if self._reasoning_row is not None:
+                self._reasoning_row.set_text(final)
+            self._history.append(f"({_one_line(final, 700)})")
+            self._reasoning_row = None
+            self._reasoning_text = ""
+            self._reasoning_streamed = False
+            return True
+        return False
+
+    def _scroll_if_sticky(self) -> None:
+        view = self._view()
+        if view.following:
+            self.call_after_refresh(self._follow_view)
+
+    def _follow_view(self) -> None:
+        view = self._view()
+        if view.following:
+            view.follow_end()
+
+    def _hold_transcript_position(self) -> None:
+        # Opening evidence is an explicit request to read this position,
+        # not to jump past the expanded material on the next streamed delta.
+        view = self._view()
+        if view.following:
+            view.following = False
+
+            def sync() -> None:
+                view.following = view.scroll_y >= view.max_scroll_y
+                self._update_jump(view)
+
+            self.call_after_refresh(sync)
+
+    def _clear_wait(self) -> None:
+        if self._wait_row is None:
+            return
+        try:
+            self._wait_row.remove()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+        self._wait_row = None
+        self._wait_second = -1
+
+    def _update_wait(self) -> None:
+        if not self._busy or self._landing or not self._show_wait_status:
+            self._clear_wait()
+            return
+        silence = time.monotonic() - self._last_visible
+        urgent = self._last_update_text.startswith(("Retrying model", "Stopping"))
+        if silence < self.WAIT_NOTICE_SECONDS and not urgent:
+            self._clear_wait()
+            return
+        seconds = int(silence)
+        if self._wait_row is None:
+            # Finish the previous group first so this heartbeat cannot appear
+            # after a tool that arrives later but belongs before it.
+            self._end_activity()
+            self._wait_row = WaitRow()
+            self._add(self._wait_row)
+            self._wait_second = -1
+        if seconds != self._wait_second:
+            self._wait_second = seconds
+            last = self._last_update_text
+            if last.startswith("Verifying: "):
+                last = f"Esc stops check · {last.removeprefix('Verifying: ')}"
+            self._wait_row.update_elapsed(seconds, last, model_wait=bool(self._model_activity_text))
+            self._scroll_if_sticky()
+
+    def action_page_up(self) -> None:
+        self._view().scroll_page_up(animate=False)
+
+    def action_page_down(self) -> None:
+        self._view().scroll_page_down(animate=False)
+
+    def _show_welcome(self) -> None:
+        self._notice("Start with a prompt or type /help.")
+
+    def _add_user(self, prompt: str) -> None:
+        self._end_activity()
+        self._add(UserMessage(prompt))
+        self._history.append(f"> {prompt}")
+        self._history.append("")
+
+    def _add_thought(self, thought: str) -> None:
+        snippet = _one_line(thought, 700)
+        if not snippet:
+            return
+        row = ThoughtRow(thought)
+        row.display = self._show_thinking
+        self._add_activity(row, "thought")
+        self._history.append(f"({snippet})")
+
+    def _add_progress(self, text: str) -> None:
+        """Show a model-chosen progress note outside the activity toggle."""
+        snippet = _one_line(text, 280)
+        if not snippet:
+            return
+        self._end_activity()
+        self._add(ProgressRow(snippet))
+        self._history.append(f"✻ {snippet}")
+
+    def _notice(self, text: str, style: str = DIM) -> None:
+        if getattr(self, "_landing", False):
+            self._landing_notice = (_one_line(text, 150), style)
+            self._history.append(f"· {text}")
+            self._refresh()
+            return
+        self._end_activity()
+        content = Text()
+        if getattr(self, "timestamps", False):
+            content.append(time.strftime("[%H:%M] "), style=FAINT)
+        content.append("• ", style=FAINT)
+        content.append(text, style=style)
+        self._add(Static(content, classes="system", markup=False))
+        self._history.append(f"· {text}")
+
+    def _error(self, text: str) -> None:
+        self._end_activity()
+        content = Text()
+        content.append("! ", style=f"bold {ERROR}")
+        content.append(text, style=ERROR)
+        self._add(Static(content, classes="error", markup=False))
+        self._history.append(f"! {text}")
+
+    def _add_answer(self, answer: str) -> None:
+        if not answer.strip():
+            self._clear_live()
+            return
+        self._end_activity()
+        if self._live_row is not None and self._live is not None:
+            row, preview = self._live_row, self._live
+            self._clear_live(remove_row=False)
+            row.settle(answer, preview, self._scroll_if_sticky)
+        else:
+            self._clear_live()
+            self._add(AnswerBlock(answer))
+        self._history.append(answer)
+        self._history.append("")
+
+    def _diff_sections(self) -> dict[str, str]:
+        """Per-file diffs since the latest step snapshot, for the modal viewer."""
+        snapshots = self.agent.step_snapshots
+        if not snapshots:
+            return {}
+        sections: dict[str, str] = {}
+        for snapshot in snapshots:
+            cid = snapshot.get("checkpoint")
+            if not cid:
+                continue
+            path = self.agent.checkpoints.directory / f"{cid}.json"
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for relative, old in (record.get("files") or {}).items():
+                target = (self.config.workdir / relative).resolve()
+                if is_sensitive(target) or is_control(target):
+                    continue
+                current = (target.read_text(encoding="utf-8", errors="replace")
+                           if target.exists() else None)
+                if current == old:
+                    continue
+                lines = list(difflib.unified_diff(
+                    (old or "").splitlines(), (current or "").splitlines(),
+                    fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm=""))
+                sections[relative] = "\n".join(scrub(line) for line in lines[:80])
+        if sections:
+            return sections
+        path = self.agent.checkpoints.directory / f"{snapshots[-1]['checkpoint']}.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        for relative, old in (record.get("files") or {}).items():
+            target = (self.config.workdir / relative).resolve()
+            if is_sensitive(target) or is_control(target):
+                continue
+            current = (target.read_text(encoding="utf-8", errors="replace")
+                       if target.exists() else None)
+            if current == old:
+                continue
+            lines = list(difflib.unified_diff(
+                (old or "").splitlines(), (current or "").splitlines(),
+                fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm=""))
+            sections[relative] = "\n".join(scrub(line) for line in lines[:80])
+        return sections
+
+    def _add_diff(self) -> None:
+        snaps = self.agent.step_snapshots
+        if not snaps:
+            self._notice("no step snapshots yet")
+            return
+        cid = snaps[-1]["checkpoint"]
+        path = self.agent.checkpoints.directory / f"{cid}.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self._error("could not read the latest snapshot")
+            return
+        rows: list[str] = []
+        for relative, old in (record.get("files") or {}).items():
+            target = (self.config.workdir / relative).resolve()
+            if is_sensitive(target) or is_control(target):
+                continue
+            current = target.read_text(encoding="utf-8", errors="replace") if target.exists() else None
+            if current == old:
+                continue
+            diff = difflib.unified_diff(
+                (old or "").splitlines(), (current or "").splitlines(),
+                fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm="",
+            )
+            rows.extend(scrub(line) for line in list(diff)[:60])
+        if not rows:
+            self._notice("no changes since the latest step snapshot", SUCCESS)
+            return
+        for line in rows[:120]:
+            self._notice(line, WARNING if line.startswith("+") and not line.startswith("+++")
+                         else ERROR if line.startswith("-") and not line.startswith("---")
+                         else DIM)
+        self._history.append("\n".join(rows))
+
+    def _add_table(self, headers: list[str], rows: list[tuple[Any, ...]],
+                   history_title: str = "") -> None:
+        self._end_activity()
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            show_edge=False,
+            pad_edge=False,
+            expand=False,
+            padding=(0, 1),
+            header_style=f"bold {DIM}",
+            border_style=FAINT,
+        )
+        for index, header in enumerate(headers):
+            table.add_column(
+                header,
+                style=TEXT if index == 0 else DIM,
+                no_wrap=index == 0,
+                overflow="fold",
+            )
+        for row in rows:
+            table.add_row(*[
+                Text(str(cell), style=TEXT if index == 0 else DIM)
+                for index, cell in enumerate(row)
+            ])
+        # Command output is read from the top; keep its header in view even
+        # when the table is taller than the transcript viewport.
+        self._add(Static(table, classes="table", markup=False), focus_top=True)
+        if history_title:
+            self._history.append(history_title)
+            for row in rows:
+                self._history.append("  " + "  ".join(str(cell) for cell in row))
+
+    # ------------------------------------------------------------------ #
+    # Streaming
+    # ------------------------------------------------------------------ #
+    def _schedule_live_refresh(self) -> None:
+        if not self._live_refresh_pending:
+            self._live_refresh_pending = True
+            self.call_after_refresh(self._render_live)
+
+    def _render_live(self) -> None:
+        self._live_refresh_pending = False
+        prefix = self._live_text.lstrip()[:3]
+        if not prefix or prefix.startswith(("```", "{")) or "```".startswith(prefix):
+            return
+        if self._live is None:
+            self._start_live()
+        if self._live is not None:
+            text = Text(self._live_text)
+            text.append("▍", style=self.current_theme.primary)
+            self._live.update(text)
+            self._scroll_if_sticky()
+
+    def _clear_live(self, *, remove_row: bool = True) -> None:
+        if remove_row and self._live_row is not None:
+            self._live_row.remove()
+        self._live = None
+        self._live_row = None
+        self._live_text = ""
+
+    def _stream_reset(self) -> None:
+        """Discard provisional text and reasoning from a rejected attempt."""
+        self._clear_live()
+        self._reset_reasoning()
+
+    def _start_live(self) -> None:
+        if self._live_row is not None:
+            return
+        self._end_activity()
+        self._live = Static("", classes="stream", markup=False)
+        self._live_row = AnswerBlock(self._live)
+        self._add(self._live_row)
+
+    # ------------------------------------------------------------------ #
+    # Tool rendering
+    # ------------------------------------------------------------------ #
+    def _tool_detail(self, name: str, args: dict[str, Any]) -> str:
+        if name in {"terminal", "execute_code", "process"}:
+            return _one_line(args.get("command") or args.get("action")
+                             or args.get("code", ""), 68)
+        for key in DETAIL_KEYS:
+            if args.get(key):
+                return _one_line(args[key], 68)
+        return _one_line(json.dumps(args, ensure_ascii=False), 68)
+
+    def _tool_head(self, name: str, args: dict[str, Any], state: str,
+                   duration: float | None = None) -> Text:
+        title = TITLES.get(name, name)
+        detail = self._tool_detail(name, args)
+        theme = self.current_theme
+        color = {"running": theme.primary, "ok": theme.success, "error": theme.error}[state]
+        icon = {"running": "◌", "ok": "✓", "error": "✕"}[state]
+        text = Text()
+        text.append(f"{icon} ", style=f"bold {color}")
+        text.append(title, style=f"bold {theme.foreground}")
+        if detail and detail != "{}":
+            text.append(f"  {detail}")
+        if duration is not None:
+            text.append(f"  ·  {duration:.1f}s")
+        return text
+
+    def _result_lines(self, name: str, result: str) -> tuple[list[str], bool]:
+        try:
+            data: Any = json.loads(result)
+        except (json.JSONDecodeError, TypeError):
+            limit = 2200 if getattr(self, "_verbose_output", False) else 220
+            return [_one_line(result, limit)], False
+
+        if isinstance(data, dict) and data.get("error"):
+            return [_one_line(data["error"], 220)], True
+        if not isinstance(data, dict):
+            return [_one_line(data, 220)], False
+
+        if name in {"terminal", "execute_code"}:
+            out = str(data.get("stdout") or "").strip()
+            err = str(data.get("stderr") or "").strip()
+            if out:
+                lines = [_one_line(line, 220) for line in out.splitlines() if line.strip()]
+                return lines[:3] + ([f"… {len(lines) - 3} more lines"] if len(lines) > 3 else []), False
+            if err:
+                return [_one_line(line, 220) for line in err.splitlines()[:2]], True
+            code = data.get("exit_code", 0)
+            return ([f"exit {code}"], code not in (0, None))
+        if name == "read_file":
+            total = data.get("total_lines")
+            return [_plural(total, "line") if isinstance(total, int)
+                    else f"{total} lines"], False
+        if name == "write_file":
+            return [f"wrote {data.get('bytes', '?')} bytes"], False
+        if name == "patch":
+            return [f"changed {data.get('changed', '?')} chars"], False
+        if name == "web_search":
+            results = data.get("results") or []
+            lines = [_plural(len(results), "result")]
+            for item in results[:2]:
+                title = _one_line(item.get("title", ""), 70)
+                url = _one_line(item.get("url", ""), 70)
+                if title:
+                    lines.append(title)
+                if url:
+                    lines.append(url)
+            return lines[:3], False
+        if name == "web_fetch":
+            title = data.get("title") or data.get("url") or ""
+            lines = [f"HTTP {data.get('status', '?')}"]
+            if title:
+                lines.append(_one_line(title, 120))
+            return lines, False
+        if name == "http_request":
+            return [f"HTTP {data.get('status', '?')}"], False
+        if name in {"glob", "list_directory"}:
+            items = data.get("matches") or data.get("entries") or []
+            label = "file" if name == "glob" else "entry"
+            plural = "entries" if label == "entry" else None
+            lines = [_plural(len(items), label, plural)]
+            for item in items[:2]:
+                lines.append(_one_line(item, 100))
+            return lines, False
+        if name == "grep":
+            hits = data.get("hits") or []
+            lines = [_plural(len(hits), "match", "matches")]
+            lines.extend(_one_line(hit, 140) for hit in hits[:2])
+            return lines, False
+        if name == "calculator":
+            return [f"= {data.get('result', '?')}"], False
+        if name == "delegate_task":
+            return [_one_line(data.get("answer", ""), 220)], False
+        if name == "todo":
+            result = data.get("result")
+            if isinstance(result, list):
+                return [_plural(len(result), "item")], False
+            return [_one_line(result or data, 160)], False
+        if name == "memory":
+            if data.get("saved"):
+                return ["saved to memory"], False
+            items = data.get("items")
+            if isinstance(items, list):
+                return [_plural(len(items), "memory", "memories")], False
+            return [_one_line(data, 160)], False
+        if name == "use_skill":
+            return [f"loaded {data.get('skill', 'skill')}"], False
+        if name == "verify":
+            output = str(data.get("output") or "")
+            first = next((line.strip() for line in output.splitlines()
+                          if line.strip()), "")
+            state = "passed" if data.get("passed") else "failed"
+            lines = [f"{state} (exit {data.get('exit_code', '?')})"]
+            if first:
+                lines.append(_one_line(first, 160))
+            return lines, not bool(data.get("passed"))
+        if name == "undo":
+            return [f"{len(data.get('restored') or [])} file(s) restored"], bool(data.get("error"))
+        if name == "session_search":
+            return [_plural(len(data.get('matches') or []), "match", "matches")], False
+        if data.get("content") and data.get("server"):
+            return [_one_line(data["content"], 220)], bool(data.get("is_error"))
+
+        flat = _one_line(json.dumps(data, ensure_ascii=False), 220)
+        return [flat], False
+
+    @staticmethod
+    def _bounded_lines(lines: list[str], limit: int = 24) -> list[str]:
+        if len(lines) <= limit:
+            return lines
+        return lines[:limit] + [f"… {len(lines) - limit} more lines"]
+
+    def _edit_preview(self, name: str, args: dict[str, Any]) -> list[str]:
+        """Show the code an edit writes, not only its byte count."""
+        if name == "write_file":
+            content = str(args.get("content") or "")
+            if not content:
+                return []
+            lines = content.splitlines()
+            return self._bounded_lines(["content:"] + [f"+{line}" for line in lines])
+        if name == "apply_patch":
+            patch = str(args.get("patch_text") or "")
+            return self._bounded_lines(patch.splitlines()) if patch else []
+        if name == "patch":
+            mode = str(args.get("mode") or "replace")
+            old = str(args.get("old") or "")
+            new = str(args.get("new") or "")
+            if not old and not new:
+                return []
+            if mode in {"append", "prepend"}:
+                return self._bounded_lines([f"{mode}:"] +
+                                           [f"+{line}" for line in new.splitlines()])
+            diff = list(difflib.unified_diff(
+                old.splitlines(), new.splitlines(),
+                fromfile="before", tofile="after", lineterm="", n=2))
+            return self._bounded_lines(diff)
+        return []
+
+    def _tool_card(self, name: str, args: dict[str, Any]) -> tuple[Any, ...]:
+        card = ToolCard(name, self._tool_head(name, args, "running"))
+        return (card, card.tool_head, card.tool_gutter, card.tool_output,
+                card.tool_row, card.tool_toggle)
+
+    def _update_tool(self, info: dict[str, Any], result: str) -> None:
+        lines, is_error = self._result_lines(info["name"], result)
+        if not is_error:
+            lines = list(lines) + self._edit_preview(info["name"], info["args"])
+        elapsed = time.monotonic() - info["card"].started
+        info["card"].finish(
+            self._tool_head(info["name"], info["args"],
+                            "error" if is_error else "ok", elapsed),
+            lines, is_error, elapsed)
+        group = info.get("group")
+        if is_error:
+            info["card"].set_class(True, "expanded")
+            if isinstance(group, ActivityGroup):
+                group.mark_error()
+        elif isinstance(group, ActivityGroup) and group.expanded:
+            info["card"].set_class(True, "expanded")
+            info["card"].tool_toggle.update("−")
+        self._scroll_if_sticky()
+
+    # ------------------------------------------------------------------ #
+    # Events from the agent
+    # ------------------------------------------------------------------ #
+    def _on_event(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "delta" and data.get("provisional"):
+            return
+        if kind in {"tool_start", "progress", "final", "error"}:
+            self._model_activity_text = ""
+        self._last_visible = time.monotonic()
+        self._clear_wait()
+        if getattr(self, "trace", False) and kind in {"step", "tool_start",
+                                                       "tool_result", "status"}:
+            self._notice(f"[trace] {kind}", DIM)
+        handler = EVENT_HANDLERS.get(kind)
+        if handler is not None:
+            handler(self, data)
+        if kind == "model_activity":
+            self._update_run_indicator()
+        elif kind != "delta":
+            self._refresh()
+
+    # ------------------------------------------------------------------ #
+    # Worker plumbing
+    # ------------------------------------------------------------------ #
+    def _to_app(self, callback: Callable[..., None], *args: Any) -> None:
+        if not getattr(self, "_alive", None) or not self._alive.is_set():
+            return
+        if threading.get_ident() == getattr(self, "_thread_id", None):
+            if not self._closing:
+                callback(*args)
+            return
+        try:
+            self.call_from_thread(callback, *args)
+        except (RuntimeError, AttributeError):
+            # The app unmounted between the check and the call.
+            return
+
+    def _thread_ask(self, question: str, _options: list[str] | None) -> str:
+        if threading.get_ident() == getattr(self, "_thread_id", None):
+            return "d"
+        done = threading.Event()
+        self._approval_event = done
+        self._approval_value = "d"
+        displayed = question if question.lstrip().startswith("Permission:") else question[:6000]
+        self._to_app(self._present_permission, displayed,
+                      list(_options or []))
+        finished = done.wait(timeout=getattr(self.config, "approval_timeout", 300))
+        self._to_app(self._clear_permission)
+        if not finished:
+            self._to_app(self._notice, "approval timed out — denied", WARNING)
+            return "d"
+        return self._approval_value
+
+    def _present_permission(self, question: str,
+                            options: list[str] | None = None) -> None:
+        bar = self.query_one("#permission", PermissionBar)
+        if question.lstrip().startswith("Permission:"):
+            bar.set_request(question)
+            bar.focus()
+        else:
+            bar.set_question(question, options)
+            bar.query_one("#permission-json", Input).focus()
+        bar.show_bar()
+        self.query_one("#prompt", Composer).disabled = True
+        self._refresh()
+
+    def _resolve_permission(self, value: str) -> None:
+        event = self._approval_event
+        if event is None:
+            return
+        bar = self.query_one("#permission", PermissionBar)
+        if (bar.needs_review and value.strip().lower() in
+                {"a", "approve", "yes", "y", "always", "a (always)"}):
+            self._show_permission_review()
+            return
+        self._approval_value = value or "d"
+        self._approval_event = None
+        bar.hide_bar()
+        prompt = self.query_one("#prompt", Composer)
+        prompt.disabled = False
+        prompt.focus()
+        self._refresh()
+        event.set()
+
+    def _show_permission_review(self) -> bool:
+        event = self._approval_event
+        if event is None or isinstance(self.screen, ModalScreen):
+            return False
+        bar = self.query_one("#permission", PermissionBar)
+        if bar.has_class("question") or not bar.question:
+            return False
+
+        def reviewed(_: None) -> None:
+            if self._approval_event is event:
+                bar.mark_review_opened()
+                bar.focus()
+
+        self.push_screen(ApprovalReviewScreen(bar.question), reviewed)
+        return True
+
+    def _clear_permission(self) -> None:
+        self._approval_event = None
+        if isinstance(self.screen, ApprovalReviewScreen):
+            self.screen.dismiss(None)
+        try:
+            self.query_one("#permission", PermissionBar).hide_bar()
+            prompt = self.query_one("#prompt", Composer)
+            prompt.disabled = False
+            if not self._busy:
+                prompt.focus()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        self._refresh()
+
+    def _show_effort(self) -> None:
+        provider, _, model_name = str(self.config.model).partition("/")
+        supported = effort_support(
+            provider, model_name, levels_for(self.config, provider, model_name))
+        order = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        levels = ["auto"] + [level for level in order if level in supported]
+        current = ("auto" if getattr(self.config, "reasoning_effort_auto", True)
+                   else (self.config.reasoning_effort or "auto"))
+        note = ""
+        try:
+            from . import calibration
+            objective = str(self.agent.task_state.get("objective") or "")
+            if objective:
+                scope = calibration.scope(objective)
+                rows = [row for row in calibration.report(self.config)["rows"]
+                        if row["class"] == scope and row["runs"]]
+                if rows:
+                    runs = sum(row["runs"] for row in rows)
+                    note = f"{runs} verified run{'s' if runs != 1 else ''}"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("effort calibration unavailable", exc_info=exc)
+            note = ""
+        bar = self.query_one("#effort", EffortBar)
+        bar.set_levels(levels, current, note)
+        bar.show_bar()
+        bar.focus()
+        self._refresh()
+
+    def _close_effort(self) -> None:
+        self.query_one("#effort", EffortBar).hide_bar()
+        self.query_one("#prompt", Composer).focus()
+        self._refresh()
+
+    def _apply_effort(self, value: str) -> None:
+        if value == "auto":
+            self.config.reasoning_effort = ""
+            self.config.reasoning_effort_auto = True
+        else:
+            provider, _, model_name = str(self.config.model).partition("/")
+            self.config.reasoning_effort = sanitize_effort(
+                value, provider, model_name,
+                levels_for(self.config, provider, model_name))
+            self.config.reasoning_effort_auto = False
+        self._close_effort()
+        mode = "auto" if self.config.reasoning_effort_auto else self.config.reasoning_effort
+        self._notice(f"reasoning effort → {mode}", SUCCESS)
+
+    def _effort_key(self, event: events.Key) -> None:
+        bar = self.query_one("#effort", EffortBar)
+        if not bar.has_class("visible"):
+            return
+        if event.key in {"left", "up"}:
+            bar.move(-1)
+        elif event.key in {"right", "down", "tab"}:
+            bar.move(1)
+        elif event.key == "enter":
+            self._apply_effort(bar.selected_value)
+        elif event.key == "escape":
+            self._close_effort()
+        event.stop()
+
+    def _permission_key(self, event: events.Key) -> None:
+        if self._approval_event is None:
+            return
+        bar = self.query_one("#permission", PermissionBar)
+        if bar.has_class("question"):
+            if event.key == "escape":
+                self._resolve_permission("")
+                event.stop()
+            return
+        if bar.has_class("editing"):
+            if event.key == "escape":
+                bar.stop_edit()
+                event.stop()
+            return
+        if event.key in {"a", "enter"}:
+            self._resolve_permission("a")
+        elif event.key == "y":
+            self._resolve_permission("y")
+        elif event.key in {"d", "escape"}:
+            self._resolve_permission("d")
+        elif event.key == "e":
+            bar.start_edit()
+        elif event.key == "v":
+            self._show_permission_review()
+        event.stop()
+
+    def _begin_work(self, label: str) -> None:
+        self._busy = True
+        self._reasoning_row = None
+        self._reasoning_text = ""
+        self._reasoning_streamed = False
+        if self._reasoning_timer is not None:
+            try:
+                self._reasoning_timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+            self._reasoning_timer = None
+        self._turn_checks.clear()
+        self.cancelled.clear()
+        self._last_visible = time.monotonic()
+        self._last_update_text = label
+        self._model_activity_text = ""
+        self._refresh()
+
+    def _worker(self, goal: str) -> None:
+        try:
+            self.agent.run(
+                goal,
+                ask_user=self._thread_ask,
+                emit=lambda kind, data: self._to_app(self._on_event, kind, data),
+                cancelled=self.cancelled.is_set,
+                steer=self._drain_steer,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._to_app(self._error, scrub(f"{type(exc).__name__}: {exc}"))
+            self._to_app(self._turn_result, {"outcome": "error", "verification": "unverified"})
+        finally:
+            self._to_app(self._done)
+
+    def _done(self) -> None:
+        self._busy = False
+        self._steer_inbox.clear()
+        if self._approval_event is not None:
+            self._resolve_permission("d")
+        self._clear_permission()
+        self._clear_live()
+        self._clear_wait()
+        try:
+            self._apply_context(self.agent.context_stats(inspect_workspace=False))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        self._refresh()
+        if self.focused is None:
+            self.query_one("#prompt", Composer).focus()
+        if self._queue:
+            self._submit(self._queue.pop(0))
+
+    def _activate_session(self, session: Session) -> None:
+        existing = next((i for i, item in enumerate(self.sessions)
+                         if item.id == session.id), None)
+        if existing is None:
+            self.sessions.append(session)
+            existing = len(self.sessions) - 1
+        self.sessions[existing] = session
+        self.session_index = existing
+        from .task_state import TaskState
+        from .todo import TodoList
+
+        self.session = session
+        self.agent.session = session
+        self.agent.task_state = TaskState(
+            self.config.session_dir / "task_state.sqlite", session.id)
+        self.agent.total_usage = {}
+        self.agent.usage_by_model = {}
+        self.agent.last_prompt_tokens = None
+        self.agent.last_cached_tokens = None
+        self.agent.todos = TodoList()
+        if getattr(session, "todos", None):
+            self.agent.todos.load(session.todos)
+        self.agent.steps = 0
+        self.agent.context.invalidate_history()
+        self.agent.context.last_report = {}
+        self.policy.always_allowed.clear()
+        self.agent.step_snapshots.clear()
+        self.agent.turn_snapshots.clear()
+        self.agent._redo_checkpoint = None
+        self._turn_checks.clear()
+        self._queue.clear()
+        self._steer_inbox.clear()
+        self._prompt_history.clear()
+        self._prompt_index = 0
+        self._stash.clear()
+        self._search_term = ""
+        self._search_matches.clear()
+        self._search_index = 0
+        self._hide_suggestions()
+        self._tools.clear()
+        self._live = None
+        self._live_row = None
+        self._activity = None
+        if self._approval_event is not None:
+            self._resolve_permission("d")
+        if self._plan:
+            self._plan = False
+            self.config.read_only_tools = False
+            self.config.deny_tools = set(self._base_deny)
+            self.agent.runtime.autonomy_mode = self.config.autonomy_mode
+            self.agent.runtime.deny_tools = tuple(sorted(self.config.deny_tools))
+        self._agent_role = ""
+        self._ctx_percent = self._initial_context()
+        view = self._view()
+        view.remove_children()
+        view.follow_end()
+        self._history.clear()
+        self._landing_notice = None
+        self._set_landing(not session.messages)
+        if session.messages:
+            self._replay_session()
+            self._notice(f"session {session.id} · {len(session.messages)} messages", DIM)
+        self._refresh()
+
+    # ------------------------------------------------------------------ #
+    # Input handling
+    # ------------------------------------------------------------------ #
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._handle_text(event.value)
+
+    def _handle_text(self, text: str) -> None:
+        if self._suggestions and text.startswith("/") and " " not in text:
+            self._execute_slash(self._suggestions[self._suggestion_index])
+            return
+        text = text.strip()
+        if not text:
+            return
+        if text.startswith("/"):
+            self._command(text)
+            return
+        if text.startswith("!"):
+            if self._landing:
+                self._set_landing(False)
+            self._local_shell(text[1:].strip())
+            return
+        if self._busy:
+            mode = getattr(self, "busy_mode", "queue")
+            if mode == "steer":
+                self._steer_inbox.append(text)
+                self._notice("steering note queued for the active turn", SUCCESS)
+            elif mode == "interrupt":
+                self.cancelled.set()
+                self._notice("interrupting — new prompt will run next", WARNING)
+                self._queue.append(text)
+            else:
+                self._queue.append(text)
+                self._notice(f"queued ({len(self._queue)}) — will run after this turn", DIM)
+            self._refresh()
+            return
+        if self._landing:
+            self._set_landing(False)
+        self._submit(text)
+
+    def _submit(self, text: str) -> None:
+        self._prompt_history.append(text)
+        self._prompt_index = len(self._prompt_history)
+        self._history_draft = ""
+        self._history_cursor = (0, 0)
+        self._add_user(text)
+        self._begin_work("Thinking")
+        threading.Thread(target=self._worker, args=(text,), daemon=True).start()
+
+    def _drain_steer(self) -> list[str]:
+        notes = list(self._steer_inbox)
+        self._steer_inbox.clear()
+        return notes
+
+    def _local_shell(self, command: str) -> None:
+        if not command:
+            self._notice("usage: !<command>", DIM)
+            return
+        from .dangerous import detect as detect_dangerous
+        from .safety import hardline
+        from .security import analyze
+
+        blocked = hardline(command)
+        if blocked:
+            self._error(f"local shell denied: {', '.join(blocked)}")
+            return
+        problems = analyze(command, self.config.workdir)
+        if problems:
+            self._error("local shell denied: structural policy: "
+                        + "; ".join(problems))
+            return
+        if detect_dangerous(command):
+            self._notice("dangerous local command — denied", WARNING)
+            return
+        self.run_worker(lambda: self._run_local_shell(command), thread=True)
+
+    def _run_local_shell(self, command: str) -> None:
+        try:
+            from .tools.builtin import terminal
+            from .tools.registry import ToolContext
+            result = json.loads(terminal(
+                ToolContext(config=self.config, cancelled=lambda: self._closing),
+                command))
+            if result.get("error"):
+                self._to_app(self._error, str(result["error"]))
+                return
+            output = (str(result.get("stdout") or "") + str(result.get("stderr") or "")).strip()
+            self._to_app(self._notice, f"! {command}  [exit {result.get('exit_code')}]",
+                         DIM)
+            if output:
+                for line in output.splitlines()[:40]:
+                    self._to_app(self._notice, line, DIM)
+        except Exception as exc:  # noqa: BLE001
+            self._to_app(self._error,
+                         f"local shell failed: {type(exc).__name__}: {exc}")
+
+    def action_palette(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        extras = [(name, command.description or "custom command")
+                  for name, command in self.custom_commands.items()]
+        self.push_screen(CommandPaletteScreen(extras),
+                         lambda command: self._command(command) if command else None)
+
+    def action_toggle_thinking(self) -> None:
+        self._show_thinking = not self._show_thinking
+        for row in self.query(".thought-row"):
+            row.display = self._show_thinking
+        self._notice(f"thinking {'shown' if self._show_thinking else 'hidden'}", DIM)
+
+    @staticmethod
+    def _widget_text(widget: Widget) -> str:
+        content = getattr(widget, "content", None)
+        markdown = getattr(widget, "_markdown", None)
+        parts = []
+        if isinstance(markdown, str):
+            parts.append(markdown)
+        if content is not None:
+            parts.append(str(content))
+        for child in getattr(widget, "children", []):
+            parts.append(AgentApp._widget_text(child))
+        return "\n".join(part for part in parts if part)
+
+    def action_search(self) -> None:
+        self.push_screen(InputScreen("Search transcript", "text to find"),
+                         lambda query: self._run_search(query) if query else None)
+
+    def _run_search(self, query: str) -> None:
+        needle = query.strip().lower()
+        if not needle:
+            return
+        self._clear_search_highlight()
+        self._search_term = needle
+        self._search_matches = [
+            widget for widget in self._descendants(self._view())
+            if not widget.children
+            and needle in self._widget_text(widget).lower()]
+        self._search_index = 0
+        self._notice(f"search: {len(self._search_matches)} match(es) for {query}", DIM)
+        if self._search_matches:
+            self._goto_match(0)
+
+    @staticmethod
+    def _descendants(widget: Widget):
+        for child in widget.children:
+            yield child
+            yield from AgentApp._descendants(child)
+
+    def _clear_search_highlight(self) -> None:
+        for widget in self._search_matches:
+            widget.remove_class("search-hit")
+
+    def _goto_match(self, index: int) -> None:
+        if not self._search_matches:
+            return
+        self._clear_search_highlight()
+        self._search_index = index % len(self._search_matches)
+        widget = self._search_matches[self._search_index]
+        parent = widget.parent
+        while parent is not None:
+            if isinstance(parent, ActivityGroup):
+                parent.set_expanded(True)
+                break
+            parent = parent.parent
+        widget.add_class("search-hit")
+        self._view().scroll_to_widget(widget, top=True, animate=False)
+        self._notice(f"match {self._search_index + 1}/{len(self._search_matches)}", DIM)
+
+    def action_search_next(self) -> None:
+        if self._search_term and self._search_matches:
+            self._goto_match(self._search_index + 1)
+        else:
+            self.action_search()
+
+    def action_toggle_mini(self) -> None:
+        self._mini = not self._mini
+        if self._mini:
+            self.add_class("mini")
+        else:
+            self.remove_class("mini")
+        self._last_size = (-1, -1)
+        self._apply_layout()
+        self._notice(f"mini mode {'on' if self._mini else 'off'}", SUCCESS)
+
+    def action_session_dialog(self) -> None:
+        rows = [(row["id"], row["title"], row["messages"])
+                for row in Session.list(self.config.session_dir)]
+        self.push_screen(SessionDialogScreen(rows, self.session.id,
+                                            empty_text=self._no_sessions()),
+                         self._handle_session_dialog)
+
+    def _no_sessions(self) -> str:
+        return f"No saved sessions in {self.config.session_dir}"
+
+    def _handle_session_dialog(self, choice: str) -> None:
+        if not choice:
+            return
+        action, _, value = choice.partition(":")
+        if action in {"open", "rename", "delete"} and self._busy:
+            self._notice("Press Esc to stop the active turn before switching sessions.",
+                         WARNING)
+            return
+        if action == "open":
+            self._resume_session(value)
+            return
+        if action == "new":
+            self._command("/new")
+            return
+        if action == "rename":
+            def apply(title: str) -> None:
+                if not title:
+                    return
+                try:
+                    session = Session.load(self.config.session_dir, value)
+                except ValueError as exc:
+                    self._error(str(exc))
+                    return
+                session.rename(title)
+                for index, existing in enumerate(self.sessions):
+                    if existing.id == session.id:
+                        self.sessions[index] = session
+                if session.id == self.session.id:
+                    self.session = session
+                    self.agent.session = session
+                    self._refresh()
+                self._notice(f"renamed {session.id}", SUCCESS)
+
+            self.push_screen(InputScreen("Rename session", "new title"), apply)
+            return
+        if action == "delete":
+            try:
+                session = Session.load(self.config.session_dir, value)
+            except ValueError as exc:
+                self._error(str(exc))
+                return
+            index = next((i for i, item in enumerate(self.sessions)
+                          if item.id == session.id), None)
+            session.delete()
+            if index is not None:
+                self.sessions.pop(index)
+                if index < self.session_index:
+                    self.session_index -= 1
+            self.session_index = min(self.session_index,
+                                     max(0, len(self.sessions) - 1))
+            if session.id == self.session.id:
+                remaining = Session.list(self.config.session_dir)
+                if remaining:
+                    try:
+                        self._resume_session(remaining[0]["id"])
+                    except ValueError:
+                        self._command("/new")
+                else:
+                    self._command("/new")
+            else:
+                self._notice(f"deleted {session.id}", SUCCESS)
+            self._refresh()
+
+    def action_model_picker(self, query: str = "") -> None:
+        if self._busy:
+            self._notice("wait for the current turn to finish", WARNING)
+            return
+        catalog = ModelCatalog(self.config)
+        choices = catalog.choices()
+        if not choices:
+            choices = []
+        items = [(choice.model, choice.detail) for choice in choices]
+        if not items:
+            items = [(self.config.model, "bundled default")]
+        picker = PickerScreen("model  ·  /connect to add providers", items,
+                              initial_query=query, label_for=model_label)
+        self.push_screen(picker, lambda value: self._apply_model(value) if value else None)
+        if not self.config.model_auto_fetch:
+            return
+        ttl = self.config.model_cache_ttl
+        stale = [spec.id for spec in provider_specs(self.config)
+                 if catalog.is_connected(spec) and catalog.is_stale(spec.id, ttl)]
+        if not stale:
+            def refresh_efforts() -> None:
+                try:
+                    from .efforts import refresh_if_stale as refresh_catalog
+
+                    refresh_catalog(self.config)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("effort catalog refresh failed", exc_info=exc)
+
+            self.call_after_refresh(
+                lambda: self.run_worker(refresh_efforts, thread=True))
+            return
+        def refresh() -> None:
+            def cancelled() -> bool:
+                return self._closing or not picker.is_mounted
+            catalog.refresh(stale, cancel=cancelled)
+            def apply() -> None:
+                if not cancelled():
+                    choices = catalog.choices()
+                    picker.set_items([(item.model, item.detail) for item in choices]
+                                     or [(self.config.model, "bundled default")])
+            self._to_app(apply)
+        self.call_after_refresh(lambda: self.run_worker(refresh, thread=True))
+
+    def _apply_model(self, value: str) -> None:
+        if self._busy:
+            self._notice("wait for the current turn to finish", WARNING)
+            return
+        catalog = ModelCatalog(self.config)
+        try:
+            resolved = catalog.require(value)
+        except ValueError as exc:
+            if str(exc).startswith("ambiguous"):
+                self.action_model_picker(value)
+            else:
+                self._error(str(exc))
+            return
+        self.config.model = resolved
+        self.agent._active_model = resolved
+        self.agent.runtime.model = resolved
+        if hasattr(self.agent.llm, "close"):
+            self.agent.llm.close()
+        self.agent.llm = LLM(self.config)
+        self.agent.context = ContextManager(self.config, self.agent.llm)
+        self.agent.last_prompt_tokens = None
+        self.agent.last_cached_tokens = None
+        self._ctx_percent = None
+        self._ctx_used = None
+        self._ctx_budget = None
+        catalog.record(resolved)
+        provider, _, model_name = resolved.partition("/")
+        suffix = ""
+        if not getattr(self.config, "reasoning_effort_auto", True):
+            current = sanitize_effort(
+                str(self.config.reasoning_effort or ""), provider, model_name,
+                levels_for(self.config, provider, model_name))
+            if current and current != self.config.reasoning_effort:
+                suffix += f"  ·  effort → {current}"
+                self.config.reasoning_effort = current
+        spec = next((item for item in provider_specs(self.config)
+                     if item.id == provider), None)
+        if spec is not None and not ModelCatalog(self.config).key_for(spec):
+            suffix += "  ·  no key: /connect"
+        self._notice(f"model → {model_label(resolved)} · {provider_label(provider)}{suffix}",
+                     SUCCESS)
+        self._refresh()
+
+    def _connect_provider(self, provider: str) -> None:
+        spec = next((item for item in provider_specs(self.config)
+                     if item.id == provider), None)
+        if spec is None:
+            self._error(f"unknown provider: {provider}")
+            return
+        if spec.custom:
+            self._notice("custom endpoints are managed with /custom-model", DIM)
+            return
+        auth = AuthStore()
+        existing = auth.get(spec.id) or (os.getenv(spec.env) if spec.env else "")
+        prompt = f"{spec.name} API key"
+        if spec.env:
+            prompt += f"\nEnvironment variable: {spec.env}"
+        if existing:
+            prompt += "\nEnter to keep the existing key"
+        def finish(value: str) -> None:
+            if value:
+                self._save_provider_key(spec, value)
+            elif existing:
+                self._use_existing_key(spec)
+
+        self.push_screen(
+            InputScreen(prompt, "Paste API key (hidden)", password=True), finish)
+
+    def _use_existing_key(self, spec) -> None:
+        from .models import LOCAL_PROVIDERS
+
+        AuthStore().enroll_without_key(spec.id, local=spec.id in LOCAL_PROVIDERS)
+        self._notice(f"{spec.name} · using existing credentials", DIM)
+        self._choose_provider_models(spec)
+
+    def _connect_custom(self) -> None:
+        from .ui.custom_model_wizard import CustomModelWizard
+
+        def finish(data: dict) -> None:
+            if not data:
+                return
+            from .providers import reserved_name
+
+            catalog = self.agent.providers
+            existing = set(catalog.endpoints)
+            name = data.get("name") or "custom"
+            if reserved_name(name):
+                name = f"custom-{name}"
+            base = name
+            index = 2
+            while name in existing or reserved_name(name):
+                name = f"{base}-{index}"
+                index += 1
+            try:
+                catalog.add(name, data["base_url"], "", kind=data.get("kind", "openai"))
+            except ValueError as exc:
+                self._error(str(exc))
+                return
+            key = str(data.get("api_key") or "").strip()
+            if key:
+                AuthStore().set(name, key)
+            self._choose_provider_models(
+                next(item for item in provider_specs(self.config)
+                     if item.id == name))
+
+        self.push_screen(CustomModelWizard(derive_name=True), finish)
+
+    def _save_provider_key(self, spec, value: str) -> None:
+        value = value.strip()
+        if not value:
+            return
+        self._notice(f"checking {spec.name}…", DIM)
+        token = self._begin_async()
+
+        def work() -> None:
+            models: list[str] = []
+            error = ""
+            try:
+                models = probe_models(spec.base_url, value, spec.kind,
+                                      extra_headers=spec.headers)
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+            self._to_app(self._provider_key_result, token, spec, value,
+                         models, error)
+
+        threading.Thread(target=work, daemon=True,
+                         name=f"connect-{spec.id}").start()
+
+    def _provider_key_result(self, token: int, spec, value: str,
+                             models: list[str], error: str) -> None:
+        if self._async_stale(token):
+            return
+        if error and "rejected" in error.lower():
+            self._error(f"{spec.name}: {error}")
+            return
+        if error:
+            self._notice(f"{spec.name}: saved, model list unavailable ({error})",
+                         WARNING)
+        AuthStore().set(spec.id, value)
+        if spec.env:
+            os.environ[spec.env] = value
+        catalog = ModelCatalog(self.config)
+        catalog.set_models(spec.id, models)
+        self._notice(f"connected {spec.name}" + (f" · {len(models)} models" if models else ""),
+                     SUCCESS)
+        current_provider = self.config.model.split("/", 1)[0]
+        if current_provider == spec.id:
+            self._apply_model(self.config.model)
+        if models:
+            self.action_model_picker(spec.id)
+        else:
+            self._choose_provider_models(spec)
+
+    def _choose_provider_models(self, spec) -> None:
+        token = self._begin_async()
+
+        def work() -> None:
+            catalog = ModelCatalog(self.config)
+            errors = catalog.refresh([spec.id])
+            self._to_app(self._provider_models_result, token, spec,
+                         [choice.model for choice in catalog.choices(spec.id)],
+                         errors.get(spec.id, ""))
+
+        threading.Thread(target=work, daemon=True,
+                         name=f"models-{spec.id}").start()
+
+    def _provider_models_result(self, token: int, spec, models: list[str],
+                                error: str) -> None:
+        if self._async_stale(token):
+            return
+        if models:
+            self.action_model_picker(spec.id)
+            return
+        self.push_screen(
+            InputScreen(f"{spec.name} · {error or 'no models discovered'}\n"
+                        "Enter a model id", "e.g. model-name"),
+            lambda model: self._add_manual_model(spec.id, model) if model else None)
+
+    def _add_manual_model(self, provider: str, model: str) -> None:
+        model = model.strip()
+        if not model:
+            return
+        if "/" not in model:
+            model = f"{provider}/{model}"
+        try:
+            ModelCatalog(self.config).add_model(provider, model.split("/", 1)[1])
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._notice(f"model added: {model}", SUCCESS)
+        self._apply_model(model)
+
+    def action_agent_picker(self) -> None:
+        if self._busy:
+            self._notice("wait for the current turn to finish", WARNING)
+            return
+        items = [
+            ("build", "primary coding agent"),
+            ("plan", "read-only planner"),
+            ("explore", "read-only research"),
+            ("general", "delegation worker"),
+        ]
+        self.push_screen(PickerScreen("agent", items),
+                         lambda value: self._apply_agent(value) if value else None)
+
+    def _apply_agent(self, value: str) -> None:
+        self._agent_role = value
+        if value == "plan":
+            self._command("/plan")
+        elif value == "build":
+            self._command("/build")
+        self._notice(f"agent → {value}", SUCCESS)
+        self._refresh()
+
+    def action_session_picker(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        rows = Session.list(self.config.session_dir)
+        titles = {row["id"]: row["title"] for row in rows}
+        items = [(row["id"], f"{row['messages']} msgs") for row in rows]
+        self.push_screen(PickerScreen("Sessions", items, label_for=titles.__getitem__,
+                                      empty_text=self._no_sessions()),
+                         lambda value: self._resume_session(value) if value else None)
+
+    def _resume_session(self, value: str) -> None:
+        if self._busy:
+            self._notice("Press Esc to stop the active turn before switching sessions.",
+                         WARNING)
+            return
+        try:
+            session = Session.load(self.config.session_dir, value)
+        except (ValueError, OSError) as exc:
+            self._error(scrub(str(exc)))
+            return
+        self._activate_session(session)
+        self._notice(f"resumed {session.display_title}", SUCCESS)
+
+    def action_toggle_tools(self) -> None:
+        groups = list(self.query(ActivityGroup))
+        if groups:
+            expand = any(not group.expanded for group in groups)
+            if expand:
+                self._hold_transcript_position()
+            for group in groups:
+                group.set_expanded(expand)
+            return
+        cards = self.query(".tool")
+        expand = any(not card.has_class("expanded") for card in cards)
+        for card in cards:
+            card.set_class(expand, "expanded")
+            for toggle in card.query(".toggle-tool"):
+                toggle.update("−" if expand else "+")
+
+    def action_stash(self) -> None:
+        prompt = self.query_one("#prompt", Composer)
+        if prompt.value.strip():
+            self._stash.append(prompt.value)
+            prompt.value = ""
+            self._notice(f"stashed draft ({len(self._stash)})", DIM)
+        elif self._stash:
+            prompt.value = self._stash.pop()
+            prompt.cursor_position = len(prompt.value)
+            self._notice("restored stashed draft", DIM)
+
+    def action_tab_next(self) -> None:
+        if self._busy:
+            self._notice("wait for the current turn to finish", WARNING)
+            return
+        if len(self.sessions) < 2:
+            return
+        self.session_index = (self.session_index + 1) % len(self.sessions)
+        self._activate_session(self.sessions[self.session_index])
+
+    def _suggestion_view(self) -> VerticalScroll | None:
+        try:
+            return self.query_one("#suggestions", VerticalScroll)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return None
+
+    def _hide_suggestions(self) -> None:
+        self.remove_class("suggesting")
+        self._suggestions = []
+        self._suggestion_rows = []
+        self._suggestion_index = 0
+        view = self._suggestion_view()
+        if view is not None:
+            view.remove_class("visible")
+
+    def _render_suggestions(self) -> None:
+        view = self._suggestion_view()
+        if view is None:
+            return
+        view.remove_children()
+        self._suggestion_rows = [
+            Static(command, classes="suggestion-row", markup=False)
+            for command in self._suggestions
+        ]
+        self._suggestion_rows[0].add_class("selected")
+        view.mount_all(self._suggestion_rows)
+        view.add_class("visible")
+        self.add_class("suggesting")
+        view.scroll_home(animate=False)
+
+    def _move_suggestion(self, offset: int) -> None:
+        rows = self._suggestion_rows
+        view = self._suggestion_view()
+        if not rows or view is None:
+            return
+        rows[self._suggestion_index].remove_class("selected")
+        self._suggestion_index = (self._suggestion_index + offset) % len(rows)
+        row = rows[self._suggestion_index]
+        row.add_class("selected")
+        view.scroll_to_widget(row, animate=False)
+
+    def _execute_slash(self, command: str) -> None:
+        """Run a highlighted command immediately, without a second Enter."""
+        if not command:
+            return
+        prompt = self.query_one("#prompt", Composer)
+        prompt.value = ""
+        self._hide_suggestions()
+        if command == "/resume":
+            self.action_session_dialog()
+            return
+        argument_prompt = self.commands.argument_prompt(command)
+        if argument_prompt:
+            def finish(value: str) -> None:
+                if value.strip():
+                    self._command(f"{command} {value.strip()}")
+            self.push_screen(
+                InputScreen(argument_prompt, "required",),
+                finish)
+            return
+        self._command(command)
+
+    def on_text_area_changed(self, event) -> None:
+        self._on_value_changed(str(event.text_area.text))
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._on_value_changed(event.value)
+
+    def _on_value_changed(self, value: str) -> None:
+        if value.startswith("/") and not any(char.isspace() for char in value):
+            self._suggestions = [
+                name for name in self.commands.names() if name.startswith(value.lower())
+            ]
+            self._suggestion_index = 0
+            if self._suggestions:
+                self._render_suggestions()
+                return
+        self._hide_suggestions()
+
+    def on_key(self, event: events.Key) -> None:
+        if self._approval_event is not None:
+            self._permission_key(event)
+            return
+        try:
+            if self.query_one("#effort", EffortBar).has_class("visible"):
+                self._effort_key(event)
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        if self._suggestions:
+            if event.key in {"down", "tab"}:
+                self._move_suggestion(1)
+                event.stop()
+                return
+            if event.key in {"up", "shift+tab"}:
+                self._move_suggestion(-1)
+                event.stop()
+                return
+            if event.key == "escape":
+                self._hide_suggestions()
+                event.stop()
+                return
+        if event.key == "escape" and self._busy and not isinstance(
+                self.screen, ModalScreen):
+            self.action_interrupt()
+            event.stop()
+            return
+        if event.key not in {"up", "down"}:
+            return
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return
+        if self.focused is not prompt or not self._prompt_history:
+            return
+        if "\n" in prompt.value:
+            return
+        self.action_prompt_history(-1 if event.key == "up" else 1)
+        event.stop()
+
+    def action_prompt_history(self, direction: int) -> None:
+        prompt = self.query_one("#prompt", Composer)
+        if self.focused is not prompt or self._approval_event is not None or not self._prompt_history:
+            return
+        end = len(self._prompt_history)
+        if direction < 0 and self._prompt_index == end:
+            self._history_draft = prompt.value
+            self._history_cursor = prompt.cursor_location
+        self._prompt_index = max(0, min(end, self._prompt_index + direction))
+        if self._prompt_index == end:
+            prompt.value = self._history_draft
+            prompt.cursor_location = self._history_cursor
+        else:
+            prompt.value = self._prompt_history[self._prompt_index]
+
+    def on_unmount(self) -> None:
+        self._closing = True
+        self._alive.clear()
+        self.cancelled.set()
+        if self._approval_event is not None:
+            self._approval_value = "d"
+            self._approval_event.set()
+        try:
+            self.agent.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+
+    def action_interrupt(self) -> bool:
+        # Priority bindings run before modal bindings. Let the modal own Escape.
+        if isinstance(self.screen, ModalScreen):
+            return False
+        try:
+            bar = self.query_one("#effort", EffortBar)
+            if bar.has_class("visible"):
+                self._close_effort()
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        if self._approval_event is not None:
+            bar = self.query_one("#permission", PermissionBar)
+            if bar.has_class("editing"):
+                bar.stop_edit()
+            elif bar.has_class("question"):
+                self._resolve_permission("")
+            else:
+                self._resolve_permission("d")
+            return True
+        if self._suggestions:
+            self._hide_suggestions()
+            return True
+        if not self._busy:
+            return True
+        self.cancelled.set()
+        self._last_update_text = "Stopping after the current operation…"
+        self._wait_second = -1
+        self._update_run_indicator()
+        self._update_wait()
+        self._refresh()
+        return True
+
+    # ------------------------------------------------------------------ #
+    # Slash commands
+    # ------------------------------------------------------------------ #
+    def _command(self, line: str) -> None:
+        parts = line.split(maxsplit=1)
+        if not parts:
+            return
+        cmd = parts[0].lower()
+        value = parts[1].strip() if len(parts) > 1 else ""
+        handler = self.commands.handler(cmd) or HANDLERS.get(cmd)
+        if handler is None:
+            custom = self.custom_commands.get(cmd)
+            if custom is None:
+                self._error(f"unknown command {cmd} — /help")
+                return
+            if self._busy:
+                self._notice("wait for the current turn to finish", WARNING)
+                return
+            from .tools.registry import ToolContext, get
+
+            terminal = get("terminal")
+            if terminal is None:
+                self._error("terminal tool unavailable")
+                return
+            blocks = custom.shell_blocks(value)
+            if blocks and self.config.sandbox == "required":
+                self._error("Custom shell blocks have no kernel isolation")
+                return
+            for command in blocks:
+                decision = self.policy.check(
+                    terminal, {"command": command},
+                    ToolContext(config=self.config, ask_user=None))
+                if not decision.allowed:
+                    self._error(f"custom command shell blocked: {decision.reason}")
+                    return
+
+            def check_shell(command: str) -> tuple[bool, str]:
+                return command.strip() in blocks, "command did not pass policy review"
+
+            expanded = custom.expand(value, self.config.workdir,
+                                     self.config.max_output, check=check_shell)
+            self._submit(expanded)
+            return
+        try:
+            handler(self, value)
+        except Exception as exc:  # noqa: BLE001
+            self._error(f"{cmd} failed: {type(exc).__name__}: {exc}")
+
+    def _compact_worker(self) -> None:
+        try:
+            message = self.agent.compact_now()
+            self._to_app(self._notice, message, SUCCESS)
+            self._to_app(self._refresh_transcript)
+        except Exception as exc:  # noqa: BLE001
+            self._to_app(self._error, str(exc))
+        finally:
+            self._to_app(self._done)
+
+    # ------------------------------------------------------------------ #
+    # Session replay
+    # ------------------------------------------------------------------ #
+    def _refresh_transcript(self) -> None:
+        """Redraw the visible transcript after history is replaced."""
+        view = self._view()
+        view.remove_children()
+        view.follow_end()
+        self._history.clear()
+        self._turn_checks.clear()
+        self._set_landing(not self.session.messages)
+        if self.session.messages:
+            self._replay_session()
+        self._refresh()
+
+    def _replay_session(self) -> None:
+        messages = self.session.messages[-40:]
+        if len(self.session.messages) > len(messages):
+            self._notice(f"showing the last {len(messages)} messages", FAINT)
+        calls: dict[str, dict[str, Any]] = {}
+        receipts = {str(row.get("id")): row for row in self.session.ui_turns()}
+        displayed: set[str] = set()
+        active = ""
+        milestones: list[dict[str, str]] = []
+
+        def show_milestones(anchor: str | None = None, *, when: str = "after") -> None:
+            outstanding = []
+            for item in milestones:
+                # Do not replay a "Next" note at the end if its tool was trimmed.
+                matches = "before" not in item if anchor is None else item.get(when) == anchor
+                if matches:
+                    self._add_progress(str(item.get("text") or ""))
+                else:
+                    outstanding.append(item)
+            milestones[:] = outstanding
+
+        def finish_replay() -> None:
+            if not active or active not in receipts or active in displayed:
+                return
+            show_milestones()
+            receipt = receipts[active]
+            self._add_answer(str(receipt.get("answer") or ""))
+            self._turn_result({**receipt, "_replay": True})
+            displayed.add(active)
+
+        def start_replay(turn: str, prompt: str | None = None) -> None:
+            nonlocal active
+            finish_replay()
+            active = turn
+            if prompt is not None:
+                self._add_user(prompt)
+            milestones[:] = [item for item in receipts.get(turn, {}).get("milestones", [])
+                             if isinstance(item, dict)]
+            show_milestones("")
+
+        for index in range(len(self.session.messages) - len(messages) - 1, -1, -1):
+            earlier = self.session.messages[index].get("ui_turn")
+            if isinstance(earlier, str) and earlier:
+                start_replay(earlier)
+                break
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            content = str(message.get("content") or "")
+            if role == "user":
+                turn = message.get("ui_turn")
+                if isinstance(turn, str) and turn:
+                    start_replay(turn, content)
+                elif content.startswith("CONVERSATION SUMMARY:"):
+                    self._notice("conversation summary", FAINT)
+                elif not active:
+                    self._add_user(content)
+            elif role == "assistant":
+                turn = message.get("ui_turn")
+                if isinstance(turn, str) and turn and turn != active:
+                    start_replay(turn)
+                tool_calls = message.get("tool_calls") or []
+                if tool_calls and (note := _progress_note(content)):
+                    self._add_progress(note)
+                elif not tool_calls and not active and not completion_claim(content):
+                    self._add_answer(content)
+                for call in tool_calls if isinstance(tool_calls, list) else ():
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function", {})
+                    if not isinstance(function, dict):
+                        continue
+                    name = function.get("name", "tool")
+                    try:
+                        args = json.loads(function.get("arguments") or "{}")
+                    except (ValueError, TypeError):
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    show_milestones(str(call.get("id") or ""), when="before")
+                    card, head, gutter, output, row, toggle = self._tool_card(name, args)
+                    self._add_activity(card, activity_category(name))
+                    calls[call.get("id", "")] = {
+                        "name": name, "args": args, "card": card, "head": head,
+                        "gutter": gutter, "output": output, "row": row,
+                        "toggle": toggle, "group": self._activity,
+                    }
+            elif role == "tool":
+                info = calls.pop(message.get("tool_call_id", ""), None)
+                if info is not None:
+                    self._update_tool(info, content)
+                show_milestones(str(message.get("tool_call_id") or ""))
+        finish_replay()
+        for info in calls.values():
+            self._update_tool(info, '{"error":"No result recorded for this tool call."}')
+        if not receipts and not active and messages:
+            legacy = self.session.latest_trace_finish()
+            if legacy:
+                self._turn_result({**legacy, "show_verdict": True})
+        if not self.session.messages:
+            self._show_welcome()
+
+
+def run_tui(model: str | None = None, resume: str | None = None) -> None:
+    try:
+        from .models import ModelCatalog
+
+        cfg = ModelCatalog(load_config()).configured(model)
+        session = Session.load(cfg.session_dir, resume) if resume else None
+    except ValueError as exc:
+        from rich.console import Console
+        Console(stderr=True).print(f"[red]ember: {exc}[/red]")
+        return
+    AgentApp(cfg, session=session).run()

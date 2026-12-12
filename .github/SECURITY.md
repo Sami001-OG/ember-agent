@@ -1,0 +1,1 @@
+Report vulnerabilities in the latest release through [private reporting](https://github.com/Sami001-OG/ember-agent/security/advisories/new). Include the version, OS, approval and sandbox modes, and a minimal reproduction using synthetic data. Never attach keys, raw sessions or private project files.

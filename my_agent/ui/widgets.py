@@ -1,0 +1,365 @@
+"""Reusable transcript widgets for the TUI."""
+
+
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+import time
+from collections import Counter
+from collections.abc import Callable
+
+from rich.text import Text
+from textual.containers import Horizontal, Vertical
+from textual.binding import Binding
+from textual.widgets import Markdown, Static, TextArea
+
+from .theme import ACCENT, DIM, ERROR, FAINT, SUCCESS, _one_line
+
+
+
+class UserMessage(Horizontal):
+    """Literal prompt text with a small, non-selectable role cue."""
+
+    def __init__(self, prompt: str) -> None:
+        super().__init__(
+            Static("›", classes="user-chevron", markup=False),
+            Static(prompt, classes="user-text", markup=False),
+            classes="user",
+        )
+
+
+class ThoughtRow(Horizontal):
+    can_focus = True
+    BINDINGS = [
+        Binding("enter", "toggle", "Toggle", show=False),
+        Binding("space", "toggle", "Toggle", show=False),
+    ]
+
+    def __init__(self, thought: str) -> None:
+        self.full_text = thought
+        self.expanded = False
+        self.toggle = Static("+", classes="toggle toggle-thought", markup=False)
+        self.text = Static(_one_line(thought, 100), classes="thought-text", markup=False)
+        self.text.full_text = thought
+        self.text.expanded = False
+        super().__init__(
+            self.toggle,
+            Static("✻", classes="thought-prefix", markup=False),
+            self.text,
+            classes="thought-row",
+        )
+
+    def set_text(self, thought: str) -> None:
+        self.full_text = thought
+        self.text.full_text = thought
+        self.text.update(thought if self.expanded else _one_line(thought, 100))
+
+    def toggle_expanded(self) -> bool:
+        self.expanded = not self.expanded
+        self.text.expanded = self.expanded
+        self.text.update(self.full_text if self.expanded else _one_line(self.full_text, 100))
+        self.toggle.update("−" if self.expanded else "+")
+        return self.expanded
+
+    def action_toggle(self) -> None:
+        self.toggle_expanded()
+
+
+class ProgressRow(Horizontal):
+    """A short, always-visible progress note chosen by the model.
+
+    Detailed reasoning and tool output remain collapsible. This row is the
+    model speaking to the user in the middle of a turn, not a raw thought.
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__(
+            Static("✦", classes="progress-spark", markup=False),
+            Static(text, classes="progress-text", markup=False),
+            classes="progress-row",
+        )
+
+
+class WaitRow(Horizontal):
+    """A quiet heartbeat shown only while the model has been silent."""
+
+    def __init__(self) -> None:
+        self.text = Static("", classes="wait-text", markup=False)
+        super().__init__(self.text, classes="wait-row")
+
+    def update_elapsed(self, seconds: int, last: str = "", *, model_wait: bool = False) -> None:
+        if last.startswith(("Retrying model", "Stopping")):
+            label = _one_line(last, 70)
+        elif model_wait:
+            label = f"No new model output · {seconds}s"
+            if last.startswith("Receiving "):
+                label += f" · last: {_one_line(last, 60)}"
+        else:
+            label = f"still working · {seconds}s"
+            if last:
+                label += f" · {_one_line(last, 70)}"
+        self.text.update(label)
+
+
+class AnswerBlock(Vertical):
+    """Keep live prose and settled Markdown at the same reading origin."""
+
+    def __init__(self, answer: str | Static) -> None:
+        super().__init__(
+            Markdown(answer, classes="answer") if isinstance(answer, str) else answer,
+            classes="answer-row",
+        )
+
+    def settle(self, answer: str, preview: Static,
+               after_layout: Callable[[], None]) -> None:
+        """Render Markdown off-screen, then swap it into the existing row."""
+        async def swap() -> None:
+            if not self.is_attached:
+                return
+            markdown = Markdown(answer, classes="answer")
+            markdown.display = False
+            await self.mount(markdown)
+            # Markdown renders its constructor source on mount. Only parse
+            # again if that mount did not complete for some reason.
+            if markdown.source != answer:
+                await markdown.update(answer)
+            if self.is_attached:
+                with self.app.batch_update():
+                    preview.display = False
+                    markdown.display = True
+                    preview.remove()
+                after_layout()
+
+        self.call_after_refresh(swap)
+
+
+CATEGORY_LABELS = {
+    "thought": ("thought", "thoughts"),
+    "command": ("command", "commands"),
+    "edit": ("edit", "edits"),
+    "read": ("read", "reads"),
+    "web": ("web call", "web calls"),
+    "task": ("task", "tasks"),
+    "verify": ("check", "checks"),
+    "other": ("action", "actions"),
+}
+
+_TOOL_CATEGORIES = {
+    "terminal": "command", "process": "command",
+    "write_file": "edit", "patch": "edit", "edit": "edit",
+    "apply_patch": "edit",
+    "read_file": "read", "list_directory": "read", "glob": "read",
+    "grep": "read", "ast_diagnostics": "read", "ast_references": "read",
+    "ast_symbols": "read", "project_context": "read",
+    "session_search": "read",
+    "web_search": "web", "web_fetch": "web", "webfetch": "web",
+    "http_request": "web",
+    "subagent": "task", "delegate_task": "task", "task": "task",
+    "verify": "verify",
+}
+
+
+def activity_category(tool_name: str) -> str:
+    return _TOOL_CATEGORIES.get(tool_name, "other")
+
+
+class ActivityGroup(Vertical):
+    """One collapsible run of thoughts and tool calls for a turn."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("enter", "toggle", "Toggle", show=False),
+        Binding("space", "toggle", "Toggle", show=False),
+    ]
+
+    def __init__(self) -> None:
+        self.expanded = False
+        self.counts: Counter[str] = Counter()
+        self.errors = 0
+        self.pending: list[tuple[object, str]] = []
+        self.toggle = Static("▸", classes="activity-toggle", markup=False)
+        self.summary = Static("", classes="activity-summary", markup=False)
+        self.body = Vertical(classes="activity-body")
+        super().__init__(
+            Horizontal(self.toggle, self.summary, classes="activity-head"),
+            self.body,
+            classes="activity",
+        )
+
+    def add(self, widget, category: str) -> None:
+        self.counts[category] += 1
+        if self.body.is_mounted:
+            self.body.mount(widget)
+        else:
+            # The group is still being attached to the transcript.
+            self.pending.append((widget, category))
+        self._refresh_summary()
+        self._scroll()
+
+    def mark_error(self) -> None:
+        self.errors += 1
+        self.add_class("has-errors")
+        self._refresh_summary()
+
+    def on_mount(self) -> None:
+        for widget, _category in self.pending:
+            self.body.mount(widget)
+        self.pending.clear()
+        self._refresh_summary()
+
+    def _refresh_summary(self) -> None:
+        text = Text(no_wrap=True, overflow="ellipsis")
+        if self.errors:
+            text.append(f"{self.errors} failed", style="bold")
+        for category, (singular, plural) in CATEGORY_LABELS.items():
+            count = self.counts.get(category, 0)
+            if count:
+                if text:
+                    text.append(" · ")
+                text.append(f"{count} {singular if count == 1 else plural}")
+        self.summary.update(text)
+        self.summary.tooltip = text.plain or None
+
+    def _scroll(self) -> None:
+        try:
+            self.app._scroll_if_sticky()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.expanded = bool(expanded)
+        self.set_class(self.expanded, "expanded")
+        self.toggle.update("▾" if self.expanded else "▸")
+        # One activity toggle reveals the complete section: thoughts, tool
+        # headers, and the tool outputs nested inside each card.
+        for card in self.body.query(ToolCard):
+            card.set_class(self.expanded, "expanded")
+            card.tool_toggle.update("−" if self.expanded else "+")
+
+    def toggle_expanded(self) -> bool:
+        if not self.expanded:
+            self.app._hold_transcript_position()
+        self.set_expanded(not self.expanded)
+        return self.expanded
+
+    def action_toggle(self) -> None:
+        self.toggle_expanded()
+
+
+def format_tool_output(lines: list[str] | Text, is_error: bool = False) -> Text:
+    """Render diff/shell lines with semantic colors instead of one flat block."""
+    if isinstance(lines, Text):
+        return lines
+    text = Text()
+    for index, line in enumerate(lines):
+        value = str(line)
+        if value.startswith(("+++", "---")):
+            style = FAINT
+        elif value.startswith("+"):
+            style = SUCCESS
+        elif value.startswith("-"):
+            style = ERROR
+        elif value.startswith("@@"):
+            style = ACCENT
+        elif value.lower().startswith(("exit ", "failed", "error")):
+            style = ERROR if is_error or "0" not in value else DIM
+        else:
+            style = None
+        if index:
+            text.append("\n")
+        text.append(value, style=style)
+    return text
+
+
+class ToolCard(Vertical):
+    """One tool call with status, duration, and collapsible evidence."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("enter", "toggle", "Toggle", show=False),
+        Binding("space", "toggle", "Toggle", show=False),
+    ]
+
+    def __init__(self, name: str, head: Text) -> None:
+        self.tool_name = name
+        self.started = time.monotonic()
+        self.duration = 0.0
+        self.tool_toggle = Static("+", classes="toggle toggle-tool", markup=False)
+        self.tool_head = Static(head, classes="tool-head", markup=False)
+        self.tool_state = Static("running", classes="tool-state", markup=False)
+        self.tool_gutter = Static("", classes="tool-gutter", markup=False)
+        self.tool_output = Static("", classes="tool-output", markup=False)
+        self.tool_row = Horizontal(self.tool_gutter, self.tool_output,
+                                   classes="tool-output-row")
+        super().__init__(
+            Horizontal(self.tool_toggle, self.tool_head, self.tool_state,
+                       classes="tool-head-row"),
+            self.tool_row,
+            classes="tool running",
+        )
+
+    def finish(self, head: Text, lines: list[str] | Text, is_error: bool,
+               elapsed: float) -> None:
+        self.duration = elapsed
+        self.tool_head.update(head)
+        self.tool_gutter.update("╰")
+        self.tool_output.update(format_tool_output(lines, is_error))
+        state = "failed" if is_error else ""
+        self.tool_state.update(state)
+        self.remove_class("running")
+        self.add_class("error" if is_error else "ok")
+        if is_error:
+            self.add_class("expanded")
+            self.tool_toggle.update("−")
+
+    def toggle_expanded(self) -> bool:
+        expanded = not self.has_class("expanded")
+        self.set_class(expanded, "expanded")
+        self.tool_toggle.update("−" if expanded else "+")
+        return expanded
+
+    def action_toggle(self) -> None:
+        self.toggle_expanded()
+
+
+class Composer(TextArea):
+    """Multiline prompt: Enter sends, Ctrl+J inserts a newline."""
+
+    BINDINGS = [
+        Binding("enter", "submit_prompt", "Send", show=False, priority=True),
+        Binding("ctrl+j", "insert_newline", "Newline", show=False),
+    ]
+
+    def action_submit_prompt(self) -> None:
+        app = self.app
+        handler = getattr(app, "_handle_text", None)
+        if handler is None:
+            return
+        text = self.text.strip()
+        self.text = ""
+        handler(text)
+
+    def action_insert_newline(self) -> None:
+        self.insert("\n")
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, new: str) -> None:
+        self.text = str(new or "")
+        lines = self.text.split("\n")
+        self.cursor_location = (len(lines) - 1, len(lines[-1]))
+
+    @property
+    def cursor_position(self) -> int:
+        return self.cursor_location[1]
+
+    @cursor_position.setter
+    def cursor_position(self, index: int) -> None:
+        self.cursor_location = (0, max(0, int(index)))

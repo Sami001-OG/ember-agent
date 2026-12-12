@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install coverage pyflakes
+      - name: Compile
+        run: python -m compileall -q my_agent tests
+      - name: Lint (undefined names / unused imports)
+        run: python -m pyflakes my_agent tests
+      - name: Offline tests with coverage
+        run: |
+          coverage run --source=my_agent -m tests.offline_validation
+          coverage report --fail-under=79
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build and install
+        run: |
+          pip install build
+          python -m build --wheel
+          pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          ember --version
+          python -c "import my_agent, pathlib; p=pathlib.Path(my_agent.__file__).resolve(); print('installed:', p); assert 'site-packages' in p.parts or 'dist-packages' in p.parts; s=p.parent/'assets'/'skills'; print('bundled skills:', len(list(s.rglob('SKILL.md')))); assert len(list(s.rglob('SKILL.md'))) >= 3"
+
+  desktop-compatibility:
+    name: Desktop compatibility (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install .
+      - name: CLI startup
+        run: |
+          ember --version
+          ember doctor --offline
+      - name: Native launcher (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./run.sh --version
+      - name: Native launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./run.ps1 --version
+      - name: Persistence, process and adaptive TUI
+        run: python -m unittest tests.test_provider_streaming tests.test_request_cache tests.test_request_deadline tests.test_sandbox_required tests.test_tui_redesign tests.test_checkpoint_bounds tests.test_cross_platform tests.test_reliability.ReliabilityTests.test_two_process_writers_preserve_repeated_messages tests.test_reliability.ReliabilityTests.test_no_concurrent_agent_turn_lease tests.test_reliability.ReliabilityTests.test_interrupted_utf8_tail_recovers_and_accepts_new_append -v
+      - name: Silent model and retry indicator
+        run: python -m unittest tests.test_tui_integration.TUIIntegrationTests.test_long_silence_shows_heartbeat_and_next_event_clears_it -v

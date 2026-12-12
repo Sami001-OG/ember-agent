@@ -1,0 +1,510 @@
+"""Context-window budgeting: estimation, offloading, trimming, summarization.
+
+
+Strategy applied before every model call:
+  1. Estimate tokens (chars/4, calibrated against real API usage when available).
+  2. Offload oversized tool results to disk, leaving a readable pointer.
+  3. Collapse older tool results to one-line placeholders.
+  4. Summarize the older half of the conversation into a handoff.
+  5. As a last resort, hard-trim the oldest messages (always keeping the goal).
+"""
+
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+import copy
+import json
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from .sanitize import render_turn_facts, repair_tool_pairs
+from .usage import CompactionCooldown, ImageTokenCost, UsageAnchor, rough_tokens
+
+
+# Known context windows (conservative values). Prefix-matched against model id.
+MODEL_WINDOWS: dict[str, int] = {
+    "nvidia/nemotron": 128_000,
+    "nvidia/llama": 128_000,
+    "mistralai/mistral-large": 256_000,
+    "moonshotai/kimi": 200_000,
+    "gpt-4o": 128_000,
+    "gpt-4.1": 1_000_000,
+    "o3": 200_000,
+    "claude-sonnet": 200_000,
+    "claude-opus": 200_000,
+    "gemini-2": 1_000_000,
+    "llama-3.3": 128_000,
+    "deepseek/deepseek-v4.1": 1_048_576,
+}
+
+
+def config_model(config: Any) -> str:
+    return str(getattr(config, "model", "") or "")
+
+
+def _without_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop persisted reasoning; it is never sent back to a provider."""
+    if not any("reasoning" in message for message in messages):
+        return messages
+    return [{key: value for key, value in message.items() if key != "reasoning"}
+            for message in messages]
+
+
+def estimate_tokens(messages: list[dict[str, Any]], calibration: float = 1.0) -> int:
+    """Cheap, provider-independent estimate. Calibration corrects systematic drift."""
+    text = json.dumps(_without_reasoning(messages), ensure_ascii=False, default=str)
+    return max(1, int(len(text) / 4 * calibration))
+
+
+class ContextManager:
+    def __init__(self, config: Any, llm: Any = None) -> None:
+        self.config = config
+        self.llm = llm
+        self.window = config.context_window or self._infer_window(config.model)
+        self.reserve = config.context_reserve
+        self.max_tool_result = config.context_max_tool_result
+        self.dump_dir = Path(config.context_dump_dir)
+        self.dump_dir.mkdir(parents=True, exist_ok=True)
+        self.calibration = 1.0
+        self.eager_compact = getattr(config, "eager_compact", True)
+        self.offloads: list[dict[str, str]] = []
+        self.last_report: dict[str, Any] = {}
+        self.anchor: UsageAnchor | None = None
+        self._image_cache_len = 0
+        self._image_cache_count = 0
+        self._image_cache_shape: tuple[str, ...] = ()
+        self._anchor_limit = int(getattr(config, "context_anchor_limit", 2000))
+        self.cooldown = CompactionCooldown()
+        self.image_costs = ImageTokenCost(
+            Path(config.context_dump_dir) / "image_costs.json")
+        self.threshold = float(getattr(config, "compression_threshold", 0.5))
+        self.hygiene = float(getattr(config, "hygiene_threshold", 0.85))
+        self._cache_len = 0
+        self._cache_estimate = 0
+        self._cache_anchor: tuple[str, int, str, int, float] | None = None
+        self.incremental_hits = 0
+
+    def set_model(self, model: str) -> None:
+        """Recompute an inferred context window after a fallback model swap."""
+        if not getattr(self.config, "context_window", 0):
+            self.window = self._infer_window(model)
+            self.anchor = None
+
+    @staticmethod
+    def _infer_window(model: str) -> int:
+        lowered = model.lower()
+        for prefix, size in MODEL_WINDOWS.items():
+            if prefix in lowered:
+                return size
+        return 32_000
+
+    @property
+    def budget(self) -> int:
+        return max(1024, self.window - self.reserve)
+
+    def fits_summary(self, messages: list[dict[str, Any]], output_budget: int) -> bool:
+        return self._estimate(messages) <= self.window - max(self.reserve, output_budget)
+
+    def input_size(self, messages: list[dict[str, Any]]) -> int:
+        """Estimated input tokens, calibrated when the provider supplies usage."""
+        return self._estimate(messages)
+
+    def _estimate(self, messages: list[dict[str, Any]]) -> int:
+        if self.anchor is not None and self.anchor.applies(messages):
+            return self.anchor.estimate(messages)
+        # Append-only conversations are the common case: estimate the cached
+        # prefix once and only price the new tail. A changed prefix or system
+        # message (or a new calibration) falls back to a full estimate.
+        if self._cache_anchor is not None and len(messages) >= self._cache_len:
+            anchor = messages[self._cache_len - 1] if self._cache_len else None
+            if anchor is not None:
+                prefix = messages[0]
+                key = (
+                    str(anchor.get("role") or ""),
+                    hash(str(anchor.get("content") or "")),
+                    str(prefix.get("role") or ""),
+                    hash(str(prefix.get("content") or "")),
+                    self.calibration,
+                )
+                if key == self._cache_anchor:
+                    tail = messages[self._cache_len:]
+                    total = self._cache_estimate + (
+                        estimate_tokens(tail, self.calibration) if tail else 0)
+                    self.incremental_hits += 1
+                    return total
+        total = estimate_tokens(messages, self.calibration)
+        if messages:
+            last, first = messages[-1], messages[0]
+            self._cache_anchor = (
+                str(last.get("role") or ""),
+                hash(str(last.get("content") or "")),
+                str(first.get("role") or ""),
+                hash(str(first.get("content") or "")),
+                self.calibration,
+            )
+            self._cache_len = len(messages)
+            self._cache_estimate = total
+        return total
+
+    def _reset_estimate(self) -> None:
+        self._cache_anchor = None
+        self._cache_len = 0
+        self._cache_estimate = 0
+        self._image_cache_len = 0
+        self._image_cache_count = 0
+        self._image_cache_shape = ()
+
+    def reset_estimate(self) -> None:
+        """Drop the append-only estimate cache, keeping the usage anchor."""
+        self._reset_estimate()
+
+    def invalidate_history(self) -> None:
+        """Drop caches after history replacement, rewind or session switching.
+
+        Append-only updates are detected automatically. Replacing or mutating
+        messages in place cannot be detected without rescanning every row, so
+        callers that rewind, redo, compact or swap sessions must say so.
+        """
+        self.anchor = None
+        self._reset_estimate()
+
+    @staticmethod
+    def _image_shape(message: dict[str, Any]) -> tuple[str, ...]:
+        content = message.get("content")
+        if not isinstance(content, list):
+            return ()
+        return tuple(
+            "image" if isinstance(block, dict)
+            and block.get("type") in {"image", "image_url"} else "other"
+            for block in content
+        )
+
+    def stats(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        used = self._estimate(messages)
+        return {
+            "window": self.window,
+            "budget": self.budget,
+            "used": used,
+            "remaining": max(0, self.budget - used),
+            "percent": round(100 * used / self.budget, 1),
+            "messages": len(messages),
+            "tool_results": sum(1 for m in messages if m.get("role") == "tool"),
+            "offloaded": len(self.offloads),
+            "image_token_cost": self.image_costs.get(config_model(self.config)),
+        }
+
+    def calibrate(self, usage: dict[str, Any], messages: list[dict[str, Any]]) -> None:
+        actual = usage.get("prompt_tokens") or usage.get("input_tokens")
+        guess = self._estimate(messages)
+        if actual and guess and 0.5 <= actual / guess <= 2.5:
+            self.calibration = 0.9 * self.calibration + 0.1 * (actual / guess)
+        if actual:
+            images = self._image_count(messages)
+            self.image_costs.observe(
+                config_model(self.config), guess or rough_tokens(messages),
+                int(actual), images)
+            # The anchor's prefix fingerprint is O(history). For very long
+            # sessions the incremental estimator is already append-only and
+            # avoids re-hashing thousands of unchanged messages every step.
+            if len(messages) <= self._anchor_limit:
+                self.anchor = UsageAnchor.capture(
+                    usage, messages, config_model(self.config))
+            else:
+                self.anchor = None
+
+    def _image_count(self, messages: list[dict[str, Any]]) -> int:
+        last_shape = self._image_shape(messages[-1]) if messages else ()
+        # A same-length replacement or an image added to the newest message
+        # changes its shape and must be recounted. Truncation always resets.
+        if (len(messages) < self._image_cache_len
+                or (len(messages) == self._image_cache_len
+                    and last_shape != self._image_cache_shape)):
+            self._image_cache_len = 0
+            self._image_cache_count = 0
+        count = self._image_cache_count
+        for message in messages[self._image_cache_len:]:
+            count += self._image_shape(message).count("image")
+        self._image_cache_len = len(messages)
+        self._image_cache_count = count
+        self._image_cache_shape = last_shape
+        return count
+
+    # ------------------------------------------------------------------ #
+    def fit(self, messages: list[dict[str, Any]], emit: Callable | None = None, *,
+            observe_usage: Callable | None = None,
+            warm_summarize: Callable[[list[dict[str, Any]]], str | None] | None = None,
+            allow_llm: bool = True,
+            ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if not self.eager_compact:
+            before = self._estimate(messages)
+            if (before <= self.budget
+                    and before < self.window * self.threshold):
+                report = {"changed": False, "offloaded": 0, "collapsed": 0,
+                          "summarized": False, "trimmed": 0}
+                self.last_report = {**self.stats(messages), **report}
+                return self._sanitize_tool_pairs(messages), report
+        working: list[dict[str, Any]] = copy.deepcopy(messages)
+        report: dict[str, Any] = {
+            "changed": False, "offloaded": 0, "collapsed": 0,
+            "summarized": False, "trimmed": 0,
+        }
+        if self.eager_compact:
+            report.update(self._compact_history(working))
+            if report["collapsed"] or report["compacted_calls"]:
+                report["changed"] = True
+                self.invalidate_history()
+        before = self._estimate(working)
+        # Provider-grounded early compaction: two tiers, like the leaders.
+        limit = self.window * self.threshold
+        emergency = before >= self.window * self.hygiene
+        length_trigger = (self.eager_compact
+                          and len(working) > int(getattr(self.config, "compact_after", 24)))
+        if ((before >= limit or length_trigger) and len(working) > 8
+                and (emergency or before > self.budget or not self.cooldown.blocked())):
+            if self._compact_early(working, report, observe_usage=observe_usage,
+                                   warm_summarize=warm_summarize,
+                                   original=messages, allow_llm=allow_llm):
+                before = self._estimate(working)
+        if before <= self.budget:
+            self.last_report = {**self.stats(working), **report}
+            working = self._sanitize_tool_pairs(working)
+            return working, report
+
+        # 1. offload oversized tool results
+        for message in working:
+            if message.get("role") != "tool":
+                continue
+            content = str(message.get("content") or "")
+            if len(content) <= self.max_tool_result:
+                continue
+            path = self.dump_dir / f"tool_{uuid.uuid4().hex[:12]}.txt"
+            path.write_text(content, encoding="utf-8")
+            try:
+                import os
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            message["content"] = (
+                f"[Large tool result offloaded: {len(content)} chars]\n"
+                f"Saved to: {path}\n"
+                "Use read_file with that absolute path if you need the full content."
+            )
+            self.offloads.append({"path": str(path), "chars": str(len(content))})
+            del self.offloads[:-200]
+            report["offloaded"] += 1
+
+        # 2. collapse old tool results (keep the most recent 4)
+        tool_messages = [m for m in working if m.get("role") == "tool"]
+        for message in tool_messages[:-4]:
+            content = str(message.get("content") or "")
+            if len(content) > 240:
+                message["content"] = content[:180] + "...[old result collapsed]"
+                report["collapsed"] += 1
+
+        if self._estimate(working) <= self.budget:
+            report["changed"] = True
+            self.last_report = {**self.stats(working), **report}
+            self._emit(emit, report)
+            working = self._sanitize_tool_pairs(working)
+            return working, report
+
+        # 3. summarize the older half, keeping the goal and recent turns
+        #    (skip if the early pass already produced a handoff)
+        keep = 6
+        if not report["summarized"] and len(working) > keep + 3:
+            prefix = int(bool(working and working[0].get("role") == "system"))
+            older = working[prefix:-keep]
+            summary = (self._summarize(older, observe_usage=observe_usage)
+                       if allow_llm else "")
+            if summary:
+                working = [*working[:prefix], {
+                    "role": "user", "content": f"CONVERSATION SUMMARY:\n{summary}",
+                }] + working[-keep:]
+                report["summarized"] = True
+                self._reset_estimate()
+
+        # 4. hard trim as a last resort
+        prefix = int(bool(working and working[0].get("role") == "system"))
+        while (self._estimate(working) > self.budget
+               and len(working) > 3):
+            # Keep the first user turn or summary, and any system prefix.
+            index = prefix + 1
+            if index >= len(working) - 1:
+                break
+            working.pop(index)
+            report["trimmed"] += 1
+
+        report["changed"] = True
+        self.last_report = {**self.stats(working), **report}
+        self._emit(emit, report)
+        working = self._sanitize_tool_pairs(working)
+        return working, report
+
+    def _compact_early(self, messages: list[dict[str, Any]],
+                       report: dict[str, Any], *,
+                       observe_usage: Callable | None = None,
+                       warm_summarize: Callable[[list[dict[str, Any]]], str | None] | None = None,
+                       original: list[dict[str, Any]] | None = None,
+                       allow_llm: bool = True,
+                       ) -> bool:
+        keep = 6
+        prefix = int(bool(messages and messages[0].get("role") == "system"))
+        older = messages[prefix:-keep]
+        if not older:
+            return False
+        goal = ""
+        for message in messages[prefix:prefix + 2]:
+            if message.get("role") == "user" and str(message.get("content") or "").strip():
+                goal = str(message["content"])[:400]
+                break
+        summary = (self._summarize(older, observe_usage=observe_usage,
+                                   full_messages=original, warm_summarize=warm_summarize)
+                   if allow_llm else "")
+        if not summary:
+            self.cooldown.record_failure()
+            summary = self._deterministic_summary(
+                older, goal, guided=not self.config.model_led)
+        else:
+            self.cooldown.reset()
+        if not summary:
+            return False
+        messages[:] = [*messages[:prefix], {
+            "role": "user", "content": f"CONVERSATION SUMMARY:\n{summary}",
+        }] + messages[-keep:]
+        self.anchor = None
+        self._reset_estimate()
+        report["summarized"] = True
+        report["changed"] = True  # persist so we do not re-summarize every step
+        return True
+
+    @staticmethod
+    def _deterministic_summary(messages: list[dict[str, Any]],
+                               goal: str = "", *, guided: bool = True) -> str:
+        goals = [goal] if goal else [
+            str(m.get("content") or "")[:200] for m in messages
+            if m.get("role") == "user"]
+        files: list[str] = []
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                args = (call.get("function") or {}).get("arguments") or ""
+                try:
+                    data = json.loads(args)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(data, dict) and data.get("path"):
+                    files.append(str(data["path"]))
+        lines = ["## Goal", goals[-1] if goals else "(see original goal)",
+                 "## Progress", "Earlier turns were compacted deterministically.",
+                 "## Relevant Files", ", ".join(dict.fromkeys(files))[:1000] or "none"]
+        if guided:
+            lines.extend(("## Next Steps", "Continue the current task and verify changes."))
+        return "\n".join(lines)
+
+    def _compact_history(self, messages: list[dict[str, Any]]) -> dict[str, int]:
+        """Trim old tool calls/results even when the window is not full.
+
+        Large tool arguments (whole file contents) otherwise get resent on every
+        step, which dominates token use in build tasks. Only the two most
+        recent assistant turns keep their full arguments.
+        """
+        report = {"collapsed": 0, "compacted_calls": 0}
+        assistant_indices = [i for i, m in enumerate(messages)
+                             if m.get("role") == "assistant"]
+        keep_from = assistant_indices[-2] if len(assistant_indices) >= 2 else -1
+        for index, message in enumerate(messages):
+            if message.get("role") == "assistant" and index < keep_from:
+                calls = message.get("tool_calls") or []
+                for call in calls:
+                    function = call.get("function") or {}
+                    raw = function.get("arguments") or ""
+                    if len(raw) <= 180:
+                        continue
+                    try:
+                        args = json.loads(raw)
+                    except json.JSONDecodeError:
+                        args = {}
+                    if isinstance(args, dict):
+                        compact = {k: str(args[k])[:80] for k in (
+                            "path", "query", "url", "command", "goal", "name",
+                            "pattern", "expression", "action", "tool", "task_id"
+                        ) if k in args}
+                        compact["_compacted"] = True
+                        function["arguments"] = json.dumps(compact, ensure_ascii=False)
+                        report["compacted_calls"] += 1
+                content = str(message.get("content") or "")
+                if len(content) > 600:
+                    message["content"] = content[:300] + "...[older thought collapsed]"
+                    report["collapsed"] += 1
+            elif (message.get("role") == "tool" and not message.get("pinned")
+                  and index < len(messages) - 4):
+                content = str(message.get("content") or "")
+                if len(content) > 240:
+                    message["content"] = content[:140] + "...[old result collapsed]"
+                    report["collapsed"] += 1
+        return report
+
+    def _summarize(self, messages: list[dict[str, Any]], *,
+                   observe_usage: Callable | None = None,
+                   full_messages: list[dict[str, Any]] | None = None,
+                   warm_summarize: Callable[[list[dict[str, Any]]], str | None] | None = None,
+                   ) -> str:
+        if self.llm is None:
+            return ""
+        if not getattr(self.config, "compaction_llm_summary", False):
+            # Deterministic summaries cost zero model calls; opt in explicitly
+            # when narrative quality matters more than token cost.
+            return ""
+        if (warm_summarize is not None and full_messages is not None
+                and getattr(self.config, "warm_compaction", False)):
+            # None means no request was attempted. An attempted failure uses
+            # the deterministic path, not a second paid summarizer request.
+            summary = warm_summarize(self._sanitize_tool_pairs(full_messages))
+            if summary is not None:
+                return summary
+        prompt = (
+            "Summarize this conversation into a compact factual handoff. Preserve "
+            "the goal, decisions, file paths, commands, and key results. Return "
+            "only the summary.\n\n"
+            + json.dumps(_without_reasoning(render_turn_facts(messages, aligned=False)),
+                         ensure_ascii=False)[:30000]
+        )
+        response = None
+        try:
+            response = self.llm.ask([
+                {"role": "system", "content": "You summarize conversations faithfully."},
+                {"role": "user", "content": prompt},
+            ], [], None)
+            if (response.tool_calls or response.tool_output_truncated
+                    or response.finish_reason in {"length", "max_tokens"}):
+                return ""
+            return (response.content or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return ""
+        finally:
+            if observe_usage:
+                snapshots = getattr(self.llm, "last_interrupted_usage", ())
+                for usage in snapshots:
+                    observe_usage(usage, incomplete=True)
+                if response is not None:
+                    observe_usage(response.usage)
+                elif not snapshots:
+                    observe_usage({}, incomplete=True)
+
+    @staticmethod
+    def _sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop orphan tool results and inject stubs for removed tool calls."""
+        return repair_tool_pairs(messages)
+
+    @staticmethod
+    def _emit(emit: Callable | None, report: dict[str, Any]) -> None:
+        if emit:
+            try:
+                emit("context", report)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+                pass

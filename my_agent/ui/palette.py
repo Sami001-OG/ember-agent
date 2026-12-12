@@ -1,0 +1,405 @@
+"""Filterable command palette (OpenCode Ctrl+P / Hermes palette)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from rich.text import Text
+from textual import events
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Input, Static
+
+from .theme import COMMAND_HELP
+
+
+def _picker_label(label: str, detail: str) -> Text:
+    row = Text(label, no_wrap=True, overflow="ellipsis")
+    if detail:
+        row.append(f"  ·  {detail}", style="dim")
+    return row
+
+
+class CommandPaletteScreen(ModalScreen[str]):
+    DEFAULT_CSS = """
+    CommandPaletteScreen { align: center middle; background: $background 70%; }
+    #palette {
+        width: 74;
+        max-width: 94%;
+        height: auto;
+        max-height: 82%;
+        background: $surface;
+        border: round $primary 45%;
+        padding: 1 2;
+    }
+    #palette-title { height: 1; color: $primary; text-style: bold; }
+    #palette-filter {
+        height: 1;
+        margin: 1 0;
+        border-bottom: solid $panel;
+    }
+    #palette-list { height: auto; max-height: 16; margin-top: 1; }
+    .palette-row { height: 1; padding: 0 1; color: $text-muted; }
+    .palette-row.selected {
+        background: $panel;
+        color: $foreground;
+        border-left: solid $primary;
+        text-style: bold;
+    }
+    #palette-hint { height: 1; color: $text-muted; text-align: right; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Close"),
+        Binding("up", "move(-1)", "Up", show=False, priority=True),
+        Binding("down", "move(1)", "Down", show=False, priority=True),
+        Binding("enter", "choose", "Run", show=False, priority=True),
+    ]
+
+    def __init__(self, extra: list[tuple[str, str]] | None = None) -> None:
+        super().__init__()
+        self.extra = extra or []
+        self.rows: list[tuple[str, str]] = []
+        self.selected = 0
+
+    def compose(self):
+        with Vertical(id="palette"):
+            yield Static("◆  COMMAND PALETTE", id="palette-title", markup=False)
+            yield Input(placeholder="Type a command…", id="palette-filter", compact=True)
+            yield VerticalScroll(id="palette-list")
+            yield Static("↑↓ select · enter run · esc close", id="palette-hint")
+
+    def on_mount(self) -> None:
+        self._filter("")
+        self.query_one("#palette-filter", Input).focus()
+
+    def _filter(self, query: str) -> None:
+        needle = query.strip().lstrip("/").lower()
+        entries = list(COMMAND_HELP) + self.extra
+        self.rows = [(cmd, desc) for cmd, desc in entries
+                     if not needle or needle in cmd.lower() or needle in desc.lower()]
+        self.selected = max(0, min(self.selected, max(0, len(self.rows) - 1)))
+        view = self.query_one("#palette-list", VerticalScroll)
+        view.remove_children()
+        for index, (cmd, desc) in enumerate(self.rows):
+            row = Static(_picker_label(cmd, desc), classes="palette-row", markup=False)
+            if index == self.selected:
+                row.add_class("selected")
+            view.mount(row)
+        if self.selected < len(view.children):
+            view.scroll_to_widget(view.children[self.selected], animate=False)
+        self.query_one("#palette-hint", Static).update(
+            f"{len(self.rows)} matches  ·  ↑↓ select · enter run · esc close")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self.selected = 0
+        self._filter(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.action_choose()
+
+    def action_move(self, delta: int) -> None:
+        if not self.rows:
+            return
+        self.selected = (self.selected + delta) % len(self.rows)
+        self._filter(self.query_one("#palette-filter", Input).value)
+
+    def action_choose(self) -> None:
+        if self.rows:
+            self.dismiss(self.rows[self.selected][0])
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
+
+
+def _fuzzy(query: str, text: str) -> bool:
+    query = query.strip().lower()
+    if not query:
+        return True
+    text = text.lower()
+    if query in text:
+        return True
+    position = 0
+    for char in query:
+        position = text.find(char, position)
+        if position < 0:
+            return False
+        position += 1
+    return True
+
+
+class PickerScreen(ModalScreen[str]):
+    """Generic fuzzy picker used for models, agents and sessions."""
+
+    DEFAULT_CSS = """
+    PickerScreen { align: center middle; background: $background 70%; }
+    #picker {
+        width: 82; max-width: 95%; height: auto; max-height: 82%;
+        background: $surface; border: round $primary 45%; padding: 1 2;
+    }
+    #picker-title { height: 1; color: $primary; text-style: bold; }
+    #picker-filter { height: 1; margin: 1 0; border-bottom: solid $panel; }
+    #picker-list { height: auto; max-height: 16; margin-top: 1; }
+    .picker-row { height: 1; padding: 0 1; color: $text-muted; }
+    .picker-row.selected {
+        background: $panel;
+        color: $foreground;
+        border-left: solid $primary;
+        text-style: bold;
+    }
+    #picker-hint { height: 1; color: $text-muted; text-align: right; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Close"),
+        Binding("up", "move(-1)", "Up", show=False, priority=True),
+        Binding("down", "move(1)", "Down", show=False, priority=True),
+        Binding("enter", "choose", "Select", show=False, priority=True),
+    ]
+
+    def __init__(self, title: str = "select",
+                 items: list[tuple[str, str]] | None = None,
+                 initial_query: str = "",
+                 label_for: Callable[[str], str] | None = None,
+                 *, empty_text: str = "No options available") -> None:
+        super().__init__()
+        self.title_text = title
+        self.items: list[tuple[str, str]] = list(items or [])
+        self.rows: list[tuple[str, str]] = []
+        self.selected = 0
+        self.initial_query = initial_query
+        self.label_for = label_for
+        self.empty_text = empty_text
+
+    def compose(self):
+        with Vertical(id="picker"):
+            yield Static(Text(f"◆  {self.title_text.upper()}", style="bold"),
+                         id="picker-title", markup=False)
+            yield Input(placeholder="Type to filter…", id="picker-filter", compact=True)
+            yield VerticalScroll(id="picker-list")
+            yield Static("↑↓ select · enter choose · esc close", id="picker-hint")
+
+    def on_mount(self) -> None:
+        field = self.query_one("#picker-filter", Input)
+        field.value = self.initial_query
+        self._filter(self.initial_query)
+        field.focus()
+
+    def set_items(self, items: list[tuple[str, str]]) -> None:
+        self.items = items
+        self._filter(self.query_one("#picker-filter", Input).value)
+
+    def _filter(self, query: str) -> None:
+        self.rows = [(item_id, detail) for item_id, detail in self.items
+                     if _fuzzy(query, f"{item_id} {detail}")
+                     or (self.label_for is not None
+                         and _fuzzy(query, f"{self.label_for(item_id)} {detail}"))]
+        self.selected = max(0, min(self.selected, max(0, len(self.rows) - 1)))
+        view = self.query_one("#picker-list", VerticalScroll)
+        view.remove_children()
+        widgets = []
+        for index, (item_id, detail) in enumerate(self.rows):
+            label = self.label_for(item_id) if self.label_for else item_id
+            row = Static(_picker_label(label, detail), classes="picker-row", markup=False)
+            if index == self.selected:
+                row.add_class("selected")
+            widgets.append(row)
+        if not widgets:
+            widgets.append(Static("No matches" if self.items else self.empty_text,
+                                  markup=False))
+        view.mount_all(widgets)
+        if self.rows:
+            self.call_after_refresh(view.scroll_to_widget, widgets[self.selected],
+                                    animate=False)
+        self.query_one("#picker-hint", Static).update(
+            f"{len(self.rows)} options  ·  ↑↓ select · enter choose · esc close")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self.selected = 0
+        self._filter(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.action_choose()
+
+    def action_move(self, delta: int) -> None:
+        if not self.rows:
+            return
+        view = self.query_one("#picker-list", VerticalScroll)
+        previous = self.selected
+        self.selected = (previous + delta) % len(self.rows)
+        if self.selected >= len(view.children) or previous >= len(view.children):
+            return
+        view.children[previous].remove_class("selected")
+        row = view.children[self.selected]
+        row.add_class("selected")
+        view.scroll_to_widget(row, animate=False)
+
+    def action_choose(self) -> None:
+        if self.rows:
+            self.dismiss(self.rows[self.selected][0])
+
+    def on_click(self, event: events.Click) -> None:
+        row = event.widget
+        if row is not None and row.has_class("picker-row"):
+            index = list(self.query_one("#picker-list").children).index(row)
+            if index < len(self.rows):
+                self.selected = index
+                self.action_choose()
+                event.stop()
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
+
+
+class InputScreen(ModalScreen[str]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    """Single-field prompt used by transcript search."""
+
+    DEFAULT_CSS = """
+    InputScreen { align: center middle; background: $background 70%; }
+    #input-shell {
+        width: 64; max-width: 92%; height: auto;
+        background: $surface; border: round $primary 45%; padding: 1 2;
+    }
+    #modal-input { height: 1; }
+    """
+
+    def __init__(self, prompt: str = "Search", placeholder: str = "",
+                 password: bool = False) -> None:
+        super().__init__()
+        self.prompt_text = prompt
+        self.placeholder = placeholder
+        self.password = password
+
+    def compose(self):
+        with Vertical(id="input-shell"):
+            yield Static(self.prompt_text, markup=False)
+            yield Input(placeholder=self.placeholder, id="modal-input",
+                        password=self.password, compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#modal-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.dismiss(event.value.strip())
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
+
+
+class SessionDialogScreen(ModalScreen[str]):
+    """Manage sessions: open, new, rename or delete."""
+
+    DEFAULT_CSS = """
+    SessionDialogScreen { align: center middle; background: $background 70%; }
+    #session-shell {
+        width: 90; max-width: 96%; height: auto; max-height: 84%;
+        background: $surface; border: round $primary 45%; padding: 1 2;
+    }
+    #session-list { height: auto; max-height: 16; }
+    .session-row { height: 1; padding: 0 1; color: $text-muted; }
+    .session-row.selected {
+        background: $panel;
+        color: $foreground;
+        border-left: solid $primary;
+        text-style: bold;
+    }
+    #session-hint { height: 1; color: $text-muted; text-align: right; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Close"),
+        Binding("up", "move(-1)", "Up", show=False, priority=True),
+        Binding("down", "move(1)", "Down", show=False, priority=True),
+        Binding("enter", "open", "Open", show=False, priority=True),
+        Binding("n", "new_session", "New", show=False),
+        Binding("r", "rename", "Rename", show=False),
+        Binding("d", "delete", "Delete", show=False),
+    ]
+
+    def __init__(self, rows: list[tuple[str, str, str]],
+                 current: str = "", *, empty_text: str = "No saved sessions") -> None:
+        super().__init__()
+        self.entries = rows
+        self.current = current
+        self.selected = 0
+        self.empty_text = empty_text
+
+    def compose(self):
+        with Vertical(id="session-shell"):
+            yield Static(Text("Sessions", style="bold"), markup=False)
+            yield VerticalScroll(id="session-list")
+            yield Static("Enter open · n new · r rename · d delete",
+                         id="session-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self.selected = next((i for i, row in enumerate(self.entries)
+                              if row[0] == self.current), 0)
+        self._render_rows()
+
+    def _render_rows(self) -> None:
+        if self.entries:
+            self.selected %= len(self.entries)
+        view = self.query_one("#session-list", VerticalScroll)
+        view.remove_children()
+        widgets = []
+        for index, (sid, title, messages) in enumerate(self.entries):
+            marker = "• " if sid == self.current else "  "
+            label = _picker_label(marker + (title or sid), f"{sid} · {messages}")
+            row = Static(label, classes="session-row", markup=False)
+            if index == self.selected:
+                row.add_class("selected")
+            widgets.append(row)
+        if not widgets:
+            widgets.append(Static(self.empty_text, markup=False))
+        view.mount_all(widgets)
+        if self.entries:
+            self.call_after_refresh(view.scroll_to_widget, widgets[self.selected],
+                                    animate=False)
+
+    def _current_id(self) -> str:
+        return self.entries[self.selected][0] if self.entries else ""
+
+    def action_move(self, delta: int) -> None:
+        if self.entries:
+            previous = self.selected
+            self.selected = (self.selected + delta) % len(self.entries)
+            view = self.query_one("#session-list", VerticalScroll)
+            view.children[previous].remove_class("selected")
+            row = view.children[self.selected]
+            row.add_class("selected")
+            view.scroll_to_widget(row, animate=False)
+
+    def action_open(self) -> None:
+        if self._current_id():
+            self.dismiss(f"open:{self._current_id()}")
+
+    def on_click(self, event: events.Click) -> None:
+        row = event.widget
+        if row is not None and row.has_class("session-row"):
+            self.selected = list(self.query_one("#session-list").children).index(row)
+            self.action_open()
+            event.stop()
+
+    def action_new_session(self) -> None:
+        self.dismiss("new:")
+
+    def action_rename(self) -> None:
+        if self._current_id():
+            self.dismiss(f"rename:{self._current_id()}")
+
+    def action_delete(self) -> None:
+        if self._current_id():
+            self.dismiss(f"delete:{self._current_id()}")
+
+    def action_cancel(self) -> None:
+        self.dismiss("")

@@ -1,0 +1,1423 @@
+"""Multi-provider LLM layer using plain HTTP (no Rust/native dependencies).
+
+
+Model strings use ``provider/model``. Supported providers:
+
+  OpenAI-compatible: openai, nim/nvidia, gemini, groq, mistral, deepseek,
+    openrouter, together, fireworks, ollama, vllm, lmstudio, custom
+  Native: anthropic (Messages API)
+"""
+
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+import atexit
+import hashlib
+import json
+import math
+import os
+import random
+import socket
+import ssl
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
+
+import httpx
+
+from .auth import AuthStore
+from .config import DEFAULT_MAX_TOKENS, Config
+from .request_deadline import DeadlineTransport, RequestDeadlineExceeded
+
+
+_clients: list[httpx.Client] = []
+
+
+@atexit.register
+def _close_clients() -> None:
+    for client in _clients:
+        try:
+            client.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+
+ALL_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+_FULL_EFFORTS = set(ALL_EFFORTS)
+ANTHROPIC_COMPATIBLE = {"anthropic", "minimax-oauth"}
+TOKENROUTER_CACHE_TESTED_MODEL = "deepseek/deepseek-v4.1-flash-1017-free"
+
+PROVIDER_HEADERS: dict[str, dict[str, str]] = {
+    "copilot": {
+        "Copilot-Integration-Id": "vscode-chat",
+        "Editor-Version": "vscode/1.95.0",
+    },
+}
+
+ANTHROPIC_VERSION = "2026-10-21"
+
+EFFORT_SUPPORT: dict[str, set[str]] = {
+    "anthropic": {"low", "medium", "high", "xhigh", "max"},
+    "nim": {"low", "medium", "high"},
+    "nvidia": {"low", "medium", "high"},
+    "openrouter": _FULL_EFFORTS,
+    "vercel": _FULL_EFFORTS,
+    "tokenrouter": {"none", "low", "medium", "high", "max"},
+    "openai": {"low", "medium", "high"},
+    "gemini": {"low", "medium", "high"},
+    "groq": {"low", "medium", "high"},
+    "mistral": {"low", "medium", "high"},
+    "deepseek": {"low", "medium", "high"},
+    "together": {"low", "medium", "high"},
+    "fireworks": {"low", "medium", "high"},
+}
+
+# Some gateways publish only "reasoning: true", not the levels they accept.
+# Keep verified model-specific levels here; a provider fallback must not invent
+# a middle level that the model rejects.
+MODEL_EFFORT_SUPPORT: dict[str, set[str]] = {
+    "zenmux-ai/z-ai/glm-5.4": {"low", "high", "max"},
+}
+
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_ALIAS = {"minimal": "low", "xhigh": "max"}
+
+
+def effort_support(provider: str, model: str = "",
+                   levels: set[str] | None = None) -> set[str]:
+    # None means no catalog has been fetched; a fetched catalog with no match
+    # is an empty set and must not be replaced by a provider-wide guess.
+    if levels is not None:
+        return set(levels)
+    route = f"{provider}/{model}".strip("/") if model else provider
+    return MODEL_EFFORT_SUPPORT.get(route) or EFFORT_SUPPORT.get(
+        provider, {"low", "medium", "high"})
+
+
+def _nearest_effort(effort: str, allowed: set[str]) -> str:
+    """Choose the closest supported level, preferring one at or above."""
+    if not allowed:
+        return ""
+    if effort in allowed:
+        return effort
+    alias = _EFFORT_ALIAS.get(effort, effort)
+    if alias in allowed:
+        return alias
+    if effort not in _EFFORT_ORDER:
+        return "medium" if "medium" in allowed else sorted(
+            allowed, key=_EFFORT_ORDER.index)[0]
+    index = _EFFORT_ORDER.index(effort)
+    ranked = sorted(
+        (item for item in allowed if item in _EFFORT_ORDER),
+        key=lambda item: (abs(_EFFORT_ORDER.index(item) - index),
+                          0 if _EFFORT_ORDER.index(item) >= index else 1),
+    )
+    if ranked:
+        return ranked[0]
+    return "medium" if "medium" in allowed else sorted(allowed)[0]
+
+
+def sanitize_effort(effort: str, provider: str, model: str = "",
+                    levels: set[str] | None = None) -> str:
+    """Clamp an effort to a level the exact model accepts."""
+    if not effort:
+        return ""
+    allowed = effort_support(provider, model, levels)
+    if not allowed:
+        return ""
+    return _nearest_effort(effort, allowed)
+
+
+NIM_BASE = "https://integrate.api.nvidia.com/v1"
+
+# provider -> (default base URL, env var with API key)
+OPENAI_COMPATIBLE: dict[str, tuple[str, str | None]] = {
+    "openai":     ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "tokenrouter": ("https://api.tokenrouter.com/v1", "TOKENROUTER_API_KEY"),
+    "nim":        (NIM_BASE, "NIM_API_KEY"),
+    "nvidia":     (NIM_BASE, "NIM_API_KEY"),
+    "gemini":     ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    "groq":       ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "mistral":    ("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "deepseek":   ("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "together":   ("https://api.together.xyz/v1", "TOGETHER_API_KEY"),
+    "fireworks":  ("https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
+    "xai":        ("https://api.x.ai/v1", "XAI_API_KEY"),
+    "cerebras":   ("https://api.cerebras.ai/v1", "CEREBRAS_API_KEY"),
+    "cohere":     ("https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY"),
+    "perplexity": ("https://api.perplexity.ai", "PERPLEXITY_API_KEY"),
+    "deepinfra":  ("https://api.deepinfra.com/v1/openai", "DEEPINFRA_API_KEY"),
+    "moonshot":   ("https://api.moonshot.ai/v1", "KIMI_API_KEY"),
+    "moonshot-cn": ("https://api.moonshot.cn/v1", "KIMI_CN_API_KEY"),
+    "zai":        ("https://api.z.ai/api/paas/v4", "GLM_API_KEY"),
+    "alibaba":    ("https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                   "DASHSCOPE_API_KEY"),
+    "alibaba-cn": ("https://dashscope.aliyuncs.com/compatible-mode/v1",
+                   "DASHSCOPE_API_KEY"),
+    "minimax":    ("https://api.minimax.io/v1", "MINIMAX_API_KEY"),
+    "minimax-cn": ("https://api.minimaxi.com/v1", "MINIMAX_CN_API_KEY"),
+    "siliconflow": ("https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
+    "hyperbolic": ("https://api.hyperbolic.xyz/v1", "HYPERBOLIC_API_KEY"),
+    "nebius":     ("https://api.studio.nebius.ai/v1", "NEBIUS_API_KEY"),
+    "novita":     ("https://api.novita.ai/v3/openai", "NOVITA_API_KEY"),
+    "sambanova":  ("https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY"),
+    "scaleway":   ("https://api.scaleway.ai/v1", "SCALEWAY_API_KEY"),
+    "vercel":     ("https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY"),
+    "requesty":   ("https://router.requesty.ai/v1", "REQUESTY_API_KEY"),
+    "opencode-go": ("https://opencode.ai/zen/go/v1", "OPENCODE_GO_API_KEY"),
+    "opencode-zen": ("https://opencode.ai/zen/v1", "OPENCODE_ZEN_API_KEY"),
+    "huggingface": ("https://router.huggingface.co/v1", "HF_TOKEN"),
+    "stepfun":    ("https://api.stepfun.com/v1", "STEPFUN_API_KEY"),
+    "gmi":        ("https://api.gmi-serving.com/v1", "GMI_API_KEY"),
+    "baseten":    ("https://inference.baseten.co/v1", "BASETEN_API_KEY"),
+    "chutes":     ("https://llm.chutes.ai/v1", "CHUTES_API_KEY"),
+    "featherless": ("https://api.featherless.ai/v1", "FEATHERLESS_API_KEY"),
+    "venice":     ("https://api.venice.ai/api/v1", "VENICE_API_KEY"),
+    "qianfan":    ("https://qianfan.baidubce.com/v2", "QIANFAN_API_KEY"),
+    "volcengine": ("https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
+    "longcat":    ("https://api.longcat.chat/openai/v1", "LONGCAT_API_KEY"),
+    "poolside":   ("https://api.poolside.ai/v1", "POOLSIDE_API_KEY"),
+    "nous":       ("https://inference-api.nousresearch.com/v1", "NOUS_API_KEY"),
+    "copilot":    ("https://api.githubcopilot.com", "COPILOT_TOKEN"),
+    "qwen-oauth": ("https://portal.qwen.ai/v1", "QWEN_OAUTH_TOKEN"),
+    "minimax-oauth": ("https://api.minimax.io/anthropic", "MINIMAX_OAUTH_TOKEN"),
+    "arcee":      ("https://api.arcee.ai/api/v1", "ARCEEAI_API_KEY"),
+    "actual":     ("https://api.actual.inc", "ACTUAL_API_KEY"),
+    "ollama-cloud": ("https://ollama.com/v1", "OLLAMA_API_KEY"),
+    "tencent-tokenhub": ("https://api.lkeap.cloud.tencent.com/v1",
+                          "TOKENHUB_API_KEY"),
+    "ollama":     ("http://localhost:11434/v1", None),
+    "vllm":       ("http://localhost:8000/v1", None),
+    "lmstudio":   ("http://localhost:1234/v1", None),
+    "llamacpp":   ("http://localhost:8080/v1", None),
+    "sglang":     ("http://localhost:30000/v1", None),
+}
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # JSON string
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, status: int, message: str, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+    @property
+    def retryable(self) -> bool:
+        # Do not retry before the provider's requested delay if it is longer
+        # than this client's automatic wait budget.
+        return (self.retry_after <= _MAX_RETRY_DELAY
+                and (self.status in {408, 409, 425, 429} or self.status >= 500))
+
+
+_EMPTY_OUTPUT_LIMIT = (
+    "output limit reached before any answer or tool calls; "
+    "lower reasoning effort or raise MAX_TOKENS"
+)
+
+
+class StreamInterrupted(ProviderError):
+    """An attempt ended without a response safe to commit or execute."""
+
+    _REASONS = {
+        "provider sent an error event": "provider_error_event",
+        "missing completion marker": "missing_completion_marker",
+        "no assistant output": "no_assistant_output",
+        "only reasoning, no answer or tool calls": "reasoning_only",
+        _EMPTY_OUTPUT_LIMIT: "output_limit",
+        "incomplete event at EOF": "incomplete_event",
+        "malformed event": "malformed_event",
+        "oversized event": "oversized_event",
+        "invalid tool arguments": "invalid_tool_arguments",
+        "incomplete or duplicate tool call": "invalid_tool_call",
+        "inconsistent tool completion marker": "inconsistent_tool_completion",
+        "inconsistent content block completion": "inconsistent_tool_completion",
+        "ReadTimeout": "read_timeout",
+        "ReadError": "read_error",
+        "RemoteProtocolError": "remote_protocol_error",
+        "DecodingError": "decoding_error",
+    }
+
+    def __init__(self, detail: str, usage: dict[str, Any], status: int = 502):
+        super().__init__(status, f"LLM stream interrupted: {detail}")
+        self.reason_code = self._REASONS.get(detail, "other")
+        self.usage = LLM._flatten_usage(usage)
+
+    @property
+    def retryable(self) -> bool:
+        # Repeating the same bounded request does not address output exhaustion.
+        return self.reason_code != "output_limit" and super().retryable
+
+
+class StreamCancelled(Exception):
+    usage: dict[str, Any] | None = None
+
+
+class StreamDeadlineExceeded(StreamCancelled):
+    """The turn's time budget expired while a response was outstanding."""
+
+
+_ERROR_BODY_LIMIT = 8192
+_MAX_RETRY_DELAY = 30.0
+_BEFORE_SEND = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _attempt_failure(exc: ProviderError | httpx.TransportError) -> str:
+    if isinstance(exc, StreamInterrupted):
+        return "interrupted_response"
+    if isinstance(exc, ProviderError):
+        return "provider_error"
+    if isinstance(exc, httpx.PoolTimeout):
+        return "pool_timeout"
+    if not isinstance(exc, _BEFORE_SEND):
+        return "unknown_transport"
+    # HTTPX and httpcore wrap socket exceptions. Inspect types only, never the
+    # exception text (it may contain a URL, request data or credentials).
+    cause: BaseException | None = exc
+    for _ in range(12):
+        if isinstance(cause, socket.gaierror):
+            return "dns"
+        if isinstance(cause, ssl.SSLError):
+            return "tls"
+        if cause is None:
+            break
+        cause = cause.__cause__ or cause.__context__
+    return "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else "connect"
+
+
+def _retry_after(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = when.timestamp() - time.time()
+        except (ValueError, OverflowError, TypeError, OSError):
+            return 0.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
+
+
+def _retry_after_ms(value: str) -> float:
+    try:
+        millis = float(value)
+    except ValueError:
+        return 0.0
+    return millis / 1000 if math.isfinite(millis) and millis > 0 else 0.0
+
+
+def _error_detail(response: httpx.Response) -> str:
+    # Do not decompress potentially unbounded error bodies from untrusted
+    # gateways. Previously buffered responses are already decoded by HTTPX.
+    if (response.headers.get("content-encoding", "identity").lower() != "identity"
+            and not response.is_stream_consumed):
+        return "encoded error body omitted"
+    body = bytearray()
+    try:
+        for chunk in response.iter_bytes():
+            if len(body) + len(chunk) > _ERROR_BODY_LIMIT:
+                return "error body exceeded diagnostic limit"
+            body.extend(chunk)
+    except (httpx.HTTPError, httpx.StreamError):
+        return "error body unavailable"
+    if not body:
+        return "empty error body"
+
+    try:
+        detail = json.loads(body)
+    except (ValueError, RecursionError):
+        detail = body.decode("utf-8", errors="replace")
+    if isinstance(detail, dict):
+        # Keep the diagnostic, not arbitrary echoed payloads or credentials.
+        detail = detail.get("error", detail)
+        if isinstance(detail, dict):
+            detail = " ".join(str(value) for key in ("type", "code", "message")
+                              if isinstance(value := detail.get(key), (str, int)))
+    if not isinstance(detail, str) or not detail.strip():
+        return "no provider error message"
+
+    try:
+        request = response.request
+    except RuntimeError:  # Response constructed without a request.
+        request = None
+    if request is not None:
+        for name in ("authorization", "proxy-authorization", "x-api-key"):
+            secret = request.headers.get(name)
+            if secret:
+                detail = detail.replace(secret, "***REDACTED***")
+                if name in {"authorization", "proxy-authorization"}:
+                    _, _, credential = secret.partition(" ")
+                    if credential:
+                        detail = detail.replace(credential, "***REDACTED***")
+    from .safety import scrub
+
+    return json.dumps(scrub(detail)[:1000])[:1200]
+
+
+def _retry_delay(config: Any, attempt: int, retry_after: float = 0.0) -> float:
+    base = float(getattr(config, "llm_retry_base", 0.8) or 0.8)
+    delay = retry_after or base * (2 ** attempt)
+    return min(_MAX_RETRY_DELAY, max(0.2, delay + random.uniform(0, 0.25 * delay)))
+
+
+@dataclass
+class ChatResponse:
+    content: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+    model: str = ""
+    reasoning: str = ""
+    finish_reason: str = ""
+    tool_output_truncated: bool = False
+    interrupted_usage: list[dict[str, Any]] = field(default_factory=list)
+
+
+DeltaCallback = Callable[[str], None] | None
+
+
+@dataclass
+class StreamOutput:
+    """An optional reset for consumers that show live, provisional output."""
+
+    publish: Callable[[str], None]
+    reset: Callable[[], None]
+    cancelled: Callable[[], bool] | None = None
+    activity: Callable[[str], None] | None = None
+    reasoning: Callable[[str], None] | None = None
+    expired: Callable[[], bool] | None = None
+
+    def check(self) -> None:
+        if self.cancelled and self.cancelled():
+            raise StreamCancelled("Interrupted by user.")
+        if self.expired and self.expired():
+            raise StreamDeadlineExceeded("Stopped: task time budget reached.")
+
+    def __call__(self, piece: str) -> None:
+        self.publish(piece)
+
+    def report(self, text: str) -> None:
+        if self.activity:
+            self.activity(text)
+
+    def report_reasoning(self, text: str) -> None:
+        if self.reasoning:
+            self.reasoning(text)
+
+
+class _StreamProgress:
+    """Report meaningful stream activity without publishing any payload."""
+
+    def __init__(self, report: Callable[[str], None] | None) -> None:
+        self.report = report
+        self.phase = ""
+        self.updated = 0.0
+        self.argument_chars = 0
+
+    def update(self, phase: str, argument_chars: int = 0) -> None:
+        if self.report is None:
+            return
+        self.argument_chars += argument_chars
+        now = time.monotonic()
+        if phase == self.phase and now - self.updated < 4.0:
+            return
+        self.phase, self.updated = phase, now
+        if phase == "Receiving tool call" and self.argument_chars:
+            phase += f" · {self.argument_chars:,} chars"
+        self.report(phase)
+
+
+def _stream_events(lines: Iterator[str], usage: dict[str, Any],
+                   check: Callable[[], None]) -> Iterator[dict[str, Any] | None]:
+    """Decode SSE data, allowing multi-line JSON and one-line gateway frames."""
+    pending: list[str] = []
+    pending_chars = 0
+    try:
+        for line in lines:
+            check()
+            if not line:
+                if pending:
+                    raise StreamInterrupted("malformed event", usage)
+                continue
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].lstrip()
+            if not pending and not data.strip():
+                continue
+            if not pending and data.strip() == "[DONE]":
+                yield None
+                return
+            pending.append(data)
+            pending_chars += len(data)
+            if len(pending) > 64 or pending_chars > 1_048_576:
+                raise StreamInterrupted("oversized event", usage)
+            try:
+                chunk = json.loads("\n".join(pending))
+            except json.JSONDecodeError:
+                continue
+            except RecursionError:
+                raise StreamInterrupted("malformed event", usage) from None
+            pending.clear()
+            pending_chars = 0
+            if not isinstance(chunk, dict):
+                raise StreamInterrupted("unexpected event shape", usage)
+            if chunk.get("error") is not None or chunk.get("type") == "error":
+                error = chunk.get("error")
+                code = (error.get("code") or error.get("type")
+                        if isinstance(error, dict) else None)
+                status = {
+                    "rate_limit_exceeded": 429, "rate_limit_error": 429,
+                    "authentication_error": 401, "invalid_api_key": 401,
+                    "permission_error": 403, "invalid_request_error": 400,
+                    "overloaded_error": 503,
+                }.get(str(code), 502)
+                if str(code) in {"400", "401", "403", "408", "409", "425", "429",
+                                 "500", "502", "503", "504", "529"}:
+                    status = int(code)
+                raise StreamInterrupted("provider sent an error event", usage, status)
+            yield chunk
+    except (StreamCancelled, RequestDeadlineExceeded) as exc:
+        exc.usage = LLM._flatten_usage(usage)
+        raise
+    except httpx.HTTPError as exc:
+        raise StreamInterrupted(type(exc).__name__, usage) from None
+    if pending:
+        raise StreamInterrupted("incomplete event at EOF", usage)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Not a JSON value: {value}")
+
+
+def _reasoning_text(payload: dict[str, Any]) -> str:
+    """Reasoning field variants used by OpenAI-compatible gateways."""
+    value = payload.get("reasoning_content") or payload.get("reasoning")
+    if isinstance(value, str) and value:
+        return value
+    details = payload.get("reasoning_details")
+    if isinstance(details, list):
+        text = "".join(str(item.get("text") or "") for item in details
+                       if isinstance(item, dict))
+        if text:
+            return text
+    thinking = payload.get("thinking")
+    return thinking if isinstance(thinking, str) else ""
+
+
+def _validate_calls(calls: list[ToolCall], usage: dict[str, Any]) -> None:
+    seen: set[str] = set()
+    for call in calls:
+        try:
+            args = json.loads(call.arguments, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            raise StreamInterrupted("invalid tool arguments", usage) from None
+        if not isinstance(args, dict) or not call.id or not call.name or call.id in seen:
+            raise StreamInterrupted("incomplete or duplicate tool call", usage)
+        seen.add(call.id)
+
+
+class LLM:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        raw = config.model
+        if "/" in raw:
+            self.provider, self.model_name = raw.split("/", 1)
+        else:
+            self.provider, self.model_name = "openai", raw
+        self.base_url = (config.base_url or OPENAI_COMPATIBLE.get(
+            self.provider, ("", None)
+        )[0]).rstrip("/")
+        env_name = OPENAI_COMPATIBLE.get(self.provider, ("", None))[1]
+        self.auth = AuthStore()
+        self.api_key = (config.api_key or self.auth.get(self.provider)
+                        or (os.getenv(env_name) if env_name else None))
+        # A custom endpoint can be addressed as `<name>/<model>`.
+        from .providers import ProviderCatalog
+
+        self.api_mode = ("anthropic" if self.provider in ANTHROPIC_COMPATIBLE
+                         else "openai")
+        if self.api_mode == "anthropic" and not self.base_url:
+            self.base_url = "https://api.anthropic.com/v1"
+        custom = ProviderCatalog(config).endpoints.get(self.provider)
+        if custom is not None:
+            self.base_url = custom.base_url
+            self.api_key = custom.key() or self.api_key
+            if custom.kind == "anthropic":
+                self.api_mode = "anthropic"
+        official_base = OPENAI_COMPATIBLE.get(self.provider, ("", None))[0].rstrip("/")
+        if self.api_mode == "anthropic" and self.provider in ANTHROPIC_COMPATIBLE:
+            official_base = self.base_url if not config.base_url and not custom else official_base
+        # A custom base URL is a separate trust domain. Never silently send the
+        # official provider's environment key to it.
+        self.is_custom_endpoint = bool(
+            custom is not None
+            or (config.base_url and self.base_url != official_base)
+        )
+        from .efforts import levels_for
+
+        self.effort_levels = levels_for(config, self.provider, self.model_name)
+        self.usage_model = f"{self.provider}/{self.model_name}"
+        if custom is not None or (config.base_url and self.base_url != official_base):
+            host = urlsplit(self.base_url).hostname or "endpoint"
+            identity = hashlib.sha256(self.base_url.encode()).hexdigest()[:8]
+            self.usage_model = f"custom@{host}~{identity}/{self.usage_model}"
+        waits = config.model_timeouts()
+        self._model_timeout = httpx.Timeout(
+            180.0, connect=waits["connect"] or None, read=waits["read"] or None)
+        self._header_timeout = waits["header"] or None
+        transport = DeadlineTransport(waits["request"]) if waits["request"] else None
+        self.client = httpx.Client(timeout=self._model_timeout,
+                                    follow_redirects=False, transport=transport,
+                                    event_hooks=({"request": [self._profile_request]}
+                                                 if getattr(config, "trace_request_cache", False)
+                                                 else None))
+        self.retries = 0
+        self.last_retries = 0
+        self.last_interrupted_usage: list[dict[str, Any]] = []
+        self.last_attempt_diagnostics: list[dict[str, int | float | str | None]] = []
+        self._cache_observer = None
+        self._retry_output_budget: int | None = None
+        self._output_ceiling: int | None = None
+        self._effort_override: str | None = None
+        self.last_request_profile: dict[str, int | bool] | None = None
+        _clients.append(self.client)
+
+    # ------------------------------------------------------------------ #
+    def close(self) -> None:
+        try:
+            self.client.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            pass
+        try:
+            _clients.remove(self.client)
+        except ValueError:
+            pass
+
+    def ask(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_delta: DeltaCallback = None,
+    ) -> ChatResponse:
+        if self.api_mode == "anthropic":
+            return self._anthropic(messages, tools or [], on_delta)
+        response = self._openai_compatible(messages, tools or [], on_delta)
+        if self.usage_model.startswith("openrouter/") and "cost" in response.usage:
+            response.usage["provider_cost_usd"] = response.usage["cost"]
+        return response
+
+    @contextmanager
+    def auxiliary_budget(self, *, ceiling: int | None = None) -> Iterator[None]:
+        """Bound an auxiliary request without changing the task's configuration."""
+        old_ceiling = getattr(self, "_output_ceiling", None)
+        old_effort = getattr(self, "_effort_override", None)
+        self._output_ceiling = ceiling
+        if (getattr(self, "usage_model", "") == f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
+                and self.uses_tested_tokenrouter_cache_route()):
+            levels = effort_support(self.provider, self.model_name, self.effort_levels)
+            # The live route rejects "none" even when the catalog advertises it.
+            self._effort_override = "low" if "low" in levels else old_effort
+        try:
+            yield
+        finally:
+            self._output_ceiling = old_ceiling
+            self._effort_override = old_effort
+
+    def uses_tested_tokenrouter_cache_route(self) -> bool:
+        return (self.api_mode == "openai"
+                and self.usage_model == f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
+                and self.base_url == OPENAI_COMPATIBLE["tokenrouter"][0])
+
+    def ask_final(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        on_delta: DeltaCallback = None, *, retain_tools: bool = False,
+    ) -> ChatResponse:
+        """Stable tool prefix with tool selection explicitly off."""
+        mode = getattr(self.config, "final_tool_cache", "auto")
+        retain = (
+            retain_tools
+            or mode == "always"
+            or (mode == "auto"
+                and getattr(self.config, "tokenrouter_final_tool_cache", False)
+                and self.uses_tested_tokenrouter_cache_route())
+        )
+        if retain and self.api_mode == "openai":
+            response = self._openai_compatible(messages, tools, on_delta, tool_choice="none")
+            if self.usage_model.startswith("openrouter/") and "cost" in response.usage:
+                response.usage["provider_cost_usd"] = response.usage["cost"]
+            return response
+        return self.ask(messages, [], on_delta)
+
+    def _run_attempts(self, send, on_delta: DeltaCallback) -> ChatResponse:
+        attempts = max(1, int(getattr(self.config, "llm_max_retries", 3) or 1))
+        self.last_retries = 0
+        self.last_interrupted_usage = []
+        self.last_attempt_diagnostics = []
+        self.last_request_profile = None
+        observe_attempts = getattr(self.config, "trace_request_cache", False)
+        out = on_delta
+        control = on_delta if isinstance(on_delta, StreamOutput) else None
+        check = control.check if control else (lambda: None)
+        visible = False
+
+        def publish(piece: str) -> None:
+            nonlocal visible
+            if out and piece:
+                visible = True
+                out(piece)
+
+        def report_reasoning(piece: str) -> None:
+            if control is not None:
+                control.report_reasoning(piece)
+
+        def note(index: int, start: float, kind: str, status: int | None = None,
+                 stream_reason: str | None = None) -> None:
+            if observe_attempts:
+                self.last_attempt_diagnostics.append({
+                    "attempt": index + 1, "kind": kind, "status": status,
+                    "seconds": round(time.monotonic() - start, 4),
+                    "stream_reason": stream_reason,
+                })
+
+        for attempt in range(attempts):
+            check()
+            started = time.monotonic() if observe_attempts else 0.0
+            try:
+                result = send(publish if on_delta else None, check,
+                              report_reasoning if control else None)
+                try:
+                    check()
+                except StreamCancelled as exc:
+                    exc.usage = result.usage
+                    raise
+                result.interrupted_usage = self.last_interrupted_usage
+                note(attempt, started, "completed")
+                return result
+            except RequestDeadlineExceeded as exc:
+                self.last_interrupted_usage.append(exc.usage or {})
+                note(attempt, started, "request_deadline")
+                raise
+            except StreamCancelled as exc:
+                if exc.usage is not None:
+                    self.last_interrupted_usage.append(exc.usage)
+                note(attempt, started, "deadline" if isinstance(exc, StreamDeadlineExceeded)
+                     else "cancelled")
+                raise
+            except (ProviderError, httpx.TransportError) as exc:
+                if isinstance(exc, StreamInterrupted):
+                    self.last_interrupted_usage.append(exc.usage)
+                elif isinstance(exc, httpx.TransportError) and not isinstance(exc, _BEFORE_SEND):
+                    # The request may have reached the provider (e.g. timed
+                    # out waiting for headers). A later success does not make
+                    # the earlier attempt's usage known.
+                    self.last_interrupted_usage.append({})
+                if observe_attempts:
+                    note(attempt, started, _attempt_failure(exc),
+                         exc.status if isinstance(exc, ProviderError) else None,
+                         exc.reason_code if isinstance(exc, StreamInterrupted) else None)
+                # A blocked read can return an error after Escape was pressed.
+                # Keep any observed usage, but do not report failure or retry.
+                check()
+                if (attempt == attempts - 1
+                        or isinstance(exc, ProviderError) and not exc.retryable):
+                    raise
+                if control:
+                    # Reset provisional text and reasoning for every rejected
+                    # attempt, even when only reasoning was visible.
+                    control.reset()
+                    visible = False
+                elif visible:
+                    # Plain callbacks cannot retract text. Never append a
+                    # different attempt to an already displayed prefix.
+                    out = None
+                    visible = False
+                delay = _retry_delay(self.config, attempt, getattr(exc, "retry_after", 0.0))
+                if control:
+                    control.report(f"Retrying model request ({attempt + 2}/{attempts})")
+                if control and (control.cancelled or control.expired):
+                    until = time.monotonic() + delay
+                    while (remaining := until - time.monotonic()) > 0:
+                        check()
+                        time.sleep(min(0.1, remaining))
+                else:
+                    time.sleep(delay)
+                check()
+                self.retries += 1
+                self.last_retries += 1
+        raise AssertionError("retry loop exhausted")
+
+    def _profile_request(self, request: httpx.Request) -> None:
+        # Run at the last local point before transmission. Retry payloads for
+        # this call are identical and should not replace the first comparison.
+        if request.method != "POST" or self.last_request_profile is not None:
+            return
+        from .request_cache import RequestCacheObserver
+
+        try:
+            if self._cache_observer is None:
+                self._cache_observer = RequestCacheObserver()
+            self.last_request_profile = self._cache_observer.observe(request.content, self.api_mode)
+        except (ValueError, TypeError, AttributeError, RecursionError, OSError):
+            logger.debug("Request cache profile unavailable")
+
+    def list_models(self) -> list[str]:
+        if not self.base_url:
+            return []
+        key = self.api_key or ""
+        if self.api_mode == "anthropic":
+            self.base_url = (self.base_url
+                             or "https://api.anthropic.com/v1")
+            headers = {"anthropic-version": "2023-06-01"}
+            if key:
+                headers["x-api-key"] = key
+        else:
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+        response = self.client.get(
+            f"{self.base_url}/models", headers=headers,
+        )
+        self._raise_for_status(response)
+        return [m["id"] for m in response.json().get("data", [])]
+
+    # ------------------------------------------------------------------ #
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json",
+                   **PROVIDER_HEADERS.get(self.provider, {})}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://localhost"
+            headers["X-Title"] = "my_agent"
+        return headers
+
+    @staticmethod
+    def _flatten_usage(usage: dict[str, Any]) -> dict[str, Any]:
+        """Surface nested token details so the ledger can account for them."""
+        flat = dict(usage or {})
+        for source, target in (("prompt_tokens_details", "cached_tokens"),
+                                ("completion_tokens_details", "reasoning_tokens")):
+            details = flat.pop(source, None)
+            if isinstance(details, dict) and target in details and target not in flat:
+                flat[target] = details[target]
+        def count(key: str) -> int | None:
+            try:
+                return int(flat[key])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+
+        cached = count("cache_read_input_tokens")
+        created = count("cache_creation_input_tokens")
+        if "prompt_tokens" not in flat and (value := count("input_tokens")) is not None:
+            flat["prompt_tokens"] = value + (cached or 0) + (created or 0)
+        if "completion_tokens" not in flat and (value := count("output_tokens")) is not None:
+            flat["completion_tokens"] = value
+        if "cached_tokens" not in flat and "prompt_cache_hit_tokens" in flat:
+            if (value := count("prompt_cache_hit_tokens")) is not None:
+                flat["cached_tokens"] = value
+        for source, target in (("cache_read_input_tokens", "cached_tokens"),
+                               ("cache_creation_input_tokens", "cache_write_tokens")):
+            if source in flat and target not in flat:
+                flat[target] = flat.pop(source)
+        return flat
+
+    @contextmanager
+    def retry_output_budget(self, limit: int) -> Iterator[None]:
+        """Increase the budget for one request without changing user settings."""
+        previous = self._retry_output_budget
+        self._retry_output_budget = limit
+        try:
+            yield
+        finally:
+            self._retry_output_budget = previous
+
+    def _hard_output_cap(self) -> int | None:
+        """Provider-documented ceiling for models with a known hard limit."""
+        if (self.api_mode == "openai"
+                and self.base_url == "https://zenmux.ai/api/v1"
+                and self.model_name == "z-ai/glm-5.4"):
+            return 128_000
+        if (self.api_mode == "openai"
+                and self.provider in {"nim", "nvidia"}
+                and self.model_name == "nvidia/nemotron-3-ultra-550b-a55b"):
+            return 32_768
+        return None
+
+    def output_budget(self) -> int:
+        if self.config.max_tokens is not None:
+            budget = max(1, self.config.max_tokens)
+        elif cap := self._hard_output_cap():
+            budget = cap
+        else:
+            budget = DEFAULT_MAX_TOKENS
+        if self._retry_output_budget is not None:
+            budget = max(budget, self._retry_output_budget)
+        if (ceiling := getattr(self, "_output_ceiling", None)) is not None:
+            budget = min(budget, ceiling)
+        cap = self._hard_output_cap()
+        return min(budget, cap) if cap is not None else budget
+
+    def _payload(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], stream: bool,
+        *, tool_choice: str = "auto",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            # Harness-only annotations must never reach a provider.
+            "messages": [
+                {key: value for key, value in message.items()
+                 if key not in {"ui_turn", "pinned", "reasoning"}}
+                for message in messages
+            ],
+            "temperature": self.config.temperature,
+            "max_tokens": self.output_budget(),
+        }
+        effort = getattr(self, "_effort_override", None) or sanitize_effort(
+            str(getattr(self.config, "reasoning_effort", "") or ""),
+            self.provider, self.model_name, self.effort_levels)
+        auto = bool(getattr(self.config, "reasoning_effort_auto", True))
+        if auto and self.provider not in {
+                "nim", "nvidia", "tokenrouter", "openrouter", "vercel"}:
+            effort = ""
+        if effort:
+            # NIM's Nemotron models accept reasoning_effort on chat completions;
+            # OpenRouter exposes the same control under `reasoning`.
+            payload["reasoning_effort"] = effort
+            if self.provider in {"openrouter", "vercel"}:
+                payload["reasoning"] = {"effort": effort}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice
+        key = str(getattr(self.config, "prompt_cache_key", "") or "").strip()
+        if key:
+            payload["prompt_cache_key"] = key[:128]
+        if stream:
+            payload["stream"] = True
+            if self.provider in {"nim", "nvidia", "openai", "tokenrouter"}:
+                payload["stream_options"] = {"include_usage": True}
+        return payload
+
+    def _openai_compatible(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_delta: DeltaCallback,
+        *, tool_choice: str = "auto",
+    ) -> ChatResponse:
+        if not self.base_url:
+            raise ValueError(
+                f"Unknown provider '{self.provider}'. Set LLM_BASE_URL to an "
+                "OpenAI-compatible endpoint."
+            )
+        url = f"{self.base_url}/chat/completions"
+
+        def send(publish: DeltaCallback, check: Callable[[], None],
+                 reasoning: Callable[[str], None] | None = None) -> ChatResponse:
+            if publish and self.config.stream:
+                with self._model_stream(
+                    url, self._headers(),
+                    self._payload(messages, tools, True, tool_choice=tool_choice)
+                ) as response:
+                    self._raise_for_status(response)
+                    activity = on_delta.report if isinstance(on_delta, StreamOutput) else None
+                    return self._parse_sse(response.iter_lines(), publish, check, activity,
+                                           reasoning)
+            response = self._model_json(
+                url, self._headers(),
+                self._payload(messages, tools, False, tool_choice=tool_choice))
+            self._raise_for_status(response)
+            try:
+                data = response.json()
+                choices = data.get("choices")
+                if (not isinstance(choices, list) or not choices
+                        or not isinstance(choices[0], dict)):
+                    raise ValueError("missing choices")
+                message = choices[0].get("message")
+                if not isinstance(message, dict):
+                    raise ValueError("missing message")
+                content = message.get("content") or ""
+                if not isinstance(content, str):
+                    raise ValueError("invalid content")
+                raw_calls = message.get("tool_calls") or []
+                if not isinstance(raw_calls, list):
+                    raise ValueError("invalid tool calls")
+                calls = [
+                    ToolCall(
+                        id=c["id"],
+                        name=c["function"]["name"],
+                        arguments=c["function"].get("arguments") or "{}",
+                    )
+                    for c in raw_calls
+                    if isinstance(c, dict)
+                ]
+                if len(calls) != len(raw_calls):
+                    raise ValueError("invalid tool call")
+                usage = self._flatten_usage(data.get("usage") or {})
+                finish = str(choices[0].get("finish_reason") or "")
+                if finish == "max_tokens":
+                    finish = "length"
+                _validate_calls(calls, usage)
+                if finish in {"tool_calls", "function_call"} and not calls:
+                    raise ValueError("tool completion without tool calls")
+                if not content.strip() and not calls:
+                    raise ProviderError(
+                        502, "provider returned no assistant output")
+                return ChatResponse(
+                    content=content,
+                    tool_calls=calls,
+                    usage=usage,
+                    model=data.get("model") or self.config.model,
+                    reasoning=_reasoning_text(message),
+                    finish_reason=finish,
+                )
+            except ProviderError:
+                raise
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                raise ProviderError(
+                    502, f"malformed provider response: {type(exc).__name__}") from None
+
+        return self._run_attempts(send, on_delta)
+
+    @contextmanager
+    def _model_stream(self, url: str, headers: dict[str, str],
+                      payload: dict[str, Any]) -> Iterator[httpx.Response]:
+        if self._header_timeout == self._model_timeout.read:
+            with self.client.stream("POST", url, headers=headers, json=payload) as response:
+                yield response
+            return
+        header_timeout = httpx.Timeout(**(
+            self._model_timeout.as_dict() | {"read": self._header_timeout}))
+        with self.client.stream("POST", url, headers=headers, json=payload,
+                                timeout=header_timeout) as response:
+            # HTTPX's timeout extension is shared with the sync transport.
+            # The body iterator reads it lazily, after headers have returned.
+            response.request.extensions["timeout"]["read"] = self._model_timeout.read
+            yield response
+
+    def _model_json(self, url: str, headers: dict[str, str],
+                    payload: dict[str, Any]) -> httpx.Response:
+        with self._model_stream(url, headers, payload) as response:
+            response.read()
+            return response
+
+    @staticmethod
+    def _parse_sse(lines: Iterator[str], on_delta: DeltaCallback,
+                   check: Callable[[], None] = lambda: None,
+                   activity: Callable[[str], None] | None = None,
+                   reasoning_callback: Callable[[str], None] | None = None) -> ChatResponse:
+        text = ""
+        reasoning = ""
+        calls: dict[int, dict[str, str]] = {}
+        usage: dict[str, Any] = {}
+        model = ""
+        finish_reason = ""
+        done = False
+        streamed: list[str] = []
+        last_flush = time.monotonic()
+        progress = _StreamProgress(activity)
+        for chunk in _stream_events(lines, usage, check):
+            if chunk is None:
+                done = True
+                break
+            model = chunk.get("model") or model
+            if isinstance(chunk.get("usage"), dict):
+                usage.update(chunk["usage"])
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            if not isinstance(choices, list) or not isinstance(choices[0], dict):
+                raise StreamInterrupted("invalid choice", usage)
+            reason = choices[0].get("finish_reason")
+            if reason:
+                if finish_reason and reason != finish_reason:
+                    raise StreamInterrupted("conflicting finish reasons", usage)
+                finish_reason = reason
+            delta = choices[0].get("delta") or {}
+            if not isinstance(delta, dict):
+                raise StreamInterrupted("invalid delta", usage)
+            piece = delta.get("content")
+            if piece:
+                if not isinstance(piece, str):
+                    raise StreamInterrupted("invalid text delta", usage)
+                text += piece
+                if on_delta:
+                    streamed.append(piece)
+                    now = time.monotonic()
+                    if len(streamed) >= 24 or now - last_flush >= 0.04:
+                        on_delta("".join(streamed))
+                        streamed.clear()
+                        last_flush = now
+            thought_piece = _reasoning_text(delta)
+            if thought_piece:
+                reasoning += thought_piece
+                if reasoning_callback is not None:
+                    reasoning_callback(thought_piece)
+            items = delta.get("tool_calls") or []
+            if not isinstance(items, list):
+                raise StreamInterrupted("invalid tool delta", usage)
+            argument_chars = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    raise StreamInterrupted("invalid tool delta", usage)
+                index = item.get("index", 0)
+                if type(index) is not int or index < 0:
+                    raise StreamInterrupted("invalid tool index", usage)
+                entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                if item.get("id"):
+                    if not isinstance(item["id"], str) or (
+                        entry["id"] and entry["id"] != item["id"]
+                    ):
+                        raise StreamInterrupted("invalid tool id", usage)
+                    entry["id"] = item["id"]
+                fn = item.get("function") or {}
+                if not isinstance(fn, dict):
+                    raise StreamInterrupted("invalid tool function", usage)
+                for key in ("name", "arguments"):
+                    value = fn.get(key)
+                    if value is not None:
+                        if not isinstance(value, str):
+                            raise StreamInterrupted("invalid tool fragment", usage)
+                        entry[key] += value
+                        if key == "arguments":
+                            argument_chars += len(value)
+            if items:
+                progress.update("Receiving tool call", argument_chars)
+            elif piece:
+                progress.update("Receiving answer")
+            elif thought_piece:
+                progress.update("Receiving reasoning")
+        if not isinstance(finish_reason, str):
+            raise StreamInterrupted("invalid finish reason", usage)
+        if not done and finish_reason not in {
+            "stop", "tool_calls", "function_call", "length", "content_filter", "eos",
+        }:
+            raise StreamInterrupted("missing completion marker", usage)
+        truncated = finish_reason == "length" and bool(calls)
+        tool_calls = [] if truncated else [
+            ToolCall(id=c["id"], name=c["name"], arguments=c["arguments"])
+            for _, c in sorted(calls.items())
+        ]
+        if (finish_reason in {"tool_calls", "function_call"} and not tool_calls
+                or tool_calls and finish_reason not in {
+                    "", "stop", "tool_calls", "function_call", "eos", "end_turn",
+                }):
+            raise StreamInterrupted("inconsistent tool completion marker", usage)
+        if not (text.strip() or tool_calls or truncated or finish_reason == "content_filter"):
+            if finish_reason == "length":
+                raise StreamInterrupted(_EMPTY_OUTPUT_LIMIT, usage)
+            if reasoning:
+                raise StreamInterrupted("only reasoning, no answer or tool calls", usage)
+            raise StreamInterrupted("no assistant output", usage)
+        _validate_calls(tool_calls, usage)
+        if streamed and on_delta:
+            on_delta("".join(streamed))
+        return ChatResponse(
+            content=text,
+            tool_calls=tool_calls,
+            usage=LLM._flatten_usage(usage),
+            model=model,
+            reasoning=reasoning,
+            finish_reason=finish_reason,
+            tool_output_truncated=truncated,
+        )
+
+    # ------------------------------------------------------------------ #
+    def _anthropic(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        on_delta: DeltaCallback = None,
+    ) -> ChatResponse:
+        fallback_key = "" if self.is_custom_endpoint else os.getenv("ANTHROPIC_API_KEY")
+        api_key = self.api_key or fallback_key
+        if not api_key:
+            raise ValueError(
+                "Set ANTHROPIC_API_KEY (or LLM_API_KEY) to use Anthropic; "
+                "custom endpoints must use their own key or api_key_env."
+            )
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+        system_text = "\n".join(
+            m["content"] for m in messages
+            if m.get("role") == "system" and m.get("content")
+        )
+        marker = "<!-- cache-boundary -->"
+        cache_control = {"type": "ephemeral"}
+        if (self.provider == "anthropic"
+                and self.base_url == "https://api.anthropic.com/v1"
+                and not self.is_custom_endpoint
+                and self.config.anthropic_cache_ttl == "1h"):
+            cache_control["ttl"] = "1h"
+        if getattr(self.config, "prompt_cache", True) and marker in system_text:
+            stable, volatile = system_text.split(marker, 1)
+            system: Any = [{"type": "text", "text": stable,
+                            "cache_control": cache_control}]
+            if volatile.strip():
+                system.append({"type": "text", "text": volatile})
+        else:
+            system = system_text
+        converted: list[dict[str, Any]] = []
+        pending_results: list[dict[str, Any]] = []
+
+        def flush_results() -> None:
+            if pending_results:
+                converted.append({"role": "user", "content": list(pending_results)})
+                pending_results.clear()
+
+        for m in messages:
+            role = m.get("role")
+            if role == "system":
+                continue
+            if role == "tool":
+                pending_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": m.get("tool_call_id"),
+                    "content": m.get("content") or "",
+                })
+                continue
+            flush_results()
+            if role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                if m.get("content"):
+                    blocks.append({"type": "text", "text": m["content"]})
+                for c in m.get("tool_calls") or []:
+                    fn = c["function"]
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    blocks.append({
+                        "type": "tool_use", "id": c["id"],
+                        "name": fn["name"], "input": args,
+                    })
+                converted.append({"role": "assistant", "content": blocks or [
+                    {"type": "text", "text": ""}
+                ]})
+            else:
+                converted.append({"role": "user", "content": m.get("content") or ""})
+        flush_results()
+
+        anthropic_tools = [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "input_schema": t["function"]["parameters"],
+            }
+            for t in tools
+        ]
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "max_tokens": self.output_budget(),
+            "messages": converted,
+        }
+        if getattr(self.config, "temperature", None) is not None:
+            payload["temperature"] = self.config.temperature
+        if system:
+            payload["system"] = system
+        if anthropic_tools:
+            if getattr(self.config, "prompt_cache", True):
+                anthropic_tools[-1]["cache_control"] = cache_control
+            payload["tools"] = anthropic_tools
+        effort = sanitize_effort(
+            str(getattr(self.config, "reasoning_effort", "") or ""),
+            self.provider, self.model_name, self.effort_levels)
+        if effort:
+            payload["output_config"] = {"effort": effort}
+        base = self.base_url or "https://api.anthropic.com/v1"
+        url = f"{base}/messages"
+
+        def send(publish: DeltaCallback, check: Callable[[], None],
+                 reasoning: Callable[[str], None] | None = None) -> ChatResponse:
+            if publish and getattr(self.config, "stream", True):
+                activity = on_delta.report if isinstance(on_delta, StreamOutput) else None
+                return self._anthropic_stream(url, headers, payload, publish, check,
+                                              reasoning, activity)
+            response = self._model_json(url, headers, payload)
+            self._raise_for_status(response)
+            try:
+                data = response.json()
+                blocks = data.get("content")
+                if not isinstance(blocks, list):
+                    raise ValueError("missing content")
+                text, calls = "", []
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        raise ValueError("invalid content block")
+                    if block.get("type") == "text":
+                        piece = block.get("text", "")
+                        if not isinstance(piece, str):
+                            raise ValueError("invalid text block")
+                        text += piece
+                    elif block.get("type") == "tool_use":
+                        calls.append(ToolCall(
+                            id=block["id"], name=block["name"],
+                            arguments=json.dumps(block.get("input") or {}),
+                        ))
+                usage = self._flatten_usage(data.get("usage") or {})
+                finish = str(data.get("stop_reason") or "")
+                if finish == "max_tokens":
+                    finish = "length"
+                _validate_calls(calls, usage)
+                if finish == "tool_use" and not calls:
+                    raise ValueError("tool completion without tool calls")
+                if not text.strip() and not calls:
+                    raise ProviderError(
+                        502, "provider returned no assistant output")
+                return ChatResponse(content=text, tool_calls=calls,
+                                    usage=usage,
+                                    model=self.config.model,
+                                    finish_reason=finish)
+            except ProviderError:
+                raise
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                raise ProviderError(
+                    502, f"malformed provider response: {type(exc).__name__}") from None
+
+        return self._run_attempts(send, on_delta)
+
+    def _anthropic_stream(self, url: str, headers: dict[str, str],
+                          payload: dict[str, Any],
+                          on_delta: DeltaCallback,
+                          check: Callable[[], None] = lambda: None,
+                          reasoning_callback: Callable[[str], None] | None = None,
+                          activity: Callable[[str], None] | None = None) -> ChatResponse:
+        text = ""
+        reasoning = ""
+        calls: dict[int, ToolCall] = {}
+        fragments: dict[int, list[str]] = {}
+        open_blocks: dict[int, str] = {}
+        usage: dict[str, Any] = {}
+        finish_reason = ""
+        started = done = False
+        progress = _StreamProgress(activity)
+        # Anthropic chooses SSE only when the request body asks for it. The
+        # client-side branch alone is not enough; without this the API returns
+        # a normal JSON message that the SSE parser cannot read.
+        payload = {**payload, "stream": True}
+        with self._model_stream(url, headers, payload) as response:
+            self._raise_for_status(response)
+            for event in _stream_events(response.iter_lines(), usage, check):
+                if event is None:
+                    break
+                kind = event.get("type")
+                index = event.get("index", 0)
+                if type(index) is not int or index < 0:
+                    raise StreamInterrupted("invalid content block index", usage)
+                if kind == "message_start":
+                    message = event.get("message")
+                    if started or not isinstance(message, dict):
+                        raise StreamInterrupted("invalid start marker", usage)
+                    started = True
+                    if isinstance(message.get("usage"), dict):
+                        usage.update(message["usage"])
+                elif kind == "content_block_start":
+                    block = event.get("content_block") or {}
+                    if (not isinstance(block, dict) or not started
+                            or index in open_blocks or index in calls):
+                        raise StreamInterrupted("invalid content block start", usage)
+                    block_type = block.get("type")
+                    open_blocks[index] = block_type
+                    if block_type == "tool_use":
+                        call_id, name = block.get("id"), block.get("name")
+                        if not isinstance(call_id, str) or not isinstance(name, str):
+                            raise StreamInterrupted("invalid tool identity", usage)
+                        args = block.get("input")
+                        calls[index] = ToolCall(call_id, name, json.dumps(args))
+                        fragments[index] = []
+                        progress.update("Receiving tool call")
+                    elif block_type == "text" and isinstance(block.get("text"), str):
+                        text += block["text"]
+                        if block["text"]:
+                            progress.update("Receiving answer")
+                            if on_delta:
+                                on_delta(block["text"])
+                elif kind == "content_block_delta":
+                    delta = event.get("delta") or {}
+                    if not isinstance(delta, dict) or index not in open_blocks:
+                        raise StreamInterrupted("invalid content block delta", usage)
+                    delta_type = delta.get("type")
+                    if delta_type == "text_delta":
+                        piece = delta.get("text", "")
+                        if not isinstance(piece, str) or open_blocks[index] != "text":
+                            raise StreamInterrupted("invalid text delta", usage)
+                        text += piece
+                        if piece:
+                            progress.update("Receiving answer")
+                            if on_delta:
+                                on_delta(piece)
+                    elif delta_type == "input_json_delta":
+                        part = delta.get("partial_json")
+                        if index not in fragments or not isinstance(part, str):
+                            raise StreamInterrupted("invalid tool fragment", usage)
+                        fragments[index].append(part)
+                        if part:
+                            progress.update("Receiving tool call", len(part))
+                    elif (delta_type == "thinking_delta"
+                          and isinstance(delta.get("thinking"), str)):
+                        piece = delta["thinking"]
+                        reasoning += piece
+                        if piece:
+                            progress.update("Receiving reasoning")
+                            if reasoning_callback is not None:
+                                reasoning_callback(piece)
+                elif kind == "content_block_stop":
+                    if index not in open_blocks:
+                        raise StreamInterrupted("unexpected content block stop", usage)
+                    del open_blocks[index]
+                    if fragments.get(index):
+                        calls[index].arguments = "".join(fragments[index])
+                elif kind == "message_delta":
+                    if isinstance(event.get("usage"), dict):
+                        usage.update(event["usage"])
+                    delta = event.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        raise StreamInterrupted("invalid message delta", usage)
+                    stop = delta.get("stop_reason")
+                    if stop is not None:
+                        if (not isinstance(stop, str) or
+                                finish_reason and stop != finish_reason):
+                            raise StreamInterrupted("invalid stop reason", usage)
+                        finish_reason = stop
+                elif kind == "message_stop":
+                    done = True
+                    break
+        if not started or not done or not finish_reason:
+            raise StreamInterrupted("missing completion marker", usage)
+        truncated = finish_reason == "max_tokens" and bool(calls)
+        tool_calls = [] if truncated else list(calls.values())
+        if (open_blocks and not truncated or finish_reason == "tool_use" and not tool_calls
+                or tool_calls and finish_reason != "tool_use"):
+            raise StreamInterrupted("inconsistent content block completion", usage)
+        _validate_calls(tool_calls, usage)
+        if not (text.strip() or tool_calls or truncated or finish_reason == "refusal"):
+            raise StreamInterrupted("no assistant output", usage)
+        return ChatResponse(content=text, tool_calls=tool_calls,
+                            usage=self._flatten_usage(usage),
+                            model=self.config.model,
+                            reasoning=reasoning,
+                            finish_reason="length" if finish_reason == "max_tokens" else finish_reason,
+                            tool_output_truncated=truncated)
+
+    @staticmethod
+    def _raise_for_status(response: httpx.Response) -> None:
+        if response.is_success:
+            return
+        retry_after = max(_retry_after(response.headers.get("retry-after", "")),
+                          _retry_after_ms(response.headers.get("retry-after-ms", "")))
+        raise ProviderError(response.status_code,
+                            f"LLM request failed ({response.status_code}): "
+                            f"{_error_detail(response)}",
+                            retry_after)

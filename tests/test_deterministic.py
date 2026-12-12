@@ -1,0 +1,310 @@
+"""Deterministic agent-loop tests with a scripted model (no provider needed)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from collections import deque
+from pathlib import Path
+
+import httpx
+
+from my_agent.config import Config
+from my_agent.graph import Agent
+from my_agent.llm import ChatResponse, ToolCall
+from my_agent.planner import build, should_plan
+from my_agent.requirements import parse_requirements
+from my_agent.trajectory import analyze
+
+
+class ScriptedLLM:
+    def __init__(self, responses: list[ChatResponse]) -> None:
+        self.responses = deque(responses)
+        self.calls: list[list] = []
+        self.tool_schemas: list[list | None] = []
+        self.last_retries = 0
+        self.retries = 0
+
+    def ask(self, messages, tools=None, on_delta=None):
+        self.calls.append(list(messages))
+        self.tool_schemas.append(tools)
+        if not self.responses:
+            raise RuntimeError("script exhausted")
+        return self.responses.popleft()
+
+    def close(self) -> None:
+        pass
+
+
+def response(content: str = "", calls: list[ToolCall] | None = None,
+             usage: dict | None = None, finish: str = "stop") -> ChatResponse:
+    return ChatResponse(content=content, tool_calls=calls or [],
+                        usage=usage or {"prompt_tokens": 10,
+                                        "completion_tokens": 5},
+                        finish_reason=finish)
+
+
+def call(name: str, **args) -> ToolCall:
+    return ToolCall(id=f"c-{name}", name=name,
+                    arguments=json.dumps(args))
+
+
+class DeterministicLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def config(self, **overrides) -> Config:
+        values = dict(
+            workdir=self.root, session_dir=self.root / ".sessions",
+            context_dump_dir=self.root / ".dumps",
+            memory_file=self.root / "memory.json",
+            goals_file=self.root / "goals.json",
+            permissions_file=self.root / "permissions.json",
+            autonomy_mode="auto", max_steps=6, auto_verify=False,
+            checkpoints=False, tracing=True, calibrate_effort=False,
+            adaptive_planning=True, behaviour_probes=True,
+            eager_compact=False,
+        )
+        values.update(overrides)
+        return Config(**values)
+
+    def agent_with(self, responses: list[ChatResponse], **overrides):
+        agent = Agent(self.config(**overrides))
+        scripted = ScriptedLLM(responses)
+        agent.llm = scripted
+        agent.context.llm = scripted
+        return agent, scripted
+
+    def test_write_then_final_completes(self) -> None:
+        agent, scripted = self.agent_with([
+            response(calls=[call("write_file", path="math.py",
+                                 content="def add(a, b):\n    return a + b\n")]),
+            response("added add()"),
+        ])
+        final = agent.run("write math.py")
+        self.assertEqual(final, "added add()")
+        self.assertTrue((self.root / "math.py").exists())
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(len(scripted.calls), 2)
+
+    def test_missing_requirement_triggers_another_turn(self) -> None:
+        (self.root / "SPEC.md").write_text(
+            "Implement add(a, b) and subtract(a, b).\n", encoding="utf-8")
+        agent, scripted = self.agent_with([
+            response(calls=[call("write_file", path="math.py",
+                                 content="def add(a, b):\n    return a + b\n")]),
+            response("done"),   # incomplete -> acceptance retry
+            response(calls=[call(
+                "write_file", path="math.py",
+                content="def add(a, b):\n    return a + b\n\n\n"
+                        "def subtract(a, b):\n    return a - b\n")]),
+            response("done, both implemented"),
+        ])
+        final = agent.run("implement the spec")
+        self.assertIn("both implemented", final)
+        self.assertEqual(agent.outcome, "complete")
+        self.assertGreaterEqual(len(scripted.calls), 4)
+
+    def test_truncated_tool_batch_retries_smaller_before_raising_budget(self) -> None:
+        agent = Agent(self.config(
+            model="nim/nvidia/nemotron-3-ultra-550b-a55b", api_key="mock",
+            fallback_models=[], stream=True, max_tokens=4096,
+            reasoning_effort="high", reasoning_effort_auto=False,
+        ))
+        self.addCleanup(agent.close)
+        attempts: list[dict] = []
+
+        def send(request: httpx.Request) -> httpx.Response:
+            attempts.append(json.loads(request.content))
+            turn_step = len(attempts)
+            if turn_step <= 3:
+                path = "discarded.txt" if turn_step < 3 else "note.txt"
+                delta = {"tool_calls": [{
+                    "index": 0, "id": f"call-{turn_step}", "type": "function",
+                    "function": {"name": "write_file", "arguments": json.dumps({
+                        "path": path, "content": "one small change\n",
+                    })},
+                }]}
+                finish = "length" if turn_step < 3 else "tool_calls"
+            else:
+                delta = {"content": "Added the short note."}
+                finish = "stop"
+            chunk = {"choices": [{"delta": delta, "finish_reason": finish}]}
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        agent.llm.client.close()
+        agent.llm.client = httpx.Client(transport=httpx.MockTransport(send))
+        events = []
+        result = agent.run("Create note.txt with one line.",
+                           emit=lambda kind, data: events.append((kind, data)))
+
+        self.assertEqual(result, "Added the short note.")
+        self.assertFalse((self.root / "discarded.txt").exists())
+        self.assertEqual((self.root / "note.txt").read_text(), "one small change\n")
+        self.assertEqual([r["max_tokens"] for r in attempts], [4096, 4096, 16384, 4096])
+        self.assertTrue(all(r["reasoning_effort"] == "high" for r in attempts))
+        self.assertEqual(agent.config.max_tokens, 4096)
+        self.assertEqual(agent.llm.output_budget(), 4096)
+        self.assertIn("patch only one section", attempts[1]["messages"][-1]["content"])
+        self.assertIn("Make this call smaller still", attempts[2]["messages"][-1]["content"])
+        self.assertEqual(sum(kind == "stream_reset" for kind, _ in events), 2)
+        self.assertEqual(sum(kind == "tool_start" for kind, _ in events), 1)
+        self.assertFalse(any("tool-call batch was cut off" in (row.get("content") or "")
+                             for row in agent.session.messages))
+
+    def test_truncated_stream_recovery_remains_bounded_and_incomplete(self) -> None:
+        truncated = ChatResponse("", [], {}, tool_output_truncated=True)
+        agent, llm = self.agent_with([truncated] * 4, max_steps=0)
+        self.addCleanup(agent.close)
+        events = []
+        final = agent.run("Update the existing wallpaper.",
+                          emit=lambda kind, data: events.append((kind, data)))
+        self.assertEqual(len(llm.calls), 3)
+        self.assertIn("No calls from the cut-off batches ran", final)
+        self.assertFalse(any(kind == "tool_start" for kind, _ in events))
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertEqual(agent.last_verification, "unverified")
+
+    def test_prose_after_a_truncated_edit_does_not_establish_completion(self) -> None:
+        truncated = ChatResponse("", [], {}, tool_output_truncated=True)
+        agent, _ = self.agent_with([truncated, response("All checks passed.")])
+        self.addCleanup(agent.close)
+        final = agent.run("Update the existing wallpaper.")
+        self.assertIn("did not return a complete tool call", final)
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertNotIn("All checks passed", final)
+
+    def test_max_steps_is_bounded(self) -> None:
+        agent, scripted = self.agent_with(
+            [response(calls=[call("terminal", command="echo hi")])
+             for _ in range(3)] + [response("summary")],
+            max_steps=2)
+        final = agent.run("loop forever")
+        self.assertIn("max steps", final.lower())
+        self.assertLessEqual(len(scripted.calls), 4)
+
+    def test_early_stop_after_verification_passes(self) -> None:
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_example_math.py").write_text(
+            "import unittest, example_math\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self): self.assertEqual(example_math.add(2, 3), 5)\n",
+            encoding="utf-8")
+        agent, scripted = self.agent_with([
+            response(calls=[call("write_file", path="example_math.py",
+                                 content="def add(a, b):\n    return a + b\n")]),
+            response("done and verified"),
+        ], auto_verify=True)
+        final = agent.run("write example_math.py")
+        self.assertEqual(final, "done and verified")
+        self.assertEqual(len(scripted.calls), 2)
+        self.assertEqual(agent.task_state.get("verification"), "passed")
+        trace = self.root / ".sessions" / f"{agent.session.id}.trace.jsonl"
+        if trace.exists():
+            summary = analyze(trace)
+            self.assertGreaterEqual(summary["tool_calls"], 1)
+
+    def test_interrupt_returns_and_persists_session(self) -> None:
+        agent, _ = self.agent_with([response("never reached")])
+        final = agent.run("do work", cancelled=lambda: True)
+        self.assertIn("Interrupted", final)
+        self.assertTrue((self.root / ".sessions").exists())
+
+    def test_clarify_tool_returns_the_user_answer(self) -> None:
+        agent, scripted = self.agent_with([
+            response(calls=[call("clarify", question="Which name?",
+                                 options=["Alice", "Bob"])]),
+            response("using Alice"),
+        ])
+        final = agent.run("pick a name", ask_user=lambda _q, _o: "Alice")
+        self.assertEqual(final, "using Alice")
+        results = [str(m.get("content") or "") for m in agent.session.messages
+                   if m.get("role") == "tool"]
+        self.assertTrue(any('"answer": "Alice"' in row for row in results), results)
+
+    def test_goal_judge_is_skipped_without_goal_tool_use(self) -> None:
+        agent, scripted = self.agent_with([
+            response(calls=[call("write_file", path="a.txt", content="a")]),
+            response("done"),
+        ])
+        agent.goals.set("finish the task")
+        agent.run("create a.txt")
+        # Two model calls only: the write and the final. No judge call.
+        self.assertEqual(len(scripted.calls), 2)
+
+    def test_trace_records_model_and_tool_calls(self) -> None:
+        agent, _ = self.agent_with([
+            response(calls=[call("write_file", path="x.txt", content="x")]),
+            response("ok"),
+        ])
+        agent.run("create x.txt")
+        trace = self.root / ".sessions" / f"{agent.session.id}.trace.jsonl"
+        self.assertTrue(trace.exists())
+        summary = analyze(trace)
+        self.assertEqual(summary["model_calls"], 2)
+        self.assertGreaterEqual(summary["tool_calls"], 1)
+        self.assertEqual(summary["outcome"], "complete")
+
+    def test_repeated_read_only_call_is_reused(self) -> None:
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        agent, scripted = self.agent_with([
+            response(calls=[call("glob", pattern="*.py")]),
+            response(calls=[call("glob", pattern="*.py")]),
+            response("done"),
+        ])
+        agent.run("list python files")
+        contents = [str(m.get("content") or "") for m in agent.session.messages
+                    if m.get("role") == "tool"]
+        self.assertTrue(any('"cached": true' in item for item in contents),
+                        contents)
+        self.assertEqual(len(scripted.calls), 3)
+
+    def test_incremental_context_estimate_uses_tail(self) -> None:
+        agent, _ = self.agent_with([response("ok"), response("ok")])
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "hello"}]
+        first = agent.context._estimate(messages)
+        messages.append({"role": "assistant", "content": "world"})
+        second = agent.context._estimate(messages)
+        self.assertGreater(second, first)
+        self.assertGreaterEqual(agent.context.incremental_hits, 1)
+
+
+class PlannerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_short_goal_is_not_planned(self) -> None:
+        ledger = parse_requirements(self.root, "")
+        self.assertFalse(should_plan(ledger, "fix the typo in README"))
+
+    def test_enumerated_goal_is_planned(self) -> None:
+        goal = ("Do all of this:\n1. create a.py\n2. create b.py\n"
+                "3. wire them together\n4. add tests\n")
+        plan = build(None, goal)
+        self.assertTrue(should_plan(None, goal))
+        self.assertGreaterEqual(len(plan.steps), 3)
+
+    def test_spec_requirements_become_steps(self) -> None:
+        (self.root / "SPEC.md").write_text(
+            "- Implement alpha(x)\n- Implement beta(x)\n- Implement gamma(x)\n"
+            "- Implement delta(x)\n- Implement epsilon(x)\n- Implement zeta(x)\n",
+            encoding="utf-8")
+        ledger = parse_requirements(self.root, "implement the SPEC")
+        self.assertTrue(should_plan(ledger, "x" * 200))
+        plan = build(ledger, "x" * 200)
+        self.assertIn("alpha", " ".join(plan.steps))
+
+
+if __name__ == "__main__":
+    unittest.main()
