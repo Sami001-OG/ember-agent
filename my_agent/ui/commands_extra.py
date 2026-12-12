@@ -737,13 +737,9 @@ def cmd_toolsets(app, value):
 
 
 def cmd_reload_skills(app, value):
-    from ..skills import SkillRegistry
+    from ..skills import registry_for
 
-    roots = list(app.config.skills_dirs) + [
-        app.config.workdir / "skills",
-        Path(__file__).resolve().parent.parent.parent / "skills",
-    ]
-    app.agent.skills = SkillRegistry(roots, user_root=app.config.workdir / "skills")
+    app.agent.skills = registry_for(app.config)
     app._notice("skills reloaded", SUCCESS)
 
 

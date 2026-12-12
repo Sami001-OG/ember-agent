@@ -56,7 +56,7 @@ from .task_state import TaskState
 from .trajectory import TraceRecorder
 from .tasks import TaskManager
 from .timeouts import TimeoutPolicy
-from .skills import SkillRegistry
+from .skills import registry_for
 from .todo import TodoList
 from .tools.processes import ProcessManager
 from .tools.common import denied_result, safe_path
@@ -229,12 +229,7 @@ class Agent:
         if session is not None and getattr(session, "todos", None):
             self.todos.load(session.todos)
         self.processes = processes or ProcessManager(config.workdir, config.max_output)
-        skill_roots = list(config.skills_dirs) + [
-            config.workdir / "skills",
-            Path(__file__).resolve().parent / "assets" / "skills",
-            Path(__file__).resolve().parent.parent / "skills",
-        ]
-        self.skills = SkillRegistry(skill_roots, user_root=config.workdir / "skills")
+        self.skills = registry_for(config)
         self.policy = policy or PolicyGate(config)
         self.task_state = TaskState(config.session_dir / "task_state.sqlite",
                                     self.session.id)

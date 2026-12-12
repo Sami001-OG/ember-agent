@@ -28,6 +28,10 @@ def _apply_retention(cfg) -> None:
 
 
 def main() -> None:
+    if sys.platform == "win32" and not os.getenv("PYTHONIOENCODING"):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
     args = sys.argv[1:]
     if any(arg in SKIP_PERMISSION_FLAGS for arg in args):
         os.environ["EMBER_SKIP_PERMISSIONS"] = "1"
