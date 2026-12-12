@@ -505,6 +505,36 @@ class TUIIntegrationTests(unittest.TestCase):
 
         self.run_app(scenario, size=(90, 26))
 
+    def test_palette_prompts_for_argument_without_overwriting_draft(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt")
+            prompt.value = "unfinished draft"
+            await pilot.press("ctrl+p", "n", "a", "m", "e", "enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, InputScreen)
+            self.assertEqual(prompt.value, "unfinished draft")
+            app.screen.dismiss("Review changes")
+            await pilot.pause()
+            self.assertEqual(app.session.title, "Review changes")
+
+        self.run_app(scenario)
+
+    def test_search_help_shortcuts_and_command_typo(self) -> None:
+        async def scenario(app, pilot):
+            app._command("/help memory")
+            await pilot.pause()
+            self.assertIn("/memory", self.transcript(app))
+            self.assertNotIn("/undo", self.transcript(app))
+            app._command("/help keys")
+            await pilot.pause()
+            self.assertIn("Ctrl+J", self.transcript(app))
+            self.assertIn("F8", self.transcript(app))
+            app._command("/sesions")
+            await pilot.pause()
+            self.assertIn("did you mean /sessions?", self.history(app))
+
+        self.run_app(scenario)
+
     def test_session_picker_shows_prompt_title_and_resumes_by_id(self) -> None:
         from textual.widgets import Input
 
@@ -1039,19 +1069,31 @@ class TUIIntegrationTests(unittest.TestCase):
 
             AuthStore().set("openai", "key")
             ModelCatalog(app.config).set_models("openai", ["gpt-4o", "gpt-4.1"])
+            app._launch_route = ("nim", "launch-only", "https://integrate.api.nvidia.com/v1")
+            app.config.api_key = "launch-only"
+            app.config.base_url = app._launch_route[2]
             app._command("/model gpt-4o")
             await pilot.pause()
             self.assertEqual(app.config.model, "openai/gpt-4o")
+            self.assertEqual(app.agent.llm.api_key, "key")
+            self.assertEqual(app.agent.llm.base_url, "https://api.openai.com/v1")
             app._command("/model gpt")
             await pilot.pause()
             self.assertIsInstance(app.screen, PickerScreen)
             self.assertGreater(len(app.screen.rows), 1)
             await pilot.press("escape")
             await pilot.pause()
+            app._command("/disconnect openai")
+            await pilot.pause()
+            self.assertFalse(AuthStore().enrolled("openai"))
+            self.assertNotEqual(app.agent.llm.provider, "openai")
+            app._command("/model gpt-4o")
+            self.assertNotEqual(app.agent.llm.provider, "openai")
             app._command("/model nim/nvidia/nemotron-3.5-lightning-30b-a3b")
             await pilot.pause()
             self.assertEqual(app.config.model,
                              "nim/nvidia/nemotron-3.5-lightning-30b-a3b")
+            self.assertEqual(app.agent.llm.api_key, "launch-only")
 
         self.run_app(scenario, size=(90, 26))
 

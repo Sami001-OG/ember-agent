@@ -621,6 +621,8 @@ class AgentApp(App[None]):
         self._theme_mode = os.getenv("EMBER_THEME", "auto").lower()
         self.theme = self._resolve_theme()
         self.config = config
+        # A launch-time endpoint/key belongs only to its original provider.
+        self._launch_route = (config.model.partition("/")[0], config.api_key, config.base_url)
         self.session = session or Session.new(config.session_dir)
         self.memory = Memory(config.memory_file)
         self.policy = PolicyGate(config)
@@ -1025,9 +1027,12 @@ class AgentApp(App[None]):
                 warnings.append("Permission prompts disabled")
             banner.update(" · ".join(warnings))
             prompt = self.query_one("#prompt", Composer)
-            prompt.placeholder = self._placeholder()
             provider = self._provider_id()
             connected = self._provider_connected(provider)
+            needs_setup = not connected and not self.config.fallback_models
+            prompt.placeholder = (
+                "/connect to get started" if self._landing and not self._busy
+                and needs_setup and self.has_class("tiny") else self._placeholder())
             if self._landing:
                 theme = self.current_theme
                 gutters = 2 if self.has_class("narrow") else 4
@@ -1056,12 +1061,16 @@ class AgentApp(App[None]):
                 if self._landing_notice is not None:
                     message, style = self._landing_notice
                     detail.append(message, style=style)
-                elif not connected and not self.config.fallback_models:
-                    detail.append("Provider not configured · /connect",
+                elif needs_setup:
+                    detail.append("Type /connect to choose a provider" if width >= 36
+                                  else "/connect to get started",
                                   style=theme.warning)
                 elif "config" in self.agent.mcp.errors:
                     detail.append("MCP configuration invalid · /mcp",
                                   style=theme.warning)
+                elif width >= 46 and self.size.height >= 24:
+                    detail.append("Enter send  ·  Ctrl+J newline  ·  /help keys",
+                                  style=theme.variables["secondary-text"])
                 notice = self.query_one("#landing-detail", Static)
                 notice.update(detail)
                 notice.set_class(bool(detail), "has-notice")
@@ -2205,8 +2214,7 @@ class AgentApp(App[None]):
             return
         extras = [(name, command.description or "custom command")
                   for name, command in self.custom_commands.items()]
-        self.push_screen(CommandPaletteScreen(extras),
-                         lambda command: self._command(command) if command else None)
+        self.push_screen(CommandPaletteScreen(extras), self._run_selected_command)
 
     def action_toggle_thinking(self) -> None:
         self._show_thinking = not self._show_thinking
@@ -2417,6 +2425,10 @@ class AgentApp(App[None]):
             else:
                 self._error(str(exc))
             return
+        provider, _, model_name = resolved.partition("/")
+        launch_provider, launch_key, launch_url = self._launch_route
+        self.config.api_key = launch_key if provider == launch_provider else None
+        self.config.base_url = launch_url if provider == launch_provider else None
         self.config.model = resolved
         self.agent._active_model = resolved
         self.agent.runtime.model = resolved
@@ -2430,7 +2442,6 @@ class AgentApp(App[None]):
         self._ctx_used = None
         self._ctx_budget = None
         catalog.record(resolved)
-        provider, _, model_name = resolved.partition("/")
         suffix = ""
         if not getattr(self.config, "reasoning_effort_auto", True):
             current = sanitize_effort(
@@ -2441,13 +2452,15 @@ class AgentApp(App[None]):
                 self.config.reasoning_effort = current
         spec = next((item for item in provider_specs(self.config)
                      if item.id == provider), None)
-        if spec is not None and not ModelCatalog(self.config).key_for(spec):
+        if spec is not None and not self._provider_connected(provider):
             suffix += "  ·  no key: /connect"
         self._notice(f"model → {model_label(resolved)} · {provider_label(provider)}{suffix}",
                      SUCCESS)
         self._refresh()
 
     def _connect_provider(self, provider: str) -> None:
+        from .models import LOCAL_PROVIDERS
+
         spec = next((item for item in provider_specs(self.config)
                      if item.id == provider), None)
         if spec is None:
@@ -2458,6 +2471,9 @@ class AgentApp(App[None]):
             return
         auth = AuthStore()
         existing = auth.get(spec.id) or (os.getenv(spec.env) if spec.env else "")
+        if spec.id in LOCAL_PROVIDERS and not existing:
+            self._use_existing_key(spec)
+            return
         prompt = f"{spec.name} API key"
         if spec.env:
             prompt += f"\nEnvironment variable: {spec.env}"
@@ -2476,7 +2492,7 @@ class AgentApp(App[None]):
         from .models import LOCAL_PROVIDERS
 
         AuthStore().enroll_without_key(spec.id, local=spec.id in LOCAL_PROVIDERS)
-        self._notice(f"{spec.name} · using existing credentials", DIM)
+        self._notice(f"{spec.name} · discovering models", DIM)
         self._choose_provider_models(spec)
 
     def _connect_custom(self) -> None:
@@ -2543,8 +2559,6 @@ class AgentApp(App[None]):
             self._notice(f"{spec.name}: saved, model list unavailable ({error})",
                          WARNING)
         AuthStore().set(spec.id, value)
-        if spec.env:
-            os.environ[spec.env] = value
         catalog = ModelCatalog(self.config)
         catalog.set_models(spec.id, models)
         self._notice(f"connected {spec.name}" + (f" · {len(models)} models" if models else ""),
@@ -2586,8 +2600,7 @@ class AgentApp(App[None]):
         model = model.strip()
         if not model:
             return
-        if "/" not in model:
-            model = f"{provider}/{model}"
+        model = f"{provider}/{model.removeprefix(provider + '/')}"
         try:
             ModelCatalog(self.config).add_model(provider, model.split("/", 1)[1])
         except ValueError as exc:
@@ -2726,6 +2739,12 @@ class AgentApp(App[None]):
         prompt = self.query_one("#prompt", Composer)
         prompt.value = ""
         self._hide_suggestions()
+        self._run_selected_command(command)
+
+    def _run_selected_command(self, command: str) -> None:
+        """Share argument prompts without clearing drafts on palette selection."""
+        if not command:
+            return
         if command == "/resume":
             self.action_session_dialog()
             return
@@ -2875,7 +2894,10 @@ class AgentApp(App[None]):
         if handler is None:
             custom = self.custom_commands.get(cmd)
             if custom is None:
-                self._error(f"unknown command {cmd} — /help")
+                from difflib import get_close_matches
+                matches = get_close_matches(cmd, self.commands.names(), n=1, cutoff=0.65)
+                hint = f"did you mean {matches[0]}?" if matches else "Ctrl+P to search"
+                self._error(f"unknown command {cmd} — {hint} · /help")
                 return
             if self._busy:
                 self._notice("wait for the current turn to finish", WARNING)

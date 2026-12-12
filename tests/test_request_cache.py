@@ -9,7 +9,7 @@ from dataclasses import fields
 import httpx
 
 from my_agent.config import Config
-from my_agent.llm import LLM, TOKENROUTER_CACHE_TESTED_MODEL
+from my_agent.llm import LLM, OPENAI_COMPATIBLE, TOKENROUTER_CACHE_TESTED_MODEL
 
 
 class RequestProfileTests(unittest.TestCase):
@@ -185,7 +185,7 @@ class RequestProfileTests(unittest.TestCase):
                     self.assertEqual(block["cache_control"]["type"], "ephemeral")
                     self.assertEqual(block["cache_control"].get("ttl"), expected)
 
-    def test_final_cache_is_limited_to_tested_provider_route(self):
+    def test_automatic_final_tools_require_compatible_endpoint(self):
         standard = "https://api.tokenrouter.com/v1"
         tested = f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
         variants = (
@@ -194,6 +194,10 @@ class RequestProfileTests(unittest.TestCase):
             (tested, True, "https://provider.invalid/v1", False),
             ("tokenrouter/other-model", True, standard, False),
             ("anthropic/offline", True, "https://provider.invalid/v1", False),
+            ("openai/offline", False, "", True),
+            ("deepseek/offline", False, "", True),
+            ("deepseek/offline", False, "https://provider.invalid/v1", False),
+            ("nim/offline", False, "", False),
         )
         messages = [{"role": "user", "content": "Say ok"}]
         tools = [{"type": "function", "function": {
@@ -210,3 +214,70 @@ class RequestProfileTests(unittest.TestCase):
                     self.assertEqual(final["tool_choice"], "none")
                     self.assertTrue(llm.last_request_profile["tool_choice_changed"])
                     self.assertFalse(llm.last_request_profile["tools_changed"])
+
+    def test_all_transports_preserve_system_tools_and_append_only_history(self):
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "description": "Read", "parameters": {"type": "object"}}}]
+        first = [{"role": "system", "content": "rules<!-- cache-boundary -->task"},
+                 {"role": "user", "content": "inspect"}]
+        more = [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+        for provider in sorted(set(OPENAI_COMPATIBLE) | {"anthropic", "custom-test"}):
+            with self.subTest(provider=provider):
+                llm, bodies = self.client(provider + "/offline", base_url=(
+                    "https://provider.invalid/v1" if provider == "custom-test" else ""))
+                llm.ask(first, tools)
+                llm.ask(first + more, tools)
+                before, after = map(json.loads, bodies)
+                self.assertEqual(before["tools"], after["tools"])
+                self.assertEqual(before["messages"], after["messages"][:-2])
+                self.assertEqual(before.get("system"), after.get("system"))
+                self.assertNotIn("prompt_cache_key", after)
+                if llm.api_mode == "openai":
+                    self.assertNotIn("cache_control", json.dumps(after))
+
+    def test_messages_history_and_disabled_tool_choice_are_official_only(self):
+        messages = [{"role": "system", "content": "rules<!-- cache-boundary -->task"},
+                    {"role": "user", "content": "inspect"}]
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "description": "Read", "parameters": {"type": "object"}}}]
+        for endpoint, enabled in (("", True), ("", False), ("https://provider.invalid/v1", True)):
+            llm, bodies = self.client("anthropic/offline", base_url=endpoint,
+                                      prompt_cache=enabled, anthropic_cache_history=True)
+            llm.ask(messages, tools)
+            llm.ask_final(messages, tools)
+            before, final = map(json.loads, bodies)
+            if enabled and not endpoint:
+                self.assertEqual(before["cache_control"], {"type": "ephemeral"})
+                self.assertEqual(final["tools"], before["tools"])
+                self.assertEqual(final["tool_choice"], {"type": "none"})
+            else:
+                self.assertNotIn("cache_control", before)
+                self.assertNotIn("tools", final)
+
+    def test_usage_aliases_preserve_unknown_zero_and_inclusive_totals(self):
+        for usage, hits in (({"input_tokens": 90, "input_tokens_details": {"cached_tokens": 0}}, 0),
+                            ({"promptTokenCount": 90, "cachedContentTokenCount": 25}, 25),
+                            ({"prompt_cache_hit_tokens": 40, "prompt_cache_miss_tokens": 50}, 40),
+                            ({"input_tokens": 30, "cache_read_input_tokens": 55,
+                              "cache_creation_input_tokens": 5}, 55)):
+            result = LLM._flatten_usage(usage)
+            self.assertEqual(result["prompt_tokens"], 90)
+            self.assertEqual(result["cached_tokens"], hits)
+        self.assertNotIn("cached_tokens", LLM._flatten_usage({"prompt_tokens": 90}))
+
+    def test_streamed_gateway_metadata_counts_cache_and_reasoning_once(self):
+        llm, _ = self.client("gemini/offline", stream=True)
+        events = [
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+            {"usageMetadata": {"promptTokenCount": 90, "cachedContentTokenCount": 55,
+                               "candidatesTokenCount": 6, "thoughtsTokenCount": 4}},
+        ]
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+        llm.client.close()
+        llm.client = httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=body)))
+        response = llm.ask([{"role": "user", "content": "hello"}], on_delta=lambda text: None)
+        self.assertEqual(response.usage["cached_tokens"], 55)
+        self.assertEqual(response.usage["prompt_tokens"], 90)
+        self.assertEqual(response.usage["completion_tokens"], 10)
+        self.assertEqual(response.usage["reasoning_tokens"], 4)

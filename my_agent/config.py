@@ -103,9 +103,15 @@ class Config:
     anthropic_cache_ttl: str = field(
         default_factory=lambda: os.getenv("ANTHROPIC_CACHE_TTL", "5m").lower())
     trace_request_cache: bool = os.getenv("TRACE_REQUEST_CACHE", "0") == "1"
-    # Default on for the exact tested TokenRouter route; opt out with 0.
+    stable_system_prefix: bool = field(
+        default_factory=lambda: os.getenv("STABLE_SYSTEM_PREFIX", "1") == "1")
+    stable_policy_prefix: bool = field(
+        default_factory=lambda: os.getenv("STABLE_POLICY_PREFIX", "1") == "1")
+    anthropic_cache_history: bool = field(
+        default_factory=lambda: os.getenv("ANTHROPIC_CACHE_HISTORY", "0") == "1")
+    # Legacy route-specific switches remain valid for existing installations.
     tokenrouter_final_tool_cache: bool = os.getenv("TOKENROUTER_FINAL_TOOL_CACHE", "1") == "1"
-    # auto: keep tools on the tested TokenRouter route only.
+    # auto: retain schemas only on endpoints with known tool-disable support.
     # always: keep tools with tool_choice=none on any OpenAI-compatible route.
     # never: omit tools on the final request.
     final_tool_cache: str = os.getenv("FINAL_TOOL_CACHE", "auto").lower()

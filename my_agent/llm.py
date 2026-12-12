@@ -642,19 +642,34 @@ class LLM:
                 and self.usage_model == f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
                 and self.base_url == OPENAI_COMPATIBLE["tokenrouter"][0])
 
+    def _official_messages(self) -> bool:
+        return (self.provider == "anthropic" and not self.is_custom_endpoint
+                and self.base_url == "https://api.anthropic.com/v1")
+
+    def retain_final_tools(self) -> bool:
+        """Tool disabling is a separate capability from implicit prefix caching."""
+        mode = self.config.final_tool_cache
+        if not self.config.prompt_cache or mode == "never":
+            return False
+        if mode == "always":
+            return self.api_mode == "openai" or self._official_messages()
+        if self.config.tool_catalog_mode != "deferred" or self.config.fallback_models:
+            return False
+        if self.uses_tested_tokenrouter_cache_route():
+            return self.config.tokenrouter_final_tool_cache
+        return (self._official_messages()
+                or (not self.is_custom_endpoint and self.api_mode == "openai"
+                    and self.provider in {"openai", "deepseek"}
+                    and self.base_url == OPENAI_COMPATIBLE[self.provider][0]))
+
     def ask_final(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         on_delta: DeltaCallback = None, *, retain_tools: bool = False,
     ) -> ChatResponse:
         """Stable tool prefix with tool selection explicitly off."""
-        mode = getattr(self.config, "final_tool_cache", "auto")
-        retain = (
-            retain_tools
-            or mode == "always"
-            or (mode == "auto"
-                and getattr(self.config, "tokenrouter_final_tool_cache", False)
-                and self.uses_tested_tokenrouter_cache_route())
-        )
+        retain = retain_tools or self.retain_final_tools()
+        if retain and self._official_messages():
+            return self._anthropic(messages, tools, on_delta, disable_tools=True)
         if retain and self.api_mode == "openai":
             response = self._openai_compatible(messages, tools, on_delta, tool_choice="none")
             if self.usage_model.startswith("openrouter/") and "cost" in response.usage:
@@ -808,10 +823,15 @@ class LLM:
         """Surface nested token details so the ledger can account for them."""
         flat = dict(usage or {})
         for source, target in (("prompt_tokens_details", "cached_tokens"),
+                                ("input_tokens_details", "cached_tokens"),
                                 ("completion_tokens_details", "reasoning_tokens")):
             details = flat.pop(source, None)
-            if isinstance(details, dict) and target in details and target not in flat:
+            if (isinstance(details, dict) and details.get(target) is not None
+                    and flat.get(target) is None):
                 flat[target] = details[target]
+            if (source == "prompt_tokens_details" and isinstance(details, dict)
+                    and details.get("cache_write_tokens") is not None):
+                flat.setdefault("cache_write_tokens", details["cache_write_tokens"])
         def count(key: str) -> int | None:
             try:
                 return int(flat[key])
@@ -824,9 +844,27 @@ class LLM:
             flat["prompt_tokens"] = value + (cached or 0) + (created or 0)
         if "completion_tokens" not in flat and (value := count("output_tokens")) is not None:
             flat["completion_tokens"] = value
-        if "cached_tokens" not in flat and "prompt_cache_hit_tokens" in flat:
-            if (value := count("prompt_cache_hit_tokens")) is not None:
+        for source in ("prompt_cache_hit_tokens", "cachedContentTokenCount",
+                       "cached_content_token_count"):
+            if flat.get("cached_tokens") is None and (value := count(source)) is not None:
                 flat["cached_tokens"] = value
+        if "prompt_tokens" not in flat:
+            hits, misses = count("prompt_cache_hit_tokens"), count("prompt_cache_miss_tokens")
+            if hits is not None and misses is not None:
+                flat["prompt_tokens"] = hits + misses
+            else:
+                for key in ("promptTokenCount", "prompt_token_count"):
+                    if (value := count(key)) is not None:
+                        flat["prompt_tokens"] = value
+                        break
+        if "completion_tokens" not in flat:
+            for candidates, thoughts in (("candidatesTokenCount", "thoughtsTokenCount"),
+                                         ("candidates_token_count", "thoughts_token_count")):
+                if (value := count(candidates)) is not None:
+                    flat["completion_tokens"] = value + (count(thoughts) or 0)
+                    if thoughts in flat:
+                        flat.setdefault("reasoning_tokens", count(thoughts) or 0)
+                    break
         for source, target in (("cache_read_input_tokens", "cached_tokens"),
                                ("cache_creation_input_tokens", "cache_write_tokens")):
             if source in flat and target not in flat:
@@ -901,11 +939,12 @@ class LLM:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
         key = str(getattr(self.config, "prompt_cache_key", "") or "").strip()
-        if key:
+        if key and self.config.prompt_cache:
             payload["prompt_cache_key"] = key[:128]
         if stream:
             payload["stream"] = True
-            if self.provider in {"nim", "nvidia", "openai", "tokenrouter"}:
+            if self.provider in {"nim", "nvidia", "openai", "tokenrouter"} or (
+                    self.provider == "deepseek" and not self.is_custom_endpoint):
                 payload["stream_options"] = {"include_usage": True}
         return payload
 
@@ -964,7 +1003,8 @@ class LLM:
                 ]
                 if len(calls) != len(raw_calls):
                     raise ValueError("invalid tool call")
-                usage = self._flatten_usage(data.get("usage") or {})
+                usage = self._flatten_usage(data.get("usage") or data.get("usageMetadata")
+                                            or data.get("usage_metadata") or {})
                 finish = str(choices[0].get("finish_reason") or "")
                 if finish == "max_tokens":
                     finish = "length"
@@ -1032,8 +1072,9 @@ class LLM:
                 done = True
                 break
             model = chunk.get("model") or model
-            if isinstance(chunk.get("usage"), dict):
-                usage.update(chunk["usage"])
+            details = chunk.get("usage") or chunk.get("usageMetadata") or chunk.get("usage_metadata")
+            if isinstance(details, dict):
+                usage.update(details)
             choices = chunk.get("choices") or []
             if not choices:
                 continue
@@ -1136,7 +1177,7 @@ class LLM:
     # ------------------------------------------------------------------ #
     def _anthropic(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-        on_delta: DeltaCallback = None,
+        on_delta: DeltaCallback = None, *, disable_tools: bool = False,
     ) -> ChatResponse:
         fallback_key = "" if self.is_custom_endpoint else os.getenv("ANTHROPIC_API_KEY")
         api_key = self.api_key or fallback_key
@@ -1156,13 +1197,11 @@ class LLM:
         )
         marker = "<!-- cache-boundary -->"
         cache_control = {"type": "ephemeral"}
-        if (self.provider == "anthropic"
-                and self.base_url == "https://api.anthropic.com/v1"
-                and not self.is_custom_endpoint
-                and self.config.anthropic_cache_ttl == "1h"):
+        if self._official_messages() and self.config.anthropic_cache_ttl == "1h":
             cache_control["ttl"] = "1h"
-        if getattr(self.config, "prompt_cache", True) and marker in system_text:
-            stable, volatile = system_text.split(marker, 1)
+        if self.config.prompt_cache and (marker in system_text or (
+                self._official_messages() and tools and system_text.strip())):
+            stable, _, volatile = system_text.partition(marker)
             system: Any = [{"type": "text", "text": stable,
                             "cache_control": cache_control}]
             if volatile.strip():
@@ -1227,10 +1266,15 @@ class LLM:
             payload["temperature"] = self.config.temperature
         if system:
             payload["system"] = system
+        if (self.config.prompt_cache and self.config.anthropic_cache_history
+                and self._official_messages() and converted):
+            payload["cache_control"] = cache_control
         if anthropic_tools:
             if getattr(self.config, "prompt_cache", True):
                 anthropic_tools[-1]["cache_control"] = cache_control
             payload["tools"] = anthropic_tools
+            if disable_tools:
+                payload["tool_choice"] = {"type": "none"}
         effort = sanitize_effort(
             str(getattr(self.config, "reasoning_effort", "") or ""),
             self.provider, self.model_name, self.effort_levels)

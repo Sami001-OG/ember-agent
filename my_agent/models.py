@@ -131,7 +131,7 @@ class ModelChoice:
             bits.append("favorite")
         if self.recent:
             bits.append("recent")
-        if not self.key_set and self.provider not in {"ollama", "vllm", "lmstudio"}:
+        if not self.key_set and self.provider not in LOCAL_PROVIDERS:
             bits.append("key missing · /connect")
         return "  ·  ".join(bits)
 
@@ -413,7 +413,8 @@ class ModelCatalog:
         for spec in specs:
             if provider and spec.id != provider:
                 continue
-            key_set = bool(self.key_for(spec))
+            key_set = bool(self.key_for(spec) or (
+                current.partition("/")[0] == spec.id and getattr(self.config, "api_key", None)))
             for name in BUNDLED_MODELS.get(spec.id, ()):
                 add(f"{spec.id}/{name}", key_set, "bundled")
             if not self.is_connected(spec):
