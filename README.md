@@ -127,6 +127,8 @@ Type `/` to browse commands. Search names and descriptions with **Ctrl+P**. Use 
 
 Some terminals intercept shortcuts. Use `/sessions`, `/stash`, `/mini`, `/search text` or `/think hide` instead. Set `/theme dark`, `/theme light` or `/theme auto`. `/focus`, `/verbose`, `/footer`, `/statusbar` and `/timestamps` adjust the transcript and status area.
 
+Set `TEXTUAL_ANIMATIONS=none` before starting Ember to keep the welcome flame and running indicator still. Turn timestamps and speed measurements stay in local session records; Ember does not append them to your prompts.
+
 ### Giving Ember context
 
 - Be specific about the behavior to change, what must stay intact, and the check that proves success. In chat try `Read lines 20–75 of src/parser.py and inspect tests/. Preserve the public API. Run the parser tests.`

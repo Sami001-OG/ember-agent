@@ -6,6 +6,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from rich.cells import cell_len
 from rich.color import Color
@@ -13,7 +14,9 @@ from rich.style import Style
 
 from my_agent.config import Config
 from my_agent.tui import AgentApp
-from my_agent.ui.branding import COMPACT_HERO_WIDTH, LANDING_HERO_WIDTH, LANDING_WIDTH
+from my_agent.ui.branding import (
+    COMPACT_HERO_WIDTH, FIRE_FRAMES, LANDING_HERO_WIDTH, LANDING_WIDTH, landing_hero,
+)
 from my_agent.ui.palette import CommandPaletteScreen, PickerScreen
 from my_agent.ui.verification import VerificationScreen
 from my_agent.ui.widgets import ActivityGroup, Composer, ThoughtRow, ToolCard, WaitRow
@@ -222,6 +225,49 @@ class RedesignTests(unittest.TestCase):
                 self.assertLess(box.bottom, height)
 
         self.run_app(scenario)
+
+    def test_flame_moves_but_wordmark_stays_fixed_for_the_entire_loop(self) -> None:
+        for dark in (True, False):
+            for width, height, mark_width in ((80, 24, 15), (34, 18, 7), (34, 14, 7)):
+                frames = [landing_hero(foreground="#888888", dark=dark, width=width,
+                                       height=height, frame=i).plain.splitlines()
+                          for i in range(len(FIRE_FRAMES) + 1)]
+                self.assertEqual(frames[0], frames[-1])
+                self.assertGreater(len({tuple(rows) for rows in frames}), 2)
+                letters = [row[mark_width:] for row in frames[0]]
+                for rows in frames:
+                    self.assertEqual([row[mark_width:] for row in rows], letters)
+                    self.assertEqual({cell_len(row) for row in rows}, {cell_len(frames[0][0])})
+
+    def test_landing_flame_tick_preserves_draft_and_pauses_behind_modal(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt", Composer)
+            prompt.value = "Draft"
+            await pilot.pause()
+            hero = app.query_one("#landing-hero")
+            positions = (hero.region, prompt.region)
+            with mock.patch.object(app, "_flame_frame", return_value=0) as frame:
+                app._tick()
+                initial = hero.render().plain
+                frame.return_value = 8
+                app._tick()
+                await pilot.pause()
+                self.assertNotEqual(initial, hero.render().plain)
+                self.assertEqual((hero.region, prompt.region), positions)
+                self.assertEqual(prompt.value, "Draft")
+                self.assertTrue(prompt.has_focus)
+                await pilot.press("ctrl+p")
+                await pilot.pause()
+                frame.return_value = 12
+                app._tick()
+                self.assertEqual(app._hero_frame, 8)
+                await pilot.press("escape")
+                await pilot.pause()
+            app.animation_level = "none"
+            app._tick()
+            self.assertEqual(hero.render().plain, initial)
+
+        self.run_app(scenario, size=(80, 24))
 
     def test_landing_labels_fit_their_cells_at_size_boundaries(self) -> None:
         async def scenario(app, pilot):
@@ -760,8 +806,8 @@ class RedesignTests(unittest.TestCase):
                       for span in app.query_one("#landing-hero").render().spans]
             colors = {color.triplet for style in styles
                       for color in (style.color, style.bgcolor) if color is not None}
-            self.assertIn(Color.parse("#715398").triplet, colors)
-            self.assertNotIn(Color.parse("#8c62bd").triplet, colors)
+            self.assertIn(Color.parse("#AD3218").triplet, colors)
+            self.assertNotIn(Color.parse("#E9532C").triplet, colors)
             app._set_landing(False)
             app._add_user("A light-theme prompt")
             await pilot.pause()
