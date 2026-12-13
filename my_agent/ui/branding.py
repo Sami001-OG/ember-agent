@@ -73,21 +73,42 @@ _EMBER_COLORS = {
     False: ("#715398", "#884AAC", "#A04880", "#AC4B27", "#803110"),
 }
 
-# Outer flame and brighter core. Every frame remains visible against its theme.
-_DARK_FIRE = (("#895ABE", "#AA77E2"), ("#A272D8", "#C294F4"),
-              ("#B786E9", "#D7AFFF"), ("#C99FF8", "#E6CAFF"))
-_LIGHT_FIRE = (("#8959B4", "#66359C"), ("#7D4BAA", "#592B93"),
-               ("#703C9E", "#512085"), ("#663095", "#451674"))
-FIRE_PULSE = (0, 1, 2, 3, 2, 1)
+# Three cells across: a wind-blown tip, a broad base and the heat of the
+# core. The base flares before the tip rises; a stray spark peels away.
+FIRE_FRAMES = (
+    (" ▟ ", "▐▄▛", 1), (" ▟▖", "▜▙▌", 2), (" ▐▖", "▜▄▌", 2),
+    (" ▙ ", "▐▙▛", 1), ("▗▄ ", "▐▄▛", 0), (" ▄ ", "▐▄▌", 0),
+    (" ▗ ", "▜▟▌", 1), (" ▟ ", "▜▄▛", 2), ("▗▟ ", "▐▟▛", 3),
+    (" ▟⠄", "▐▄▛", 2), (" ▐⠂", "▜▄▌", 1), (" ▄ ", "▜▙▌", 1),
+    (" ▙ ", "▐▙▛", 2), ("▗▙ ", "▐▄▛", 2), ("▗▄ ", "▐▟▛", 1),
+    (" ▖ ", "▐▄▌", 0), (" ▄ ", "▜▄▌", 1), (" ▟ ", "▜▟▌", 2),
+    (" ▟▖", "▜▄▛", 3), (" ▙▖", "▐▙▛", 2), (" ▙ ", "▐▄▌", 1),
+    (" ▄ ", "▜▄▌", 0), (" ▗ ", "▜▟▌", 1), (" ▟ ", "▐▟▛", 1),
+)
+_FIRE_COLORS = {
+    # Cooler outer edge, orange body, golden inner flame, luminous base.
+    True:  ("#E9532C", "#FF782D", "#FFAA36", "#FFCB55", "#FFE184", "#FFF4BA"),
+    False: ("#AD3218", "#CB4114", "#ED7212", "#F89719", "#FFB935", "#FFD567"),
+}
+_COMPACT_EDGES = str.maketrans("▜▐▌▛", "▟▗▖▙")
 
 
-def run_flame(frame: int, *, dark: bool, label: str) -> Text:
-    """Render a single-cell-high flame without relying on a color emoji."""
-    edge, core = (_DARK_FIRE if dark else _LIGHT_FIRE)[FIRE_PULSE[frame]]
+def run_flame(frame: int, *, dark: bool, label: str, compact: bool = False) -> Text:
+    """Flicker in place; even the single-row sprite keeps a two-tone core."""
+    tip, base, heat = FIRE_FRAMES[frame % len(FIRE_FRAMES)]
+    colors = _FIRE_COLORS[dark]
     text = Text(no_wrap=True)
-    text.append("▟", style=edge)
-    text.append("█", style=core)
-    text.append("▙", style=edge)
+    if compact:
+        # Without a separate tip the silhouette must taper at the top.
+        base = base.translate(_COMPACT_EDGES)
+    else:
+        text.append(tip[0], style=colors[0])
+        text.append(tip[1], style=colors[heat // 2 + 1])
+        text.append(tip[2], style=colors[0])
+        text.append("\n")
+    text.append(base[0], style=colors[1 if base[0] in "▜▟" else 0])
+    text.append(base[1], style=Style(color=colors[heat + 2], bgcolor=colors[heat // 2 + 1]))
+    text.append(base[2], style=colors[1 if base[2] in "▛▙" else 0])
     text.append(f"  {label}")
     return text
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from my_agent.config import Config
 from my_agent.tui import AgentApp
 from my_agent.ui.approval import ApprovalReviewScreen, PermissionBar
-from my_agent.ui.branding import run_flame
+from my_agent.ui.branding import FIRE_FRAMES, run_flame
 from my_agent.ui.palette import InputScreen, PickerScreen, SessionDialogScreen
 from my_agent.ui.widgets import (ActivityGroup, Composer, ProgressRow, ToolCard,
                                  WaitRow)
@@ -288,14 +288,27 @@ class TUIIntegrationTests(unittest.TestCase):
 
         self.run_app(scenario, size=(80, 24))
 
-    def test_run_flame_pulses_without_changing_its_shape_in_either_theme(self) -> None:
+    def test_run_flame_flickers_without_moving_the_status_label(self) -> None:
+        from rich.cells import cell_len
+
         for dark in (True, False):
-            with self.subTest(dark=dark):
-                low = run_flame(0, dark=dark, label="Agent running")
-                crest = run_flame(3, dark=dark, label="Agent running")
-                self.assertEqual(low.plain, crest.plain)
-                self.assertEqual(low.cell_len, crest.cell_len)
-                self.assertNotEqual(low.spans[1].style, crest.spans[1].style)
+            for compact in (True, False):
+                with self.subTest(dark=dark, compact=compact):
+                    shapes, cores = set(), set()
+                    for frame in range(len(FIRE_FRAMES)):
+                        flame = run_flame(frame, dark=dark, compact=compact, label="Agent running")
+                        rows = flame.plain.splitlines()
+                        self.assertEqual(len(rows), 1 if compact else 2)
+                        if not compact:
+                            self.assertEqual(cell_len(rows[0]), 3)
+                        self.assertEqual(cell_len(rows[-1].removesuffix("  Agent running")), 3)
+                        shapes.add(flame.plain)
+                        core = flame.spans[-2].style
+                        self.assertIsNotNone(core.bgcolor)
+                        self.assertNotEqual(core.color, core.bgcolor)
+                        cores.add(core.color)
+                    self.assertGreater(len(shapes), 2)
+                    self.assertGreater(len(cores), 2)
 
     def test_run_flame_tracks_the_turn_on_compact_terminals(self) -> None:
         async def scenario(app, pilot):
@@ -306,6 +319,13 @@ class TUIIntegrationTests(unittest.TestCase):
             await pilot.pause()
             self.assertTrue(indicator.display)
             self.assertIn("Agent running", indicator.render().plain)
+            self.assertEqual(indicator.region.height, 1)
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            self.assertEqual(indicator.region.height, 2)
+            await pilot.resize_terminal(34, 14)
+            await pilot.pause()
+            self.assertEqual(indicator.region.height, 1)
             prompt = app.query_one("#prompt", Composer)
             self.assertTrue(prompt.has_focus)
             self.assertLessEqual(indicator.region.bottom, prompt.region.y)

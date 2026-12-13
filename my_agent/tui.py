@@ -48,7 +48,7 @@ from .turn_presentation import completion_claim
 
 from .ui.approval import ApprovalReviewScreen, PermissionBar
 from .ui.effort import EffortBar
-from .ui.branding import FIRE_PULSE, LANDING_WIDTH, landing_hero, run_flame
+from .ui.branding import FIRE_FRAMES, LANDING_WIDTH, landing_hero, run_flame
 from .custom_commands import load_custom_commands
 from .ui.commands import COMMAND_REGISTRY, HANDLERS
 from .ui.events import HANDLERS as EVENT_HANDLERS
@@ -381,7 +381,7 @@ class AgentApp(App[None]):
     /* ----------------------------------------------------------- composer */
     #run-indicator {
         display: none;
-        height: 1;
+        height: auto;
         width: 1fr;
         padding: 0 3;
         color: $secondary-text;
@@ -749,7 +749,7 @@ class AgentApp(App[None]):
         self._last_sidebar_refresh = 0.0
         self._wait_row: WaitRow | None = None
         self._show_wait_status = True
-        self._run_indicator_frame: tuple[str, int, bool] | None = None
+        self._run_indicator_frame: tuple[str, int, bool, bool] | None = None
         self._wait_second = -1
         self._last_visible = time.monotonic()
         self._last_update_text = ""
@@ -1320,14 +1320,15 @@ class AgentApp(App[None]):
                 if (self._model_activity_text and not label.startswith("Retrying model")
                         and now - self._last_visible >= self.WAIT_NOTICE_SECONDS):
                     label = "Waiting on model stream"
-                frame = int(now * 6) % len(FIRE_PULSE)
-            state = label, frame, self.current_theme.dark
+                frame = int(now * 6) % len(FIRE_FRAMES)
+            compact = self._mini or self.size.height < 22
+            state = label, frame, self.current_theme.dark, compact
         if state == self._run_indicator_frame:
             return
         widget = self.query_one("#run-indicator", Static)
         if state is not None:
-            label, frame, dark = state
-            widget.update(run_flame(frame, dark=dark, label=label))
+            label, frame, dark, compact = state
+            widget.update(run_flame(frame, dark=dark, label=label, compact=compact))
         widget.display = state is not None
         self._run_indicator_frame = state
 
