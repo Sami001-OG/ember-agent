@@ -509,12 +509,10 @@ class Agent:
                 self._redo_checkpoint = None
                 self._redo_messages = None
                 self._redo_ui_turns = None
-                previous = self.session.ui_turns()
-                timing_context = timing.prompt(previous[-1] if previous else None)
                 try:
                     answer = self._run_turn(
                         goal, ask_user, present if emit else None, cancelled, steer,
-                        turn_id=turn_id, timing_context=timing_context, timing=timing)
+                        turn_id=turn_id, timing=timing)
                 except (SessionConflictError, WorkspaceConflictError):
                     # This client cannot safely update the session or workspace.
                     raise
@@ -557,7 +555,7 @@ class Agent:
     def _run_turn(self, goal: str, ask_user: AskUser, emit: Emit,
                   cancelled: Callable[[], bool] | None,
                   steer: Callable[[], list[str]] | None, *, turn_id: str,
-                  timing_context: str, timing: TurnTiming) -> str:
+                  timing: TurnTiming) -> str:
         model_led = self.config.model_led
         first_request = (goal if self.config.compact_prompt_metadata and not any(
             message.get("role") == "user" for message in self.session.messages) else None)
@@ -618,9 +616,8 @@ class Agent:
             workspace_map = self._workspace_map()
             if workspace_map and not scan_injection(workspace_map):
                 goal = f"{goal}\n\n{workspace_map}"
-        # Timing and volatile harness context belong on the new user turn,
-        # not in the system message: the system message and all prior history
-        # stay byte-stable so the provider can reuse its prefix cache.
+        # Timing belongs only in the local receipt. Appending it to a prompt
+        # makes it indistinguishable from text the user wants the model to use.
         aligned_context = not (model_led or direct) and self._use_cache_aligned_context()
         if model_led:
             system = TUI_PROGRESS_PROMPT
@@ -633,8 +630,6 @@ class Agent:
         else:
             system = self._system_prompt(goal, aligned=aligned_context)
         user_message = {"role": "user", "content": goal, "ui_turn": turn_id}
-        if timing_context:
-            user_message["content"] += f"\n\n{timing_context}"
         if not (direct or model_led) and self._relocate_workspace_context():
             user_message["content"] += (
                 f"\n\nCurrent workspace: {self.config.workdir}")

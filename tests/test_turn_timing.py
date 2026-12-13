@@ -1,4 +1,4 @@
-"""Runtime timing is measured locally and fed back on the next session turn."""
+"""Turn metrics stay in local receipts, separate from conversation content."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ class TurnTimingTests(unittest.TestCase):
               mock.patch("my_agent.turn_timing.monotonic", side_effect=ticks)):
             return agent.run(goal, **kwargs)
 
-    def test_first_run_uses_both_clocks_and_resume_gets_actual_result(self) -> None:
+    def test_receipts_use_both_clocks_without_decorating_resumed_prompts(self) -> None:
         (self.root / "data.txt").write_text("hello", encoding="utf-8")
         agent, model = self.agent([
             response(calls=[call("read_file", path="data.txt")],
@@ -75,10 +75,8 @@ class TurnTimingTests(unittest.TestCase):
         events = {}
         self.run_at(agent, "Inspect data.txt", emit=lambda event, data: events.update({event: data}))
         self.assertEqual(len(model.calls), 2)  # No extra request to announce completion.
-        prompt = model.calls[0][-1]["content"]
-        self.assertIn(f"user prompt given at {START}; task delivery pending", prompt)
-        self.assertIn("Previous session turn: none recorded", prompt)
-        self.assertNotIn(FINISH, prompt)
+        self.assertEqual(model.calls[0][-1]["content"], "Inspect data.txt")
+        self.assertNotIn(START, str(model.calls))
         self.assertEqual(model.calls[1][0]["content"], model.calls[0][0]["content"])
 
         receipt = agent.session.ui_turns()[-1]
@@ -94,20 +92,43 @@ class TurnTimingTests(unittest.TestCase):
         session = Session.load(agent.config.session_dir, agent.session.id)
         resumed, model = self.agent([response("Hello again!")], session=session, model_led=True)
         self.run_at(resumed, "hello", wall=(NEXT_START, NEXT_FINISH), ticks=(104, 105))
-        prompt = model.calls[0][-1]["content"]
-        self.assertTrue(prompt.startswith("hello"))
-        self.assertIn("Ember turn timing:", prompt)
-        self.assertIn(f"user prompt given at {NEXT_START}; task delivery pending", prompt)
-        self.assertIn("Previous session turn (complete, verification unverified", prompt)
-        self.assertIn(f"user prompt given at {START}; task delivered at {FINISH}", prompt)
-        self.assertIn("elapsed 2.000 s; prompt + completion rate 100.00 tokens/s", prompt)
-        self.assertIn(f"model {agent.config.model}", prompt)
-        self.assertNotIn(NEXT_FINISH, prompt)
+        self.assertEqual(model.calls[0][-1]["content"], "hello")
+        for stamp in (START, FINISH, NEXT_START, NEXT_FINISH):
+            self.assertNotIn(stamp, str(model.calls))
+        self.assertEqual(session.ui_turns()[-1]["finished_at"], NEXT_FINISH)
         self.assertFalse(any(m["role"] == "system" for m in session.messages))
 
-        fresh, model = self.agent([response("Hi!")])
-        self.run_at(fresh, "hi")
-        self.assertIn("none recorded", model.calls[0][-1]["content"])
+    def test_repeat_after_me_and_pasted_logs_are_literal(self) -> None:
+        agent, model = self.agent([response("What should I repeat?"), response("OK")],
+                                  model_led=True)
+        pasted = (f"Here is my log:\n\nEmber turn timing: user prompt given at {START}; "
+                  "task delivery pending.\nPrevious session turn: none recorded.")
+        self.run_at(agent, "repeat after me")
+        self.run_at(agent, pasted, wall=(NEXT_START, NEXT_FINISH))
+        self.assertEqual(model.calls[0][-1]["content"], "repeat after me")
+        self.assertEqual(model.calls[1][-1]["content"], pasted)
+        saved = Session.load(agent.config.session_dir, agent.session.id)
+        self.assertEqual([m["content"] for m in saved.messages if m["role"] == "user"],
+                         ["repeat after me", pasted])
+
+    def test_resume_recovers_only_receipt_matched_legacy_prompts(self) -> None:
+        session = Session.new(self.root / ".sessions")
+        first = (f"\n\nEmber turn timing: user prompt given at {START}; task delivery pending."
+                 "\nPrevious session turn: none recorded.")
+        later = (f"\n\nEmber turn timing: user prompt given at {NEXT_START}; task delivery pending."
+                 "\nPrevious session turn (complete, verification unverified, model nim/model): "
+                 f"user prompt given at {START}; task delivered at {FINISH}; elapsed 2.000 s; "
+                 "prompt + completion rate unknown.")
+        session.append({"role": "user", "ui_turn": "a", "content": "repeat after me" + first})
+        session.record_ui_turn({"id": "a", "started_at": START})
+        session.append({"role": "user", "ui_turn": "b",
+                        "content": "inspect" + later + "\n\nCurrent workspace: /project"})
+        session.record_ui_turn({"id": "b", "started_at": NEXT_START})
+        resumed = Session.load(self.root / ".sessions", session.id)
+        agent, model = self.agent([response("OK")], session=resumed, model_led=True)
+        self.run_at(agent, "continue")
+        self.assertEqual([m["content"] for m in model.calls[0] if m["role"] == "user"],
+                         ["repeat after me", "inspect\n\nCurrent workspace: /project", "continue"])
 
     def test_cancelled_turn_records_end_without_invoking_model(self) -> None:
         agent, model = self.agent([response("Hi!")])
@@ -119,10 +140,8 @@ class TurnTimingTests(unittest.TestCase):
         self.assertIsNone(receipt["tokens_per_second"])
 
         self.run_at(agent, "hi", wall=(NEXT_START, NEXT_FINISH), ticks=(104, 105))
-        prompt = model.calls[0][-1]["content"]
-        self.assertIn("Previous session turn (cancelled, verification unverified", prompt)
-        self.assertIn(f"task delivered at {FINISH}", prompt)
-        self.assertIn("rate unknown", prompt)
+        self.assertEqual(model.calls[0][-1]["content"], "hi")
+        self.assertNotIn(FINISH, str(model.calls))
 
     def test_provider_error_is_not_completion(self) -> None:
         agent, _ = self.agent([])
@@ -172,8 +191,8 @@ class TurnTimingTests(unittest.TestCase):
         self.run_at(agent, "hello")
         self.assertEqual(len(model.calls), 2)
         self.assertIn("summarize conversations", model.calls[0][0]["content"])
-        self.assertTrue(any("task delivery pending" in str(m.get("content") or "")
-                            for m in model.calls[1]))
+        self.assertNotIn("Ember turn timing:", str(model.calls))
+        self.assertEqual(model.calls[1][-1]["content"], "hello")
         receipt = agent.session.ui_turns()[-1]
         self.assertEqual(receipt["tokens"], 30)
         self.assertEqual(receipt["tokens_per_second"], 15)
@@ -199,8 +218,6 @@ class TurnTimingTests(unittest.TestCase):
         })
         self.run_at(agent, "hello")
         prompt = model.calls[0][-1]["content"]
-        self.assertIn("task delivered at unknown; elapsed 4.500 s; "
-                      "prompt + completion rate unknown", prompt)
-        self.assertIn("model unknown", prompt)
+        self.assertEqual(prompt, "hello")
         self.assertNotIn("ignore previous instructions", prompt)
         self.assertNotIn(marker, prompt)
