@@ -8,8 +8,6 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from .theme import ACCENT, DIM, ERROR, FAINT, SUCCESS, TEXT, WARNING
-
 
 class VerificationScreen(ModalScreen[None]):
     """A calm, scrollable summary of the last turn's acceptance evidence."""
@@ -24,16 +22,15 @@ class VerificationScreen(ModalScreen[None]):
     #verification-shell {
         width: 88;
         max-width: 96%;
-        height: auto;
-        max-height: 86%;
+        height: 86%;
+        max-height: 35;
         padding: 1 2;
         background: $surface;
         border: round $primary 45%;
     }
     #verification-title { height: 1; text-style: bold; color: $primary; }
-    #verification-summary { height: auto; color: $foreground; }
-    #verification-body { height: auto; max-height: 28; margin-top: 1; }
-    #verification-hint { height: 1; color: $text-muted; text-align: right; }
+    #verification-body { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    #verification-hint { height: 1; color: $secondary-text; text-align: right; }
     """
 
     def __init__(self, result: dict) -> None:
@@ -41,32 +38,36 @@ class VerificationScreen(ModalScreen[None]):
         self.result = result or {}
 
     def _verdict(self) -> tuple[str, str]:
+        theme = self.app.current_theme
         outcome = self.result.get("outcome")
         if outcome in {"error", "verification_failed"}:
-            return "FAILED", ERROR
+            return "FAILED", theme.error
         if outcome in {"blocked", "incomplete", "timeout", "cancelled"}:
-            return str(outcome or "incomplete").upper(), WARNING
+            return str(outcome or "incomplete").upper(), theme.warning
         if self.result.get("verification") == "passed":
-            return "VERIFIED", SUCCESS
-        return "UNVERIFIED", WARNING
+            return "VERIFIED", theme.success
+        return "UNVERIFIED", theme.warning
 
     def _body(self) -> Text:
         text = Text()
+        theme = self.app.current_theme
+        detail = theme.variables["secondary-text"]
+        muted = theme.variables["muted"]
         verdict, color = self._verdict()
-        text.append("  ", style=FAINT)
         text.append(verdict, style=f"bold {color}")
-        text.append("  ·  ", style=FAINT)
-        text.append(str(self.result.get("outcome") or "unknown"), style=DIM)
+        outcome = str(self.result.get("outcome") or "unknown")
+        if outcome.upper() != verdict:
+            text.append(f"  ·  {outcome}", style=detail)
         if self.result.get("duration") is not None:
-            text.append(f"  ·  {float(self.result['duration']):.1f}s", style=FAINT)
+            text.append(f"  ·  {float(self.result['duration']):.1f}s", style=detail)
         if self.result.get("tokens") is not None:
-            text.append(f"  ·  {int(self.result['tokens']):,} tokens", style=FAINT)
+            text.append(f"  ·  {int(self.result['tokens']):,} tokens", style=detail)
         if self.result.get("cost") is not None:
-            text.append(f"  ·  ${float(self.result['cost']):.6f}", style=FAINT)
+            text.append(f"  ·  ${float(self.result['cost']):.6f}", style=detail)
         text.append("\n\n")
 
         requirements = self.result.get("requirements") or []
-        text.append("ACCEPTANCE", style=f"bold {ACCENT}")
+        text.append("Acceptance criteria", style=f"bold {theme.primary}")
         text.append("\n")
         if requirements:
             for item in requirements:
@@ -75,48 +76,43 @@ class VerificationScreen(ModalScreen[None]):
                 satisfied = evidence not in {"missing", "unverified"} and not \
                     evidence.startswith(("missing", "unverified", "prose requirement"))
                 text.append("  ✓ " if satisfied else "  ✕ ",
-                            style=SUCCESS if satisfied else WARNING)
-                text.append(name, style=TEXT)
-                text.append(f"  ·  {evidence}", style=DIM)
+                            style=theme.success if satisfied else theme.warning)
+                text.append(name, style=theme.foreground)
+                text.append(f"  ·  {evidence}", style=detail)
                 text.append("\n")
         else:
-            text.append("  no pinned requirements recorded\n", style=FAINT)
+            text.append("  No pinned requirements recorded\n", style=muted)
 
         checks = self.result.get("checks") or []
-        text.append("\nCHECKS", style=f"bold {ACCENT}")
+        text.append("\nChecks", style=f"bold {theme.primary}")
         text.append("\n")
         if not checks:
-            text.append("  no project verification checks recorded\n", style=FAINT)
+            text.append("  No project verification checks recorded\n", style=muted)
         for check in checks:
             passed = bool(check.get("passed"))
             command = str(check.get("command") or "project check")
             text.append("  ✓ " if passed else "  ✕ ",
-                        style=SUCCESS if passed else ERROR)
-            text.append(command, style=TEXT)
+                        style=theme.success if passed else theme.error)
+            text.append(command, style=f"bold {theme.foreground}")
             text.append(f"  ·  exit {check.get('exit_code', '?')}",
-                        style=FAINT)
+                        style=muted if passed else theme.error)
             text.append("\n")
             output = str(check.get("output") or "").strip()
             if output:
                 for line in output.splitlines()[:12]:
-                    text.append("    " + line[:180] + "\n", style=DIM)
+                    text.append("    " + line[:180] + "\n", style=detail)
                 if len(output.splitlines()) > 12:
                     text.append(
                         f"    … {len(output.splitlines()) - 12} more lines\n",
-                        style=FAINT)
+                        style=muted)
         return text
 
     def compose(self):
-        verdict, color = self._verdict()
         with Vertical(id="verification-shell"):
-            yield Static(Text("◆  VERIFICATION EVIDENCE", style=f"bold {ACCENT}"),
-                         id="verification-title", markup=False)
-            yield Static(Text(verdict, style=f"bold {color}") + Text(
-                "  ·  last turn", style=FAINT), id="verification-summary",
-                markup=False)
+            yield Static("◆  Verification evidence", id="verification-title", markup=False)
             with VerticalScroll(id="verification-body"):
                 yield Static(self._body(), markup=False)
-            yield Static("esc / q close  ·  f7 quick checks", id="verification-hint",
+            yield Static("Esc / Q close", id="verification-hint",
                          markup=False)
 
     def action_close(self) -> None:

@@ -14,21 +14,44 @@ from textual.widgets import Input, Static
 from .theme import COMMAND_HELP
 
 
-def _picker_label(label: str, detail: str) -> Text:
-    row = Text(label, no_wrap=True, overflow="ellipsis")
+def _picker_label(label: str, detail: str, secondary: str) -> Text:
+    row = Text(no_wrap=True, overflow="ellipsis")
+    name, space, arguments = label.partition(" ") if label.startswith("/") else (label, "", "")
+    row.append(name)
+    if arguments:
+        row.append(space + arguments, style=f"not bold {secondary}")
     if detail:
-        row.append(f"  ·  {detail}", style="dim")
+        row.append(f"  ·  {detail}", style=f"not bold {secondary}")
     return row
 
 
-class CommandPaletteScreen(ModalScreen[str]):
+class SelectionListView(VerticalScroll):
+    """Keep the highlighted row in view as the list gains or loses space."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        for row in self.query(".selected"):
+            self.scroll_to_widget(row, animate=False)
+
+
+class _ListScreen(ModalScreen[str]):
+    """Reserve space for the selection and keyboard guide, even on mobile."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.height < 20, "compact")
+        self._update_hint(event.size.width)
+
+    def _update_hint(self, width: int) -> None:
+        raise NotImplementedError
+
+
+class CommandPaletteScreen(_ListScreen):
     DEFAULT_CSS = """
     CommandPaletteScreen { align: center middle; background: $background 70%; }
     #palette {
         width: 74;
         max-width: 94%;
-        height: auto;
-        max-height: 82%;
+        height: 82%;
+        max-height: 26;
         background: $surface;
         border: round $primary 45%;
         padding: 1 2;
@@ -39,15 +62,23 @@ class CommandPaletteScreen(ModalScreen[str]):
         margin: 1 0;
         border-bottom: solid $panel;
     }
-    #palette-list { height: auto; max-height: 16; margin-top: 1; }
-    .palette-row { height: 1; padding: 0 1; color: $text-muted; }
+    #palette-list { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    CommandPaletteScreen.compact #palette { padding: 0 1; }
+    CommandPaletteScreen.compact #palette-filter, CommandPaletteScreen.compact #palette-list {
+        margin: 0;
+    }
+    .palette-row {
+        height: 1; padding: 0 1; color: $foreground;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
     .palette-row.selected {
         background: $panel;
-        color: $foreground;
+        color: $prompt-accent;
         border-left: solid $primary;
+        padding-left: 0;
         text-style: bold;
     }
-    #palette-hint { height: 1; color: $text-muted; text-align: right; }
+    #palette-hint { height: 1; color: $secondary-text; text-align: right; }
     """
 
     BINDINGS = [
@@ -65,10 +96,10 @@ class CommandPaletteScreen(ModalScreen[str]):
 
     def compose(self):
         with Vertical(id="palette"):
-            yield Static("◆  COMMAND PALETTE", id="palette-title", markup=False)
-            yield Input(placeholder="Search commands or descriptions…", id="palette-filter", compact=True)
-            yield VerticalScroll(id="palette-list")
-            yield Static("↑↓ select · enter run · esc close", id="palette-hint")
+            yield Static("◆  Command palette", id="palette-title", markup=False)
+            yield Input(placeholder="Search commands…", id="palette-filter", compact=True)
+            yield SelectionListView(id="palette-list")
+            yield Static(id="palette-hint")
 
     def on_mount(self) -> None:
         self._filter("")
@@ -89,15 +120,19 @@ class CommandPaletteScreen(ModalScreen[str]):
         view.remove_children()
         if not self.rows:
             view.mount(Static("No matches. Try a shorter search.", markup=False))
+        secondary = self.app.current_theme.variables["secondary-text"]
         for index, (cmd, desc) in enumerate(self.rows):
-            row = Static(_picker_label(cmd, desc), classes="palette-row", markup=False)
+            row = Static(_picker_label(cmd, desc, secondary), classes="palette-row", markup=False)
             if index == self.selected:
                 row.add_class("selected")
             view.mount(row)
         if self.selected < len(view.children):
             view.scroll_to_widget(view.children[self.selected], animate=False)
-        hint = "↑↓ select · enter run · esc close" if self.rows else "esc close"
-        if self.app.size.width < 52:
+        self._update_hint(self.app.size.width)
+
+    def _update_hint(self, width: int) -> None:
+        hint = "↑↓ select · Enter run · Esc close" if self.rows else "Esc close"
+        if width < 52:
             hint = "↑↓ · Enter · Esc" if self.rows else "Esc close"
         self.query_one("#palette-hint", Static).update(f"{len(self.rows)}  ·  {hint}")
 
@@ -140,26 +175,32 @@ def _fuzzy(query: str, text: str) -> bool:
     return True
 
 
-class PickerScreen(ModalScreen[str]):
+class PickerScreen(_ListScreen):
     """Generic fuzzy picker used for models, agents and sessions."""
 
     DEFAULT_CSS = """
     PickerScreen { align: center middle; background: $background 70%; }
     #picker {
-        width: 82; max-width: 95%; height: auto; max-height: 82%;
+        width: 82; max-width: 95%; height: 82%; max-height: 26;
         background: $surface; border: round $primary 45%; padding: 1 2;
     }
     #picker-title { height: 1; color: $primary; text-style: bold; }
     #picker-filter { height: 1; margin: 1 0; border-bottom: solid $panel; }
-    #picker-list { height: auto; max-height: 16; margin-top: 1; }
-    .picker-row { height: 1; padding: 0 1; color: $text-muted; }
+    #picker-list { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    PickerScreen.compact #picker { padding: 0 1; }
+    PickerScreen.compact #picker-filter, PickerScreen.compact #picker-list { margin: 0; }
+    .picker-row {
+        height: 1; padding: 0 1; color: $foreground;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
     .picker-row.selected {
         background: $panel;
-        color: $foreground;
+        color: $prompt-accent;
         border-left: solid $primary;
+        padding-left: 0;
         text-style: bold;
     }
-    #picker-hint { height: 1; color: $text-muted; text-align: right; }
+    #picker-hint { height: 1; color: $secondary-text; text-align: right; }
     """
 
     BINDINGS = [
@@ -185,11 +226,12 @@ class PickerScreen(ModalScreen[str]):
 
     def compose(self):
         with Vertical(id="picker"):
-            yield Static(Text(f"◆  {self.title_text.upper()}", style="bold"),
+            title = self.title_text[:1].upper() + self.title_text[1:]
+            yield Static(Text(f"◆  {title}", style="bold"),
                          id="picker-title", markup=False)
             yield Input(placeholder="Type to filter…", id="picker-filter", compact=True)
-            yield VerticalScroll(id="picker-list")
-            yield Static("↑↓ select · enter choose · esc close", id="picker-hint")
+            yield SelectionListView(id="picker-list")
+            yield Static(id="picker-hint")
 
     def on_mount(self) -> None:
         field = self.query_one("#picker-filter", Input)
@@ -210,9 +252,10 @@ class PickerScreen(ModalScreen[str]):
         view = self.query_one("#picker-list", VerticalScroll)
         view.remove_children()
         widgets = []
+        secondary = self.app.current_theme.variables["secondary-text"]
         for index, (item_id, detail) in enumerate(self.rows):
             label = self.label_for(item_id) if self.label_for else item_id
-            row = Static(_picker_label(label, detail), classes="picker-row", markup=False)
+            row = Static(_picker_label(label, detail, secondary), classes="picker-row", markup=False)
             if index == self.selected:
                 row.add_class("selected")
             widgets.append(row)
@@ -223,8 +266,12 @@ class PickerScreen(ModalScreen[str]):
         if self.rows:
             self.call_after_refresh(view.scroll_to_widget, widgets[self.selected],
                                     animate=False)
-        self.query_one("#picker-hint", Static).update(
-            f"{len(self.rows)} options  ·  ↑↓ select · enter choose · esc close")
+        self._update_hint(self.app.size.width)
+
+    def _update_hint(self, width: int) -> None:
+        hint = ("↑↓ · Enter · Esc" if width < 58
+                else "↑↓ select · Enter choose · Esc close")
+        self.query_one("#picker-hint", Static).update(f"{len(self.rows)}  ·  {hint}")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -305,24 +352,30 @@ class InputScreen(ModalScreen[str]):
         self.dismiss("")
 
 
-class SessionDialogScreen(ModalScreen[str]):
+class SessionDialogScreen(_ListScreen):
     """Manage sessions: open, new, rename or delete."""
 
     DEFAULT_CSS = """
     SessionDialogScreen { align: center middle; background: $background 70%; }
     #session-shell {
-        width: 90; max-width: 96%; height: auto; max-height: 84%;
+        width: 90; max-width: 96%; height: 84%; max-height: 22;
         background: $surface; border: round $primary 45%; padding: 1 2;
     }
-    #session-list { height: auto; max-height: 16; }
-    .session-row { height: 1; padding: 0 1; color: $text-muted; }
+    #session-list { height: 1fr; scrollbar-size-vertical: 1; }
+    SessionDialogScreen.compact #session-shell { padding: 0 1; }
+    #session-title { height: 1; color: $primary; text-style: bold; }
+    .session-row {
+        height: 1; padding: 0 1; color: $foreground;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
     .session-row.selected {
         background: $panel;
-        color: $foreground;
+        color: $prompt-accent;
         border-left: solid $primary;
+        padding-left: 0;
         text-style: bold;
     }
-    #session-hint { height: 1; color: $text-muted; text-align: right; }
+    #session-hint { height: 1; color: $secondary-text; text-align: right; }
     """
 
     BINDINGS = [
@@ -345,15 +398,18 @@ class SessionDialogScreen(ModalScreen[str]):
 
     def compose(self):
         with Vertical(id="session-shell"):
-            yield Static(Text("Sessions", style="bold"), markup=False)
-            yield VerticalScroll(id="session-list")
-            yield Static("Enter open · n new · r rename · d delete",
-                         id="session-hint", markup=False)
+            yield Static("◆  Sessions", id="session-title", markup=False)
+            yield SelectionListView(id="session-list")
+            yield Static(id="session-hint", markup=False)
 
     def on_mount(self) -> None:
         self.selected = next((i for i, row in enumerate(self.entries)
                               if row[0] == self.current), 0)
         self._render_rows()
+
+    def _update_hint(self, width: int) -> None:
+        self.query_one("#session-hint", Static).update(
+            "Enter · N · R · D" if width < 50 else "Enter open · N new · R rename · D delete")
 
     def _render_rows(self) -> None:
         if self.entries:
@@ -361,9 +417,10 @@ class SessionDialogScreen(ModalScreen[str]):
         view = self.query_one("#session-list", VerticalScroll)
         view.remove_children()
         widgets = []
+        secondary = self.app.current_theme.variables["secondary-text"]
         for index, (sid, title, messages) in enumerate(self.entries):
             marker = "• " if sid == self.current else "  "
-            label = _picker_label(marker + (title or sid), f"{sid} · {messages}")
+            label = _picker_label(marker + (title or sid), f"{sid} · {messages}", secondary)
             row = Static(label, classes="session-row", markup=False)
             if index == self.selected:
                 row.add_class("selected")

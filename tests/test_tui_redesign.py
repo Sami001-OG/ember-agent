@@ -50,12 +50,13 @@ class RedesignTests(unittest.TestCase):
     def test_footer_shows_model_and_keeps_exact_route_available(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)
+            app._on_event("context", {"used": 1, "budget": 100000, "percent": 0.001})
             await pilot.pause()
             footer = app.query_one("#footer")
             parts = footer.render().plain.split(" · ")
             self.assertEqual(parts[0].removeprefix("○ "), app._short_model())
             self.assertEqual(parts[1], "auto")
-            self.assertTrue(parts[2].endswith("tokens"))
+            self.assertEqual(parts[2], "1 token")
             self.assertTrue(parts[3].endswith("%"))
             self.assertTrue(parts[4].startswith("$"))
             self.assertIn(app.config.model, footer.tooltip.plain)
@@ -311,6 +312,55 @@ class RedesignTests(unittest.TestCase):
 
         self.run_app(scenario)
 
+    def test_slash_menu_adapts_in_place_without_losing_selection(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt", Composer)
+            prompt.value = "/"
+            await pilot.pause()
+            await pilot.press("up")
+            selected = app.query_one(".suggestion-row.selected")
+            command = app._suggestions[app._suggestion_index]
+            description = app.commands.get(command).description
+            self.assertIn(description, selected.render().plain)
+            for size in ((34, 14), (48, 18), (80, 24)):
+                await pilot.resize_terminal(*size)
+                await pilot.pause()
+                self.assertIs(selected, app.query_one(".suggestion-row.selected"))
+                self.assertIn(selected.region, app.query_one("#suggestions").region)
+                self.assertTrue(prompt.has_focus)
+                if size[0] < 60:
+                    self.assertEqual(selected.render().plain, command)
+                else:
+                    self.assertIn(description, selected.render().plain)
+
+        self.run_app(scenario, size=(100, 30))
+
+    def test_palette_keeps_selection_and_key_guide_visible(self) -> None:
+        async def scenario(app, pilot):
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            screen = app.screen
+            view = screen.query_one("#palette-list")
+            hint = screen.query_one("#palette-hint")
+            self.assertGreaterEqual(view.region.height, 4)
+            self.assertIn("Esc", hint.render().plain)
+            self.assertLessEqual(hint.region.bottom, screen.query_one("#palette").content_region.bottom)
+            first = screen.query_one(".palette-row.selected")
+            self.assertEqual(first.content_region.x, view.children[1].content_region.x)
+            await pilot.press("up")
+            await pilot.pause()
+            selected = screen.query_one(".palette-row.selected")
+            self.assertIn(selected.region, view.region)
+            await pilot.resize_terminal(100, 30)
+            await pilot.pause()
+            self.assertIn("Enter run", hint.render().plain)
+            self.assertIn(selected.region, view.region)
+            await pilot.resize_terminal(34, 14)
+            await pilot.pause()
+            self.assertIn(selected.region, view.region)
+
+        self.run_app(scenario, size=(34, 14))
+
     def test_inline_code_uses_the_neutral_palette(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)
@@ -319,6 +369,7 @@ class RedesignTests(unittest.TestCase):
             await pilot.pause()
             paragraph = app.query_one(".answer MarkdownParagraph")
             inline = paragraph.get_component_rich_style("code_inline")
+            self.assertTrue(inline.bold)
             self.assertEqual(
                 inline.bgcolor.triplet,
                 Color.parse(app.current_theme.variables["surface3"]).triplet)
@@ -332,7 +383,7 @@ class RedesignTests(unittest.TestCase):
         async def scenario(app, pilot):
             app._set_landing(False)
             app._on_event("progress", {"text": "I'll check the existing renderer."})
-            app._add_answer("# A clear headline\n\n## A section\n\nReadable body text.")
+            app._add_answer("# A clear headline\n\n## A section\n\n### Detail\n\n> A quote")
             await pilot.pause()
             heading = app.query_one(".answer MarkdownH1")
             section = app.query_one(".answer MarkdownH2")
@@ -345,6 +396,15 @@ class RedesignTests(unittest.TestCase):
             self.assertEqual(progress.styles.color.hex,
                              app.current_theme.variables["progress-ink"].upper())
             self.assertEqual(progress.region.x, heading.region.x)
+            app._command("/theme light")
+            await pilot.pause()
+            theme = app.current_theme
+            self.assertFalse(theme.dark)
+            detail = app.query_one(".answer MarkdownH3")
+            quote = app.query_one(".answer MarkdownBlockQuote")
+            self.assertEqual(detail.styles.color.hex, theme.variables["progress-ink"].upper())
+            self.assertEqual(quote.styles.color.hex, theme.variables["secondary-text"].upper())
+            self.assertEqual(quote.region.x, detail.region.x)
 
         self.run_app(scenario, size=(80, 24))
 
