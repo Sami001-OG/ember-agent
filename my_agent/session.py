@@ -12,6 +12,7 @@ import hashlib
 from itertools import chain
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import ExitStack, closing, contextmanager
@@ -23,6 +24,15 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .safety import scrub
+
+
+_LEGACY_TIMING = re.compile(
+    r"\n\nEmber turn timing: user prompt given at (?P<start>[\dT:.+-]+); task delivery pending\.\n"
+    r"Previous session turn(?:: none recorded\.| \(\w+, verification \w+, model [\w.:/@+-]+\): "
+    r"user prompt given at (?:[\dT:.+-]+|unknown); task delivered at (?:[\dT:.+-]+|unknown); "
+    r"elapsed (?:[\d.]+ s|unknown); prompt \+ completion rate (?:[\d.]+ tokens/s|unknown)\.)"
+    r"(?=\Z|\n\nCurrent workspace: [^\n]*\Z)"
+)
 
 
 def _prompt_title(session_id: str, messages: Iterable[dict[str, Any]]) -> str:
@@ -368,8 +378,27 @@ class Session:
                          if sequence is not None]
             if sequences:
                 session.log_seq = max(session.log_seq, max(sequences))
+        session._restore_legacy_prompts()
         session._remember_disk()
         return session
+
+    def _restore_legacy_prompts(self) -> None:
+        """Remove old generated suffixes only when corroborated by local receipts."""
+        starts = None
+        for message in self.messages:
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            turn = message.get("ui_turn")
+            content = message.get("content")
+            if not isinstance(turn, str) or not turn or not isinstance(content, str):
+                continue
+            pos = content.rfind("\n\nEmber turn timing:")
+            if pos < 0 or not (match := _LEGACY_TIMING.match(content, pos)):
+                continue
+            if starts is None:
+                starts = {str(r.get("id")): r.get("started_at") for r in self.ui_turns()}
+            if starts.get(turn) == match["start"]:
+                message["content"] = content[:pos] + content[match.end():]
 
     @classmethod
     def latest(cls, storage_dir: Path) -> "Session | None":

@@ -732,6 +732,8 @@ class AgentApp(App[None]):
         self._mini = False
         self._landing = not self.session.messages
         self._landing_notice: tuple[str, str] | None = None
+        self._hero_size = (0, 0)
+        self._hero_frame = -1
         self._stash: list[str] = BoundedList(20)
         self.sessions: list[Session] = [self.session]
         self.session_index = 0
@@ -1125,9 +1127,8 @@ class AgentApp(App[None]):
             if self._landing:
                 theme = self.current_theme
                 width = grid.width
-                self.query_one("#landing-hero", Static).update(landing_hero(
-                    foreground=theme.foreground, dark=theme.dark,
-                    width=width, height=height))
+                self._hero_size = width, height
+                self._update_landing_hero(layout=True)
                 tagline = (Text.assemble(
                     ("Explore the code. ", theme.foreground),
                     ("Make the change.", f"bold {theme.variables['heading']}"),
@@ -1288,6 +1289,10 @@ class AgentApp(App[None]):
     def _tick(self) -> None:
         self._apply_layout()
         try:
+            if (self._landing and self.screen is self.default_screen
+                    and not self.has_class("minimal")
+                    and not (self.has_class("tiny") and self.has_class("suggesting"))):
+                self._update_landing_hero()
             self._update_run_indicator()
             self._update_jump(self._view())
         except Exception as exc:  # noqa: BLE001
@@ -1306,6 +1311,23 @@ class AgentApp(App[None]):
             # The transcript may be covered by a modal or unmounting.
             pass
 
+    def _flame_frame(self) -> int:
+        if self.animation_level == "none":
+            return 0
+        return int(time.monotonic() * 6) % len(FIRE_FRAMES)
+
+    def _update_landing_hero(self, *, layout: bool = False) -> None:
+        frame = self._flame_frame()
+        if not layout and frame == self._hero_frame:
+            return
+        width, height = self._hero_size
+        theme = self.current_theme
+        hero = landing_hero(foreground=theme.foreground, dark=theme.dark,
+                            width=width, height=height, frame=frame)
+        # Only size changes need to move the surrounding controls.
+        self.query_one("#landing-hero", Static).update(hero, layout=layout)
+        self._hero_frame = frame
+
     def _update_run_indicator(self) -> None:
         state = None
         if self._busy and self._show_wait_status:
@@ -1320,7 +1342,7 @@ class AgentApp(App[None]):
                 if (self._model_activity_text and not label.startswith("Retrying model")
                         and now - self._last_visible >= self.WAIT_NOTICE_SECONDS):
                     label = "Waiting on model stream"
-                frame = int(now * 6) % len(FIRE_FRAMES)
+                frame = self._flame_frame()
             compact = self._mini or self.size.height < 22
             state = label, frame, self.current_theme.dark, compact
         if state == self._run_indicator_frame:

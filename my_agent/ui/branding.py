@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from math import sin, tau
 
 from rich.style import Style
 from rich.text import Text
@@ -31,25 +32,25 @@ LANDING_LOGO = json.loads('"' + LANDING_LOGO_JSON + '"').splitlines()
 # uses nearly-square pixels instead of stretching each glyph vertically.
 _EMBER = (
     "........b......",
-    ".......ab...a..",
+    ".......ab......",
     "......abb......",
-    ".....abbc......",
-    "..a..abccb.....",
-    "....abbccbb....",
-    "...abccdccba...",
-    "..abbcdeedcba..",
-    "..abccdeedcba..",
-    "...abdeedcba...",
-    "....abcddba....",
-    "......aba......",
+    ".....abbc..a...",
+    ".....abccb.b...",
+    "...a.abbccbb...",
+    "...abccdccbba..",
+    "..abbcddedcba..",
+    "..abcdeeedcba..",
+    "...abcdeedcba..",
+    "....bcdeedba...",
+    "......bcc......",
 )
 _SMALL_EMBER = (
     "...b...",
-    "..ab.a.",
-    ".abc...",
-    ".abdc..",
-    ".adeca.",
-    "..bda..",
+    "..ab...",
+    "..bca..",
+    ".abdcb.",
+    ".bdeca.",
+    "..cdc..",
 )
 _LETTERS = {
     "E": ("wwwwww", "ww....", "ww....", "wwwww.", "ww....", "ww....", "wwwwww"),
@@ -68,10 +69,6 @@ _COMPACT_WORDMARK = tuple(".".join(row) for row in zip(*(_COMPACT_LETTERS[c] for
 LANDING_HERO_WIDTH = len(_EMBER[0]) + 3 + len(_WORDMARK[0])
 COMPACT_HERO_WIDTH = len(_SMALL_EMBER[0]) + 2 + len(_COMPACT_WORDMARK[0])
 LANDING_WIDTH = 80
-_EMBER_COLORS = {
-    True: ("#8C62BD", "#BA8AEB", "#E493C9", "#FFB779", "#FFE6AD"),
-    False: ("#715398", "#884AAC", "#A04880", "#AC4B27", "#803110"),
-}
 
 # Three cells across: a wind-blown tip, a broad base and the heat of the
 # core. The base flares before the tip rises; a stray spark peels away.
@@ -91,6 +88,7 @@ _FIRE_COLORS = {
     False: ("#AD3218", "#CB4114", "#ED7212", "#F89719", "#FFB935", "#FFD567"),
 }
 _COMPACT_EDGES = str.maketrans("▜▐▌▛", "▟▗▖▙")
+_HOTTER = str.maketrans("cde", "def")
 
 
 def run_flame(frame: int, *, dark: bool, label: str, compact: bool = False) -> Text:
@@ -127,12 +125,40 @@ def _half_cells(top: str, bottom: str, palette: dict[str, str]) -> Text:
     return text
 
 
-def landing_hero(*, foreground: str, dark: bool, width: int, height: int) -> Text:
+def _flicker(mark: tuple[str, ...], frame: int) -> list[str]:
+    """Move heat up through the flame, bending its tip more than its base."""
+    phase = tau * frame / len(FIRE_FRAMES)
+    large = mark is _EMBER
+    rows = []
+    for y, row in enumerate(mark):
+        flex = 1 - y / (len(mark) - 1)
+        wind = sin(2 * phase + y * 0.5) + 0.45 * sin(3 * phase + y * 0.9)
+        shift = round(wind * flex * (1.6 if large else 0.85))
+        if shift > 0:
+            row = "." * shift + row[:-shift]
+        elif shift < 0:
+            row = row[-shift:] + "." * -shift
+        if sin(3 * phase + y * 0.8) > 0.2:
+            row = row.translate(_HOTTER)
+        rows.append(row)
+    # A spark detaches from alternating sides and fades as it rises.
+    age = frame % 12
+    if age < (6 if large else 3):
+        y = (5 if large else 2) - age
+        x = (3 if large else 1) - age // 2
+        if frame >= 12:
+            x = len(mark[0]) - x - 1
+        rows[y] = rows[y][:x] + ("c" if age == 0 else "a") + rows[y][x + 1:]
+    return rows
+
+
+def landing_hero(*, foreground: str, dark: bool, width: int, height: int, frame: int = 0) -> Text:
     """Choose a pixel grid that fits both axes without stretching the glyphs."""
-    palette = {**dict(zip("abcde", _EMBER_COLORS[dark])), "w": foreground}
+    frame %= len(FIRE_FRAMES)
+    palette = {**dict(zip("abcdef", _FIRE_COLORS[dark])), "w": foreground}
     text = Text(no_wrap=True)
     if height < 14 or width < 16:
-        text.append("◆ ", style=palette["c"])
+        text.append("◆ ", style=_FIRE_COLORS[dark][1 + FIRE_FRAMES[frame][2]])
         text.append("Ember", style=f"bold {foreground}")
         return text
 
@@ -146,10 +172,11 @@ def landing_hero(*, foreground: str, dark: bool, width: int, height: int) -> Tex
     elif width >= COMPACT_HERO_WIDTH and height >= 18:
         gap = "  "
         wordmark = _COMPACT_WORDMARK + ("." * len(_COMPACT_WORDMARK[0]),)
-    for row in range(0, len(mark), 2):
+    flame = _flicker(mark, frame)
+    for row in range(0, len(flame), 2):
         if row:
             text.append("\n")
-        text.append_text(_half_cells(mark[row], mark[row + 1], palette))
+        text.append_text(_half_cells(flame[row], flame[row + 1], palette))
         text.append(gap)
         if wordmark:
             text.append_text(_half_cells(wordmark[row], wordmark[row + 1], palette))
