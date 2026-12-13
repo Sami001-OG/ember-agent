@@ -110,6 +110,52 @@ class DeterministicLoopTests(unittest.TestCase):
         self.assertEqual(agent.outcome, "complete")
         self.assertGreaterEqual(len(scripted.calls), 4)
 
+    def test_provider_default_survives_tool_loop_naming_and_followup(self) -> None:
+        """Check the actual wire at the boundary between Agent and LLM."""
+        (self.root / "example.txt").write_text("green", encoding="utf-8")
+        agent = Agent(self.config(
+            model="deepseek/deepseek-flash", api_key="mock", base_url=None,
+            fallback_models=[], stream=False, model_led=True, ai_session_names=True,
+            compact_report_metadata=True, reasoning_effort="auto",
+        ))
+        self.addCleanup(agent.close)
+        requests = []
+        replies = iter([
+            {"content": "", "reasoning_content": "check the file", "tool_calls": [{
+                "id": "read-1", "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "example.txt"}'},
+            }]},
+            {"content": "green", "reasoning_content": "verified the color"},
+            {"content": "Check Color"},
+            {"content": "green"},
+        ])
+
+        def send(request):
+            requests.append(json.loads(request.content))
+            message = next(replies)
+            finish = "tool_calls" if "tool_calls" in message else "stop"
+            return httpx.Response(200, json={"choices": [
+                {"message": message, "finish_reason": finish}]})
+
+        agent.llm.client.close()
+        agent.llm.client = httpx.Client(transport=httpx.MockTransport(send))
+        self.assertEqual(agent.run("Read example.txt"), "green")
+        self.assertEqual(agent.run("Repeat that"), "green")
+        first, tool, title, followup = requests
+        self.assertEqual(first["messages"][-1]["content"], "Read example.txt")
+        self.assertEqual(tool["messages"][-1]["role"], "tool")
+        self.assertIn("green", tool["messages"][-1]["content"])
+        self.assertEqual(tool["messages"][-2]["reasoning_content"], "check the file")
+        self.assertNotIn("reasoning_content", str(title))
+        self.assertEqual([m.get("reasoning_content") for m in followup["messages"]
+                          if m["role"] == "assistant"], ["check the file", "verified the color"])
+        for payload in requests:
+            self.assertFalse({"reasoning_effort", "reasoning", "thinking"} & payload.keys())
+            for message in payload["messages"]:
+                self.assertNotIn("reasoning", message)
+                self.assertNotIn("ui_turn", message)
+        self.assertFalse(any("reasoning_content" in m for m in agent.session.messages))
+
     def test_truncated_tool_batch_retries_smaller_before_raising_budget(self) -> None:
         agent = Agent(self.config(
             model="nim/nvidia/nemotron-3-ultra-550b-a55b", api_key="mock",

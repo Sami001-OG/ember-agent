@@ -975,29 +975,49 @@ class TUIIntegrationTests(unittest.TestCase):
         from my_agent.ui.effort import EffortBar
 
         async def scenario(app, pilot):
+            self.assertEqual(app._effort_label(), "auto")
             app._command("/effort")
             await pilot.pause()
             bar = app.query_one("#effort", EffortBar)
             self.assertTrue(bar.has_class("visible"))
-            self.assertEqual(bar.levels, ["auto", "low", "medium", "high"])
+            # Bundled NIM Lightning advertises none/low/medium/high;
+            # adaptive sits between provider auto and the manual levels.
+            self.assertEqual(bar.levels,
+                             ["auto", "adaptive", "none", "low", "medium",
+                              "high"])
             self.assertEqual(bar.selected_value, "auto")
             self.assertIn("current: auto",
                           bar.query_one("#effort-title").render().plain)
             await pilot.press("right")
-            await pilot.press("right")
-            self.assertEqual(bar.selected_value, "medium")
+            self.assertEqual(bar.selected_value, "adaptive")
             await pilot.press("enter")
             await pilot.pause()
             self.assertFalse(bar.has_class("visible"))
-            self.assertEqual(app.config.reasoning_effort, "medium")
+            self.assertTrue(app.config.reasoning_effort_auto)
+            self.assertTrue(app.config.reasoning_effort_adaptive)
+            self.assertEqual(app.config.reasoning_effort, "")
+            self.assertEqual(app._effort_label(), "adaptive")
+
+            app._command("/effort")
+            await pilot.pause()
+            self.assertEqual(bar.selected_value, "adaptive")
+            await pilot.press("right")
+            await pilot.press("right")
+            self.assertEqual(bar.selected_value, "low")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertFalse(bar.has_class("visible"))
+            self.assertEqual(app.config.reasoning_effort, "low")
             self.assertFalse(app.config.reasoning_effort_auto)
+            self.assertFalse(app.config.reasoning_effort_adaptive)
+            self.assertEqual(app._effort_label(), "low")
 
             app._command("/effort")
             await pilot.pause()
             await pilot.press("escape")
             await pilot.pause()
             self.assertFalse(bar.has_class("visible"))
-            self.assertEqual(app.config.reasoning_effort, "medium")
+            self.assertEqual(app.config.reasoning_effort, "low")
 
             # Escape closes the effort tab without cancelling a running turn.
             app._busy = True
@@ -1256,12 +1276,126 @@ class TUIIntegrationTests(unittest.TestCase):
             await pilot.pause()
             self.assertEqual(app.config.reasoning_effort, "high")
             self.assertFalse(app.config.reasoning_effort_auto)
+            self.assertFalse(app.config.reasoning_effort_adaptive)
             app._command("/effort nonsense")
             await pilot.pause()
             self.assertIn("unsupported", self.history(app))
             self.assertEqual(app.config.reasoning_effort, "high")
 
+            app._command("/effort adaptive")
+            await pilot.pause()
+            self.assertEqual(app.config.reasoning_effort, "")
+            self.assertTrue(app.config.reasoning_effort_auto)
+            self.assertTrue(app.config.reasoning_effort_adaptive)
+            self.assertEqual(app._effort_label(), "adaptive")
+
+            app._command("/effort auto")
+            await pilot.pause()
+            self.assertEqual(app.config.reasoning_effort, "")
+            self.assertTrue(app.config.reasoning_effort_auto)
+            self.assertFalse(app.config.reasoning_effort_adaptive)
+            self.assertEqual(app._effort_label(), "auto")
+
         self.run_app(scenario)
+
+    def test_think_only_controls_visibility_not_effort(self) -> None:
+        async def scenario(app, pilot):
+            app._command("/effort high")
+            await pilot.pause()
+            self.assertTrue(app._show_thinking)
+            app._command("/think hide")
+            await pilot.pause()
+            self.assertFalse(app._show_thinking)
+            self.assertEqual(app.config.reasoning_effort, "high")
+            self.assertFalse(app.config.reasoning_effort_auto)
+            # A level after /think is a usage error, never an effort change.
+            app._command("/think low")
+            await pilot.pause()
+            self.assertFalse(app._show_thinking)
+            self.assertEqual(app.config.reasoning_effort, "high")
+            self.assertIn("/effort", self.history(app))
+            app._command("/think on")
+            await pilot.pause()
+            self.assertTrue(app._show_thinking)
+            self.assertEqual(app.config.reasoning_effort, "high")
+
+        self.run_app(scenario)
+
+    def test_effort_selector_reflows_on_narrow_screen(self) -> None:
+        from my_agent.ui.effort import EffortBar
+
+        async def scenario(app, pilot):
+            app._command("/effort")
+            await pilot.pause()
+            bar = app.query_one("#effort", EffortBar)
+            self.assertTrue(bar.has_class("visible"))
+            self.assertTrue(bar.has_class("narrow"))
+            self.assertIn("adaptive", bar.levels)
+            # Every offered tab stays inside the bar (and the screen)
+            # instead of clipping past the right edge.
+            for level in bar.levels:
+                tab = bar.query_one(f"#effort-tab-{level}")
+                self.assertLessEqual(tab.region.right, bar.region.right)
+                self.assertLessEqual(tab.region.bottom, bar.region.bottom)
+            await pilot.click("#effort-tab-high")
+            await pilot.pause()
+            self.assertEqual(app.config.reasoning_effort, "high")
+            self.assertFalse(app.config.reasoning_effort_auto)
+            self.assertFalse(app.config.reasoning_effort_adaptive)
+
+        self.run_app(scenario, size=(34, 24))
+
+    def test_effort_adaptive_hidden_without_supported_levels(self) -> None:
+        from my_agent.ui.effort import EffortBar
+
+        async def scenario(app, pilot):
+            # An unlisted model on an unrecognized provider advertises no
+            # levels, so neither adaptive nor manual levels are offered.
+            app.config.model = "zenmux-ai/z-ai/other"
+            app._command("/effort adaptive")
+            await pilot.pause()
+            self.assertFalse(app.config.reasoning_effort_adaptive)
+            self.assertIn("unsupported", self.history(app))
+            app._command("/effort")
+            await pilot.pause()
+            bar = app.query_one("#effort", EffortBar)
+            self.assertEqual(bar.levels, ["auto"])
+
+        self.run_app(scenario, size=(90, 26))
+
+    def test_model_switch_sanitizes_manual_and_keeps_adaptive(self) -> None:
+        async def scenario(app, pilot):
+            # Ultra advertises none/medium/high: a manual low is clamped
+            # to the nearest supported level (medium) on switch.
+            app._command("/effort low")
+            await pilot.pause()
+            app._apply_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
+            await pilot.pause()
+            self.assertEqual(app.config.model,
+                             "nim/nvidia/nemotron-3-ultra-550b-a55b")
+            self.assertEqual(app.config.reasoning_effort, "medium")
+            self.assertFalse(app.config.reasoning_effort_auto)
+            self.assertIn("effort → medium", self.history(app))
+
+            # Provider auto carries no level across a switch either.
+            app._command("/effort auto")
+            await pilot.pause()
+            app._apply_model("nim/nvidia/nemotron-3.5-lightning-30b-a3b")
+            await pilot.pause()
+            self.assertEqual(app.config.reasoning_effort, "")
+            self.assertTrue(app.config.reasoning_effort_auto)
+            self.assertFalse(app.config.reasoning_effort_adaptive)
+
+            # Adaptive survives a switch to a model with levels.
+            app._command("/effort adaptive")
+            await pilot.pause()
+            app._apply_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
+            await pilot.pause()
+            self.assertTrue(app.config.reasoning_effort_auto)
+            self.assertTrue(app.config.reasoning_effort_adaptive)
+            self.assertEqual(app._effort_label(), "adaptive")
+
+        self.run_app(scenario, size=(90, 26))
 
     def test_model_change_is_refused_while_busy(self) -> None:
         async def scenario(app, pilot):

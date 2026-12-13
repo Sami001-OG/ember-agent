@@ -65,6 +65,9 @@ class Config:
     reasoning_effort: str = os.getenv("REASONING_EFFORT", "")
     reasoning_effort_auto: bool = os.getenv(
         "REASONING_EFFORT_AUTO", "1") not in {"0", "false", "no"}
+    # Opt-in local heuristic: REASONING_EFFORT=adaptive. The default
+    # (auto with no level) is provider-managed and sends no local effort.
+    reasoning_effort_adaptive: bool = False
     personality: str = os.getenv("PERSONALITY", "")
     # Let the model name a new session from its first request. The supported
     # entrypoints enable this through load_config; direct Config construction
@@ -261,6 +264,33 @@ class Config:
     mcp_config: Path = _path("MCP_CONFIG", PROJECT_ROOT / "mcp.json").resolve()
 
     def __post_init__(self) -> None:
+        # Normalize the three reasoning-effort modes. The string value is the
+        # most specific signal (it arrives from REASONING_EFFORT), so it wins
+        # over the legacy AUTO flag when the two disagree:
+        #   ""        -> provider-managed: auto=True, adaptive=False
+        #   "adaptive"-> local heuristic:  auto=True, adaptive=True, level=""
+        #   "high".. -> manual level:      auto=False, adaptive=False
+        # Legacy REASONING_EFFORT_AUTO=0 with a named level therefore stays
+        # manual, and a named level alone (AUTO defaulting on) also works.
+        # An already-adaptive config whose level was selected by the
+        # classifier (effort="low", auto=True, adaptive=True) is preserved
+        # verbatim so replace()/for_model() copies do not flip modes.
+        effort = str(self.reasoning_effort or "").strip().lower()
+        if effort == "adaptive":
+            self.reasoning_effort = ""
+            self.reasoning_effort_auto = True
+            self.reasoning_effort_adaptive = True
+        elif getattr(self, "reasoning_effort_adaptive", False):
+            # Adaptive is only valid together with auto.
+            self.reasoning_effort_auto = True
+            self.reasoning_effort = effort
+        elif effort:
+            self.reasoning_effort = effort
+            self.reasoning_effort_auto = False
+            self.reasoning_effort_adaptive = False
+        else:
+            self.reasoning_effort = ""
+            self.reasoning_effort_adaptive = False
         if self.sandbox == "bwrap":
             self.sandbox = "required"
         if self.sandbox not in {"auto", "limits", "required", "none"}:

@@ -597,6 +597,10 @@ class AgentApp(App[None]):
     }
     .effort-tab:hover { color: $foreground; }
     #effort-hint { height: 1; color: $muted; }
+    /* Narrow screens: reflow the tab strip vertically so every level
+       stays reachable instead of clipping past the right edge. */
+    #effort.narrow #effort-tabs { layout: vertical; height: auto; }
+    #effort.narrow .effort-tab { width: 1fr; margin-right: 0; }
 
     /* --------------------------------------------------------- permission */
     #permission {
@@ -897,6 +901,9 @@ class AgentApp(App[None]):
         return "$—" if cost is None else f"${cost:.4f}"
 
     def _effort_label(self) -> str:
+        if (getattr(self.config, "reasoning_effort_adaptive", False)
+                and getattr(self.config, "reasoning_effort_auto", True)):
+            return "adaptive"
         return ("auto" if self.config.reasoning_effort_auto
                 else (self.config.reasoning_effort or "auto"))
 
@@ -2050,23 +2057,32 @@ class AgentApp(App[None]):
         supported = effort_support(
             provider, model_name, levels_for(self.config, provider, model_name))
         order = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-        levels = ["auto"] + [level for level in order if level in supported]
-        current = ("auto" if getattr(self.config, "reasoning_effort_auto", True)
-                   else (self.config.reasoning_effort or "auto"))
+        # Adaptive is exposed only when the model advertises levels to
+        # classify among; provider auto is always available.
+        levels = ["auto"] + (["adaptive"] if supported else []) \
+            + [level for level in order if level in supported]
+        if (getattr(self.config, "reasoning_effort_adaptive", False)
+                and getattr(self.config, "reasoning_effort_auto", True)):
+            current = "adaptive" if supported else "auto"
+        elif getattr(self.config, "reasoning_effort_auto", True):
+            current = "auto"
+        else:
+            current = self.config.reasoning_effort or "auto"
         note = ""
-        try:
-            from . import calibration
-            objective = str(self.agent.task_state.get("objective") or "")
-            if objective:
-                scope = calibration.scope(objective)
-                rows = [row for row in calibration.report(self.config)["rows"]
-                        if row["class"] == scope and row["runs"]]
-                if rows:
-                    runs = sum(row["runs"] for row in rows)
-                    note = f"{runs} verified run{'s' if runs != 1 else ''}"
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("effort calibration unavailable", exc_info=exc)
-            note = ""
+        if current == "adaptive":
+            try:
+                from . import calibration
+                objective = str(self.agent.task_state.get("objective") or "")
+                if objective:
+                    scope = calibration.scope(objective)
+                    rows = [row for row in calibration.report(self.config)["rows"]
+                            if row["class"] == scope and row["runs"]]
+                    if rows:
+                        runs = sum(row["runs"] for row in rows)
+                        note = f"{runs} verified run{'s' if runs != 1 else ''}"
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("effort calibration unavailable", exc_info=exc)
+                note = ""
         bar = self.query_one("#effort", EffortBar)
         bar.set_levels(levels, current, note)
         bar.show_bar()
@@ -2079,17 +2095,35 @@ class AgentApp(App[None]):
         self._refresh()
 
     def _apply_effort(self, value: str) -> None:
+        value = str(value or "").strip().lower()
+        provider, _, model_name = str(self.config.model).partition("/")
+        fetched = levels_for(self.config, provider, model_name)
+        supported = effort_support(provider, model_name, fetched)
         if value == "auto":
             self.config.reasoning_effort = ""
             self.config.reasoning_effort_auto = True
-        else:
-            provider, _, model_name = str(self.config.model).partition("/")
+            self.config.reasoning_effort_adaptive = False
+        elif value == "adaptive":
+            if not supported:
+                self._error(f"effort 'adaptive' unsupported by "
+                            f"{provider}/{model_name}; use auto")
+                return
+            self.config.reasoning_effort = ""
+            self.config.reasoning_effort_auto = True
+            self.config.reasoning_effort_adaptive = True
+        elif value in supported:
             self.config.reasoning_effort = sanitize_effort(
-                value, provider, model_name,
-                levels_for(self.config, provider, model_name))
+                value, provider, model_name, fetched)
             self.config.reasoning_effort_auto = False
+            self.config.reasoning_effort_adaptive = False
+        else:
+            choices = ["auto"] + (["adaptive"] if supported else []) \
+                + sorted(supported)
+            self._error(f"effort '{value}' unsupported by "
+                        f"{provider}/{model_name}; use " + " | ".join(choices))
+            return
         self._close_effort()
-        mode = "auto" if self.config.reasoning_effort_auto else self.config.reasoning_effort
+        mode = self._effort_label()
         self._notice(f"reasoning effort → {mode}", SUCCESS)
 
     def _effort_key(self, event: events.Key) -> None:
@@ -2577,13 +2611,34 @@ class AgentApp(App[None]):
         self._ctx_budget = None
         catalog.record(resolved)
         suffix = ""
-        if not getattr(self.config, "reasoning_effort_auto", True):
+        fetched = levels_for(self.config, provider, model_name)
+        supported = effort_support(provider, model_name, fetched)
+        if (getattr(self.config, "reasoning_effort_adaptive", False)
+                and getattr(self.config, "reasoning_effort_auto", True)):
+            if not supported:
+                # No levels to classify among on the new model: fall back
+                # to provider-managed auto rather than advertising adaptive.
+                self.config.reasoning_effort = ""
+                self.config.reasoning_effort_adaptive = False
+                suffix += "  ·  effort → auto"
+            elif self.config.reasoning_effort:
+                # The level selected for the old model may not exist here;
+                # the next adaptive turn reclassifies, so only keep a
+                # still-supported selection.
+                current = sanitize_effort(
+                    str(self.config.reasoning_effort or ""),
+                    provider, model_name, fetched)
+                if current != self.config.reasoning_effort:
+                    suffix += f"  ·  effort → {current or 'adaptive'}"
+                self.config.reasoning_effort = current
+        elif not getattr(self.config, "reasoning_effort_auto", True):
             current = sanitize_effort(
                 str(self.config.reasoning_effort or ""), provider, model_name,
-                levels_for(self.config, provider, model_name))
-            if current and current != self.config.reasoning_effort:
-                suffix += f"  ·  effort → {current}"
+                fetched)
+            if current != self.config.reasoning_effort:
+                suffix += f"  ·  effort → {current or 'auto'}"
                 self.config.reasoning_effort = current
+        # Provider auto (auto on, adaptive off) carries no level to migrate.
         spec = next((item for item in provider_specs(self.config)
                      if item.id == provider), None)
         if spec is not None and not self._provider_connected(provider):

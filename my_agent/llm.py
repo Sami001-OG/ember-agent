@@ -15,6 +15,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 import atexit
+import copy
 import hashlib
 import json
 import math
@@ -27,13 +28,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
 import httpx
 
 from .auth import AuthStore
 from .config import DEFAULT_MAX_TOKENS, Config
+from .continuation import (
+    ContinuationRecord, ReasoningDetailsCollector, apply_thought_signature,
+    assistant_fingerprint, extract_thought_signature, merge_thought_signature,
+    strip_thought_signature,
+)
+from .model_defaults import NIM_LIGHTNING, NIM_ULTRA
 from .request_deadline import DeadlineTransport, RequestDeadlineExceeded
 
 
@@ -93,12 +100,18 @@ _EFFORT_ALIAS = {"minimal": "low", "xhigh": "max"}
 def effort_support(provider: str, model: str = "",
                    levels: set[str] | None = None) -> set[str]:
     # None means no catalog has been fetched; a fetched catalog with no match
-    # is an empty set and must not be replaced by a provider-wide guess.
+    # is an empty set and must not be replaced by a provider-wide guess. An
+    # explicit empty model set is likewise honoured (no ``or`` fallback).
     if levels is not None:
         return set(levels)
-    route = f"{provider}/{model}".strip("/") if model else provider
-    return MODEL_EFFORT_SUPPORT.get(route) or EFFORT_SUPPORT.get(
-        provider, {"low", "medium", "high"})
+    provider_key = str(provider or "").strip().lower()
+    route = f"{provider_key}/{model}".strip("/") if model else provider_key
+    if route in MODEL_EFFORT_SUPPORT:
+        return set(MODEL_EFFORT_SUPPORT[route])
+    if provider_key in EFFORT_SUPPORT:
+        return set(EFFORT_SUPPORT[provider_key])
+    # Unrecognized provider and no exact model entry: invent no levels.
+    return set()
 
 
 def _nearest_effort(effort: str, allowed: set[str]) -> str:
@@ -592,11 +605,16 @@ class LLM:
         self._retry_output_budget: int | None = None
         self._output_ceiling: int | None = None
         self._effort_override: str | None = None
+        self._continuations: dict[tuple[Any, ...], ContinuationRecord] = {}
+        self._auxiliary_depth = 0
         self.last_request_profile: dict[str, int | bool] | None = None
         _clients.append(self.client)
 
     # ------------------------------------------------------------------ #
     def close(self) -> None:
+        records = getattr(self, "_continuations", None)
+        if isinstance(records, dict):
+            records.clear()
         try:
             self.client.close()
         except Exception as exc:  # noqa: BLE001
@@ -625,6 +643,7 @@ class LLM:
         """Bound an auxiliary request without changing the task's configuration."""
         old_ceiling = getattr(self, "_output_ceiling", None)
         old_effort = getattr(self, "_effort_override", None)
+        self._auxiliary_depth = getattr(self, "_auxiliary_depth", 0) + 1
         self._output_ceiling = ceiling
         if (getattr(self, "usage_model", "") == f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
                 and self.uses_tested_tokenrouter_cache_route()):
@@ -636,6 +655,7 @@ class LLM:
         finally:
             self._output_ceiling = old_ceiling
             self._effort_override = old_effort
+            self._auxiliary_depth = max(0, getattr(self, "_auxiliary_depth", 1) - 1)
 
     def uses_tested_tokenrouter_cache_route(self) -> bool:
         return (self.api_mode == "openai"
@@ -907,34 +927,254 @@ class LLM:
         cap = self._hard_output_cap()
         return min(budget, cap) if cap is not None else budget
 
+    # -- reasoning-effort contract ------------------------------------- #
+    # reasoning_effort_auto=True + reasoning_effort_adaptive=False is
+    # provider-controlled: no explicit effort control on any transport.
+    # adaptive=True + auto=True sends the level selected in
+    # reasoning_effort; auto=False is manual.  A Config without the new
+    # adaptive attribute (legacy) keeps the historical provider exemptions
+    # for auto, while an explicit manual (auto=False) level always applies.
+    def _provider_controlled_effort(self) -> bool:
+        adaptive = getattr(self.config, "reasoning_effort_adaptive", None)
+        return bool(getattr(self.config, "reasoning_effort_auto", True)) \
+            and adaptive is False
+
+    def _requested_effort(self) -> str:
+        override = getattr(self, "_effort_override", None)
+        if override:
+            return "" if self._provider_controlled_effort() else str(override)
+        raw = str(getattr(self.config, "reasoning_effort", "") or "")
+        if not raw or raw.strip().lower() in {"auto", "adaptive"}:
+            # Pseudo-levels carry no selected level at this layer; the graph
+            # classifier (adaptive mode) writes a real level before asking.
+            return ""
+        auto = bool(getattr(self.config, "reasoning_effort_auto", True))
+        adaptive = getattr(self.config, "reasoning_effort_adaptive", None)
+        if auto and adaptive is False:
+            return ""
+        if auto and adaptive is None and getattr(self, "api_mode", "openai") != "anthropic" \
+                and self.provider not in {
+                    "nim", "nvidia", "tokenrouter", "openrouter", "vercel"}:
+            return ""
+        return raw
+
+    def _nim_bundle(self) -> str:
+        if self.provider in {"nim", "nvidia"}:
+            if self.model_name == NIM_LIGHTNING:
+                return "lightning"
+            if self.model_name == NIM_ULTRA:
+                return "ultra"
+        return ""
+
+    def _effective_effort(self) -> str:
+        requested = self._requested_effort()
+        if not requested:
+            return ""
+        levels = getattr(self, "effort_levels", None)
+        explicit_empty = levels is not None and not levels
+        # Documented on/off encodings supersede the effort scale for these
+        # routes: DeepSeek thinking disabled, NIM Lightning/Ultra thinking
+        # off.  An explicit empty catalog set still means unsupported.
+        if (requested.strip().lower() == "none" and not explicit_empty
+                and getattr(self, "api_mode", "openai") == "openai"
+                and (self.provider == "deepseek" or self._nim_bundle())):
+            return "none"
+        return sanitize_effort(requested, self.provider, self.model_name, levels)
+
+    # -- transient reasoning continuation ------------------------------- #
+    def _continuation_scope(self) -> tuple[str, str, str, str]:
+        return (str(getattr(self, "provider", "") or ""),
+                str(getattr(self, "model_name", "") or ""),
+                str(getattr(self, "base_url", "") or ""),
+                str(getattr(self, "api_mode", "") or ""))
+
+    def _continuation_records(self) -> dict[tuple[Any, ...], ContinuationRecord]:
+        records = getattr(self, "_continuations", None)
+        if not isinstance(records, dict):
+            records = {}
+            self._continuations = records
+        return records
+
+    @staticmethod
+    def _turn_id_of(message: Any) -> str | None:
+        if isinstance(message, dict):
+            value = message.get("ui_turn")
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    @classmethod
+    def _last_turn_id(cls, messages: Iterable[Any]) -> str | None:
+        turn = None
+        for message in messages or []:
+            if (value := cls._turn_id_of(message)) is not None:
+                turn = value
+        return turn
+
+    def _prune_continuations(self, messages: list[dict[str, Any]]) -> None:
+        current = self._last_turn_id(messages)
+        if current is None:
+            return
+        records = self._continuation_records()
+        for key, record in list(records.items()):
+            # DeepSeek records live for the chat (identity-matched, capped);
+            # every other provider is scoped to its originating turn.
+            if record.kind != "deepseek" and record.turn_id is not None \
+                    and record.turn_id != current:
+                del records[key]
+
+    def _find_continuation(self, kind: str, fingerprint: str,
+                           effective_turn: str | None) -> ContinuationRecord | None:
+        scope = self._continuation_scope()
+        for record in self._continuation_records().values():
+            if record.kind == kind and record.matches(scope, fingerprint, effective_turn):
+                return record
+        return None
+
+    def _capture_continuation(self, messages: list[dict[str, Any]],
+                              tools_present: bool, result: ChatResponse) -> None:
+        data = getattr(result, "_continuation", None)
+        if data is not None:
+            try:
+                delattr(result, "_continuation")
+            except AttributeError:
+                pass
+        if getattr(result, "tool_output_truncated", False):
+            return
+        if getattr(self, "_auxiliary_depth", 0):
+            return
+        records = self._continuation_records()
+        turn = self._last_turn_id(messages)
+        # Lifecycle: non-DeepSeek records are pruned when a request arrives
+        # for a new turn (_prune_continuations), DeepSeek records are
+        # identity-matched for the life of this client, both are capped in
+        # _store below and cleared by close().  A tool-free answer inside a
+        # turn does not clear records: the graph may still ask again in the
+        # same turn with the tool-use history attached.
+        if not isinstance(data, dict) or data is None:
+            return
+        scope = self._continuation_scope()
+        fingerprint = assistant_fingerprint(result.content, result.tool_calls)
+        created: list[ContinuationRecord] = []
+        ids = tuple(c.id for c in result.tool_calls)
+        if getattr(self, "api_mode", "") == "anthropic":
+            blocks = data.get("anthropic_blocks")
+            if result.tool_calls and isinstance(blocks, list) and blocks:
+                created.append(ContinuationRecord(
+                    "anthropic", scope, turn, fingerprint,
+                    anthropic_blocks=copy.deepcopy(blocks), tool_call_ids=ids))
+        elif getattr(self, "api_mode", "") == "openai":
+            if self.provider == "deepseek":
+                content = data.get("reasoning_content")
+                if isinstance(content, str) and content:
+                    created.append(ContinuationRecord(
+                        "deepseek", scope, turn, fingerprint,
+                        reasoning_content=content, tool_call_ids=ids))
+            if self.provider == "openrouter" and result.tool_calls:
+                details = data.get("reasoning_details")
+                if isinstance(details, list) and details:
+                    created.append(ContinuationRecord(
+                        "openrouter", scope, turn, fingerprint,
+                        reasoning_details=copy.deepcopy(details), tool_call_ids=ids))
+            if self.provider in {"gemini", "google"} and result.tool_calls:
+                signatures = data.get("thought_signatures")
+                if isinstance(signatures, dict) and signatures:
+                    created.append(ContinuationRecord(
+                        "gemini", scope, turn, fingerprint,
+                        thought_signatures=copy.deepcopy(signatures), tool_call_ids=ids))
+        for record in created:
+            records[(record.scope, record.kind, record.turn_id, record.fingerprint)] = record
+            while len(records) > 256:
+                records.pop(next(iter(records)))
+
+    def _outgoing_openai_messages(
+        self, messages: list[dict[str, Any]], *, tools_present: bool,
+    ) -> list[dict[str, Any]]:
+        self._prune_continuations(messages)
+        out: list[dict[str, Any]] = []
+        running_turn: str | None = None
+        for message in messages:
+            if (value := self._turn_id_of(message)) is not None:
+                running_turn = value
+            # Harness-only annotations and any pre-existing opaque reasoning
+            # fields must never reach a provider from persisted history;
+            # only LLM-local records captured above are re-attached below.
+            clean = {key: value for key, value in message.items()
+                     if key not in {"ui_turn", "pinned", "reasoning",
+                                    "reasoning_details", "reasoning_content"}}
+            calls = clean.get("tool_calls")
+            if isinstance(calls, list):
+                copied = []
+                for call in calls:
+                    if isinstance(call, dict):
+                        item = copy.deepcopy(call)
+                        strip_thought_signature(item)
+                        copied.append(item)
+                    else:
+                        copied.append(call)
+                clean["tool_calls"] = copied
+            if clean.get("role") == "assistant" and getattr(self, "api_mode", "") == "openai":
+                fingerprint = assistant_fingerprint(
+                    clean.get("content"), clean.get("tool_calls") or [])
+                if self.provider == "deepseek":
+                    if tools_present:
+                        record = self._find_continuation("deepseek", fingerprint, running_turn)
+                        if record is not None and record.reasoning_content:
+                            clean["reasoning_content"] = record.reasoning_content
+                elif self.provider == "openrouter":
+                    record = self._find_continuation("openrouter", fingerprint, running_turn)
+                    if record is not None and record.reasoning_details:
+                        clean["reasoning_details"] = copy.deepcopy(record.reasoning_details)
+                elif self.provider in {"gemini", "google"}:
+                    record = self._find_continuation("gemini", fingerprint, running_turn)
+                    if record is not None:
+                        for call in clean.get("tool_calls") or []:
+                            if isinstance(call, dict):
+                                signature = record.thought_signatures.get(str(call.get("id") or ""))
+                                if signature:
+                                    apply_thought_signature(call, signature)
+            out.append(clean)
+        return out
+
     def _payload(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], stream: bool,
         *, tool_choice: str = "auto",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model_name,
-            # Harness-only annotations must never reach a provider.
-            "messages": [
-                {key: value for key, value in message.items()
-                 if key not in {"ui_turn", "pinned", "reasoning"}}
-                for message in messages
-            ],
+            "messages": self._outgoing_openai_messages(
+                messages, tools_present=bool(tools)),
             "temperature": self.config.temperature,
             "max_tokens": self.output_budget(),
         }
-        effort = getattr(self, "_effort_override", None) or sanitize_effort(
-            str(getattr(self.config, "reasoning_effort", "") or ""),
-            self.provider, self.model_name, self.effort_levels)
-        auto = bool(getattr(self.config, "reasoning_effort_auto", True))
-        if auto and self.provider not in {
-                "nim", "nvidia", "tokenrouter", "openrouter", "vercel"}:
-            effort = ""
+        effort = self._effective_effort()
         if effort:
-            # NIM's Nemotron models accept reasoning_effort on chat completions;
-            # OpenRouter exposes the same control under `reasoning`.
-            payload["reasoning_effort"] = effort
-            if self.provider in {"openrouter", "vercel"}:
+            bundle = self._nim_bundle()
+            if bundle == "lightning":
+                # NIM 2.0.10 Lightning: chat-template thinking controls,
+                # not a native reasoning_effort scale.
+                if effort == "none":
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                else:
+                    kwargs: dict[str, Any] = {"enable_thinking": True}
+                    cap = {"low": 512, "minimal": 512, "medium": 2048}.get(effort)
+                    if cap is not None:
+                        budget = min(cap, self.output_budget() // 2)
+                        if budget > 0:
+                            kwargs["thinking_token_budget"] = budget
+                    payload["chat_template_kwargs"] = kwargs
+            elif bundle == "ultra" and effort == "none":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif effort == "none" and self.provider == "deepseek":
+                payload["thinking"] = {"type": "disabled"}
+            elif self.provider == "openrouter":
+                # OpenRouter's nested control only; never duplicate it as a
+                # top-level reasoning_effort key.
                 payload["reasoning"] = {"effort": effort}
+            else:
+                payload["reasoning_effort"] = effort
+                if self.provider == "vercel":
+                    payload["reasoning"] = {"effort": effort}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
@@ -1014,7 +1254,7 @@ class LLM:
                 if not content.strip() and not calls:
                     raise ProviderError(
                         502, "provider returned no assistant output")
-                return ChatResponse(
+                result = ChatResponse(
                     content=content,
                     tool_calls=calls,
                     usage=usage,
@@ -1022,13 +1262,30 @@ class LLM:
                     reasoning=_reasoning_text(message),
                     finish_reason=finish,
                 )
+                details = message.get("reasoning_details")
+                signatures: dict[str, dict[str, Any]] = {}
+                for raw in raw_calls:
+                    if isinstance(raw, dict):
+                        found = extract_thought_signature(raw)
+                        if found and isinstance(raw.get("id"), str):
+                            signatures[raw["id"]] = found
+                rc = message.get("reasoning_content")
+                result._continuation = {  # type: ignore[attr-defined]
+                    "reasoning_details": copy.deepcopy(details)
+                    if isinstance(details, list) else None,
+                    "reasoning_content": rc if isinstance(rc, str) else "",
+                    "thought_signatures": signatures,
+                }
+                return result
             except ProviderError:
                 raise
             except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 raise ProviderError(
                     502, f"malformed provider response: {type(exc).__name__}") from None
 
-        return self._run_attempts(send, on_delta)
+        result = self._run_attempts(send, on_delta)
+        self._capture_continuation(messages, bool(tools), result)
+        return result
 
     @contextmanager
     def _model_stream(self, url: str, headers: dict[str, str],
@@ -1059,6 +1316,9 @@ class LLM:
                    reasoning_callback: Callable[[str], None] | None = None) -> ChatResponse:
         text = ""
         reasoning = ""
+        reasoning_content = ""
+        detail_collector = ReasoningDetailsCollector()
+        thought_by_index: dict[int, dict[str, Any]] = {}
         calls: dict[int, dict[str, str]] = {}
         usage: dict[str, Any] = {}
         model = ""
@@ -1105,6 +1365,9 @@ class LLM:
                 reasoning += thought_piece
                 if reasoning_callback is not None:
                     reasoning_callback(thought_piece)
+            if isinstance(delta.get("reasoning_content"), str):
+                reasoning_content += delta["reasoning_content"]
+            detail_collector.add(delta.get("reasoning_details"))
             items = delta.get("tool_calls") or []
             if not isinstance(items, list):
                 raise StreamInterrupted("invalid tool delta", usage)
@@ -1116,6 +1379,10 @@ class LLM:
                 if type(index) is not int or index < 0:
                     raise StreamInterrupted("invalid tool index", usage)
                 entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                found_signature = extract_thought_signature(item)
+                if found_signature:
+                    merge_thought_signature(
+                        thought_by_index.setdefault(index, {}), found_signature)
                 if item.get("id"):
                     if not isinstance(item["id"], str) or (
                         entry["id"] and entry["id"] != item["id"]
@@ -1164,7 +1431,7 @@ class LLM:
         _validate_calls(tool_calls, usage)
         if streamed and on_delta:
             on_delta("".join(streamed))
-        return ChatResponse(
+        result = ChatResponse(
             content=text,
             tool_calls=tool_calls,
             usage=LLM._flatten_usage(usage),
@@ -1173,6 +1440,17 @@ class LLM:
             finish_reason=finish_reason,
             tool_output_truncated=truncated,
         )
+        signatures = {
+            calls[index]["id"]: found
+            for index, found in thought_by_index.items()
+            if index in calls and calls[index]["id"] and found
+        }
+        result._continuation = {  # type: ignore[attr-defined]
+            "reasoning_details": detail_collector.finalize(),
+            "reasoning_content": reasoning_content,
+            "thought_signatures": signatures,
+        }
+        return result
 
     # ------------------------------------------------------------------ #
     def _anthropic(
@@ -1210,6 +1488,8 @@ class LLM:
             system = system_text
         converted: list[dict[str, Any]] = []
         pending_results: list[dict[str, Any]] = []
+        self._prune_continuations(messages)
+        running_turn: str | None = None
 
         def flush_results() -> None:
             if pending_results:
@@ -1217,6 +1497,8 @@ class LLM:
                 pending_results.clear()
 
         for m in messages:
+            if (value := self._turn_id_of(m)) is not None:
+                running_turn = value
             role = m.get("role")
             if role == "system":
                 continue
@@ -1230,6 +1512,11 @@ class LLM:
             flush_results()
             if role == "assistant":
                 blocks: list[dict[str, Any]] = []
+                fingerprint = assistant_fingerprint(
+                    m.get("content"), m.get("tool_calls") or [])
+                record = self._find_continuation("anthropic", fingerprint, running_turn)
+                if record is not None:
+                    blocks.extend(copy.deepcopy(record.anthropic_blocks))
                 if m.get("content"):
                     blocks.append({"type": "text", "text": m["content"]})
                 for c in m.get("tool_calls") or []:
@@ -1275,9 +1562,7 @@ class LLM:
             payload["tools"] = anthropic_tools
             if disable_tools:
                 payload["tool_choice"] = {"type": "none"}
-        effort = sanitize_effort(
-            str(getattr(self.config, "reasoning_effort", "") or ""),
-            self.provider, self.model_name, self.effort_levels)
+        effort = self._effective_effort()
         if effort:
             payload["output_config"] = {"effort": effort}
         base = self.base_url or "https://api.anthropic.com/v1"
@@ -1296,10 +1581,22 @@ class LLM:
                 blocks = data.get("content")
                 if not isinstance(blocks, list):
                     raise ValueError("missing content")
-                text, calls = "", []
+                text, calls, kept_blocks = "", [], []
                 for block in blocks:
                     if not isinstance(block, dict):
                         raise ValueError("invalid content block")
+                    if block.get("type") == "thinking":
+                        if isinstance(block.get("signature"), str) and block["signature"]:
+                            thinking = block.get("thinking", "")
+                            kept_blocks.append({
+                                "type": "thinking",
+                                "thinking": thinking if isinstance(thinking, str) else "",
+                                "signature": block["signature"],
+                            })
+                    elif block.get("type") == "redacted_thinking":
+                        if isinstance(block.get("data"), str) and block["data"]:
+                            kept_blocks.append({
+                                "type": "redacted_thinking", "data": block["data"]})
                     if block.get("type") == "text":
                         piece = block.get("text", "")
                         if not isinstance(piece, str):
@@ -1320,17 +1617,21 @@ class LLM:
                 if not text.strip() and not calls:
                     raise ProviderError(
                         502, "provider returned no assistant output")
-                return ChatResponse(content=text, tool_calls=calls,
-                                    usage=usage,
-                                    model=self.config.model,
-                                    finish_reason=finish)
+                result = ChatResponse(content=text, tool_calls=calls,
+                                      usage=usage,
+                                      model=self.config.model,
+                                      finish_reason=finish)
+                result._continuation = {"anthropic_blocks": kept_blocks}  # type: ignore[attr-defined]
+                return result
             except ProviderError:
                 raise
             except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 raise ProviderError(
                     502, f"malformed provider response: {type(exc).__name__}") from None
 
-        return self._run_attempts(send, on_delta)
+        result = self._run_attempts(send, on_delta)
+        self._capture_continuation(messages, bool(tools), result)
+        return result
 
     def _anthropic_stream(self, url: str, headers: dict[str, str],
                           payload: dict[str, Any],
@@ -1342,6 +1643,7 @@ class LLM:
         reasoning = ""
         calls: dict[int, ToolCall] = {}
         fragments: dict[int, list[str]] = {}
+        thinking_blocks: dict[int, dict[str, str]] = {}
         open_blocks: dict[int, str] = {}
         usage: dict[str, Any] = {}
         finish_reason = ""
@@ -1374,6 +1676,20 @@ class LLM:
                         raise StreamInterrupted("invalid content block start", usage)
                     block_type = block.get("type")
                     open_blocks[index] = block_type
+                    if block_type == "thinking":
+                        initial = block.get("thinking")
+                        signature = block.get("signature")
+                        thinking_blocks[index] = {
+                            "type": "thinking",
+                            "thinking": initial if isinstance(initial, str) else "",
+                            "signature": signature if isinstance(signature, str) else "",
+                        }
+                    elif block_type == "redacted_thinking":
+                        data_value = block.get("data")
+                        thinking_blocks[index] = {
+                            "type": "redacted_thinking",
+                            "data": data_value if isinstance(data_value, str) else "",
+                        }
                     if block_type == "tool_use":
                         call_id, name = block.get("id"), block.get("name")
                         if not isinstance(call_id, str) or not isinstance(name, str):
@@ -1413,10 +1729,20 @@ class LLM:
                           and isinstance(delta.get("thinking"), str)):
                         piece = delta["thinking"]
                         reasoning += piece
+                        entry_block = thinking_blocks.setdefault(index, {
+                            "type": "thinking", "thinking": "", "signature": ""})
+                        entry_block["thinking"] = entry_block.get("thinking", "") + piece
                         if piece:
                             progress.update("Receiving reasoning")
                             if reasoning_callback is not None:
                                 reasoning_callback(piece)
+                    elif delta_type == "signature_delta":
+                        piece = delta.get("signature")
+                        if not isinstance(piece, str):
+                            raise StreamInterrupted("invalid signature delta", usage)
+                        entry_block = thinking_blocks.setdefault(index, {
+                            "type": "thinking", "thinking": "", "signature": ""})
+                        entry_block["signature"] = entry_block.get("signature", "") + piece
                 elif kind == "content_block_stop":
                     if index not in open_blocks:
                         raise StreamInterrupted("unexpected content block stop", usage)
@@ -1448,12 +1774,27 @@ class LLM:
         _validate_calls(tool_calls, usage)
         if not (text.strip() or tool_calls or truncated or finish_reason == "refusal"):
             raise StreamInterrupted("no assistant output", usage)
-        return ChatResponse(content=text, tool_calls=tool_calls,
-                            usage=self._flatten_usage(usage),
-                            model=self.config.model,
-                            reasoning=reasoning,
-                            finish_reason="length" if finish_reason == "max_tokens" else finish_reason,
-                            tool_output_truncated=truncated)
+        kept_blocks = []
+        for index in sorted(thinking_blocks):
+            block = thinking_blocks[index]
+            if block.get("type") == "thinking" and block.get("signature"):
+                kept_blocks.append({
+                    "type": "thinking",
+                    "thinking": block.get("thinking", ""),
+                    "signature": block["signature"],
+                })
+            elif block.get("type") == "redacted_thinking" and block.get("data"):
+                kept_blocks.append({
+                    "type": "redacted_thinking", "data": block["data"]})
+        result = ChatResponse(
+            content=text, tool_calls=tool_calls,
+            usage=self._flatten_usage(usage),
+            model=self.config.model,
+            reasoning=reasoning,
+            finish_reason="length" if finish_reason == "max_tokens" else finish_reason,
+            tool_output_truncated=truncated)
+        result._continuation = {"anthropic_blocks": kept_blocks}  # type: ignore[attr-defined]
+        return result
 
     @staticmethod
     def _raise_for_status(response: httpx.Response) -> None:
