@@ -12,7 +12,7 @@ import json
 import os
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from rich import box
@@ -56,15 +56,47 @@ from .ui.widgets import (ActivityGroup, AnswerBlock, Composer, ProgressRow,
                          ThoughtRow, ToolCard, UserMessage, WaitRow,
                          activity_category)
 from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
-                         SessionDialogScreen)
+                         SelectionListView, SessionDialogScreen)
 from .ui.theme import (
     ACCENT, DETAIL_KEYS, DIM, ERROR, FAINT, SUCCESS,
-    TEXT, THEME, THEME_LIGHT, TITLES, WARNING, _one_line, _plural,
+    THEME, THEME_LIGHT, TITLES, WARNING, _one_line, _plural,
 )
 
 # --------------------------------------------------------------------------- #
 # Main application
 # --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class WorkspaceGrid:
+    """One cell budget for the banner, transcript, composer and footer."""
+
+    left: int
+    width: int
+    right: int
+    inset: int
+
+    @classmethod
+    def measure(cls, columns: int, *, landing: bool, sidebar: bool) -> WorkspaceGrid:
+        available = max(1, columns - (31 if sidebar else 0))
+        margin = 1 if available < 60 else 2
+        # A 64-cell welcome panel at 80 columns grows more slowly than the
+        # window. Keep prose to at most 82 cells on ultrawide displays.
+        limit = min(LANDING_WIDTH, 64 + max(0, available - 80) // 4) if landing else 88
+        width = max(1, min(available - 2 * margin, limit))
+        left = (available - width) // 2
+        return cls(left, width, available - width - left, 2 if available < 60 else 3)
+
+    @property
+    def text_width(self) -> int:
+        return max(1, self.width - 2 * self.inset)
+
+
+def _fit_label(text: str, cells: int) -> str:
+    """Truncate by terminal cells, including wide and combining glyphs."""
+    if cell_len(text) <= cells:
+        return text
+    return set_cell_size(text, max(0, cells - 1)).rstrip() + "…"
 
 
 class BoundedList(list):
@@ -133,7 +165,6 @@ class AgentApp(App[None]):
     #plan-banner {
         height: auto;
         width: 1fr;
-        max-width: 88;
         padding: 0 3;
         background: $selection;
         color: $warning;
@@ -146,14 +177,14 @@ class AgentApp(App[None]):
     #messages {
         width: 1fr;
         height: 1fr;
-        padding: 1 2;
+        padding: 1 0;
         align-horizontal: center;
         scrollbar-visibility: hidden;
         scrollbar-size-vertical: 0;
     }
-    AgentApp.narrow #messages { padding: 1; }
-    #messages > * { width: 1fr; max-width: 88; }
+    #messages > * { width: 1fr; }
     #messages > .user, #messages > .table { margin: 1 0; }
+    AgentApp.short #messages { padding: 0; }
 
     .user {
         height: auto;
@@ -190,7 +221,7 @@ class AgentApp(App[None]):
     .thought-row > .thought-text {
         width: 1fr;
         height: auto;
-        color: $text-muted;
+        color: $muted;
         text-style: none;
     }
     .progress-row {
@@ -215,7 +246,7 @@ class AgentApp(App[None]):
     .wait-row > .wait-text {
         width: 1fr;
         height: auto;
-        color: $text-muted;
+        color: $secondary-text;
     }
     .tool {
         height: auto;
@@ -234,7 +265,7 @@ class AgentApp(App[None]):
     .tool-state { width: auto; height: 1; margin-left: 1; color: $muted; }
     .tool.running .tool-state { color: $primary; }
     .tool.ok .tool-state { color: $success; }
-    .tool.error .tool-state { color: $error; }
+    .tool.error .tool-state { color: $error; text-style: bold; }
     .tool-output-row { display: none; height: auto; margin-left: 1; }
     .tool.expanded .tool-output-row { display: block; }
     .tool-output-row > .tool-gutter {
@@ -248,11 +279,12 @@ class AgentApp(App[None]):
         color: $secondary-text;
         padding: 0 1;
     }
-    .system { height: auto; padding: 0 2; color: $secondary-text; }
-    #messages > .error { height: auto; padding: 0 2; color: $error; }
+    .system { height: auto; padding: 0 1; color: $secondary-text; }
+    #messages > .error { height: auto; padding: 0 1; color: $error; }
     .table {
         height: auto;
         padding: 0 1;
+        color: $foreground;
         background: $surface2;
         border: round $border2;
     }
@@ -278,15 +310,30 @@ class AgentApp(App[None]):
     }
     .answer MarkdownH1 { color: $heading; }
     .answer MarkdownH2 { color: $primary; }
+    .answer MarkdownH3 { color: $progress-ink; width: 1fr; }
+    .answer MarkdownH4, .answer MarkdownH5, .answer MarkdownH6 {
+        color: $secondary-text;
+        text-style: bold italic;
+    }
+    .answer MarkdownBullet { color: $primary; text-style: bold; }
+    .answer MarkdownBlockQuote {
+        border-left: tall $primary;
+        background: $surface2;
+        color: $secondary-text;
+        margin: 0 0 1 0;
+        padding: 0 1;
+    }
     .answer MarkdownFence {
         background: $surface3;
         color: $foreground;
         margin: 0 0 1 0;
     }
-    .answer MarkdownFence > Label { padding: 0; }
+    .answer MarkdownFence > Label { padding: 0 1; }
+    AgentApp.narrow .answer MarkdownFence > Label { padding: 0; }
     .answer MarkdownBlock > .code_inline {
         background: $surface3;
         color: $foreground;
+        text-style: bold;
     }
     .answer-row > .stream {
         width: 1fr;
@@ -299,7 +346,6 @@ class AgentApp(App[None]):
         height: 1;
         padding: 0 1;
         width: 1fr;
-        max-width: 88;
         display: none;
         color: $warning;
         text-wrap: nowrap;
@@ -322,11 +368,13 @@ class AgentApp(App[None]):
     #suggestions .suggestion-row {
         height: 1;
         padding: 0 1;
-        color: $muted;
+        color: $foreground;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     #suggestions .suggestion-row.selected {
         background: $selection;
-        color: $foreground;
+        color: $prompt-accent;
         text-style: bold;
     }
 
@@ -370,10 +418,9 @@ class AgentApp(App[None]):
         height: auto;
         width: 1fr;
         align-horizontal: center;
-        padding: 0 2 1 2;
+        padding: 0 0 1 0;
     }
-    AgentApp.narrow #input-dock { padding: 0 1 1 1; }
-    #input-area { height: auto; width: 1fr; max-width: 88; align-horizontal: center; }
+    #input-area { height: auto; width: 1fr; align-horizontal: center; }
     #footer {
         width: 1fr;
         height: auto;
@@ -413,12 +460,13 @@ class AgentApp(App[None]):
     }
     #landing-actions Button {
         color: $foreground;
+        text-style: bold;
         background: $surface2;
-        width: auto;
+        width: 1fr;
         min-width: 1;
         height: 1;
         border: none;
-        padding: 0 1;
+        padding: 0;
         margin: 0 1;
     }
     #landing-actions Button:hover, #landing-actions Button:focus {
@@ -447,20 +495,44 @@ class AgentApp(App[None]):
     AgentApp.landing.tiny #landing-actions,
     AgentApp.landing.slim #landing-actions,
     AgentApp.landing.tiny #landing-detail { display: none; }
-    AgentApp.tiny.suggesting #hero-band {
+    AgentApp.landing.tiny #landing-detail.message {
+        display: block;
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    AgentApp.tiny.suggesting #hero-band, AgentApp.landing.minimal #hero-band {
         display: none;
     }
     AgentApp.landing #messages,
     AgentApp.landing #jump {
         display: none;
     }
-    AgentApp.landing #input-dock { height: 1fr; align-vertical: middle; }
-    AgentApp.landing #input-area { max-width: 64; }
+    AgentApp.landing #input-dock { height: 1fr; align-vertical: middle; padding: 0; }
     AgentApp.landing #composer { border-left: tall $prompt-accent; padding: 1 3 1 2; }
     AgentApp.landing.short #composer { padding: 0 3 0 2; }
     AgentApp.landing #composer:focus-within { border-left: tall $primary; }
     AgentApp.landing #footer { text-align: center; }
     AgentApp.landing #hero-band { display: block; }
+    AgentApp.landing.tall #hero-band { margin-bottom: 2; }
+    AgentApp.landing.tall #landing-workspace { margin-bottom: 2; }
+    AgentApp.landing.tall #landing-actions { margin-top: 2; }
+    AgentApp.landing.tall #landing-detail { margin-top: 1; }
+    AgentApp.landing.tall #footer { margin-top: 1; }
+
+    /* The marker and the space after it consume two cells on small screens. */
+    AgentApp.narrow #composer { padding: 1 2; }
+    AgentApp.narrow.short #composer { padding: 0 2; }
+    AgentApp.landing.narrow #composer { padding: 1 2 1 1; }
+    AgentApp.landing.narrow.short #composer { padding: 0 2 0 1; }
+    AgentApp.narrow #footer, AgentApp.narrow #landing-detail,
+    AgentApp.narrow #plan-banner, AgentApp.narrow #run-indicator,
+    AgentApp.narrow .answer-row, AgentApp.narrow .wait-row { padding: 0 2; }
+    AgentApp.narrow .user { padding: 1 2 1 0; }
+    AgentApp.narrow.short .user, AgentApp.narrow .progress-row { padding: 0 2 0 0; }
+    AgentApp.narrow .system, AgentApp.narrow #messages > .error { padding: 0 2 0 0; }
+    .palette-row.selected, .picker-row.selected, .session-row.selected { color: $prompt-accent; }
+    #palette-hint, #picker-hint, #session-hint { color: $secondary-text; }
 
     /* ----------------------------------------------------------- activity */
     .activity {
@@ -504,8 +576,6 @@ class AgentApp(App[None]):
         display: none;
         height: auto;
         width: 1fr;
-        max-width: 88;
-        margin: 0 2;
         padding: 0 1;
         border: round $border2;
         background: $surface3;
@@ -527,16 +597,13 @@ class AgentApp(App[None]):
     }
     .effort-tab:hover { color: $foreground; }
     #effort-hint { height: 1; color: $muted; }
-    AgentApp.narrow #effort { margin: 0 1; }
 
     /* --------------------------------------------------------- permission */
     #permission {
         display: none;
         height: auto;
         width: 1fr;
-        max-width: 88;
         max-height: 14;
-        margin: 0 2;
         padding: 0 1;
         border: round $warning;
         background: $surface3;
@@ -571,7 +638,6 @@ class AgentApp(App[None]):
     #permission.editing #permission-json { display: block; }
     #permission-hint { height: 1; color: $muted; }
     AgentApp.short #permission-detail { max-height: 3; }
-    AgentApp.narrow #permission { margin: 0 1; }
 
     /* ------------------------------------------------------------- sidebar */
     #sidebar {
@@ -717,7 +783,7 @@ class AgentApp(App[None]):
                             yield hero
                         yield Static("", id="landing-tagline", markup=False)
                         yield Static("", id="landing-workspace", markup=False)
-                        yield VerticalScroll(id="suggestions")
+                        yield SelectionListView(id="suggestions")
                         yield Static("", id="run-indicator", markup=False)
                         with Vertical(id="composer"):
                             yield Composer(placeholder="Ask anything…", id="prompt")
@@ -778,14 +844,20 @@ class AgentApp(App[None]):
     # Static decoration
     # ------------------------------------------------------------------ #
     def _short_model(self) -> str:
-        name = model_label(self.config.model)
-        return name if len(name) <= 34 else name[:33] + "…"
+        return _fit_label(model_label(self.config.model), 34)
+
+    @property
+    def _grid(self) -> WorkspaceGrid:
+        sidebar = self._sidebar_visible and self.has_class("roomy") and not self._landing
+        return WorkspaceGrid.measure(self.size.width, landing=self._landing, sidebar=sidebar)
 
     def _mode(self) -> tuple[str, str]:
+        theme = self.current_theme
         if self._plan:
-            return "plan", WARNING
+            return "plan", theme.warning
         mode = self.config.autonomy_mode
-        color = {"auto": SUCCESS, "hybrid": ACCENT, "approval": WARNING}.get(mode, DIM)
+        color = {"auto": theme.success, "hybrid": theme.primary,
+                 "approval": theme.warning}.get(mode, theme.foreground)
         return mode, color
 
     def _context_label(self) -> str:
@@ -793,7 +865,7 @@ class AgentApp(App[None]):
         if used is None:
             return "—"
         if used < 1000:
-            return f"{used} tokens"
+            return _plural(used, "token")
         if used < 1_000_000:
             return f"{used / 1000:.1f}k tokens"
         return f"{used / 1_000_000:.2f}M tokens"
@@ -875,23 +947,24 @@ class AgentApp(App[None]):
             connected = self._provider_connected(self._provider_id())
         if not connected:
             model = f"○ {model}"
-        width = self.size.width
-        if self._sidebar_visible and self.has_class("roomy") and not self._landing:
-            width -= 31
-        gutter = 2 if self.has_class("narrow") else 4
-        width = min(width - gutter, LANDING_WIDTH if self._landing else 88) - 6
+        width = self._grid.text_width
         sep = " · "
+        theme = self.current_theme
+        model_style = f"bold {theme.foreground if connected else theme.warning}"
+        secondary = theme.variables["secondary-text"]
+        muted = theme.variables["muted"]
         if self._landing:
             mode, color = self._mode()
             # Mode stays visible even when a long model name has to be shortened.
-            separator = (sep + effort if width >= 50 else "") + sep
-            mode_text = f"{mode.capitalize()} mode" if width >= 50 else mode.capitalize()
+            mode_text = mode.capitalize()
+            if cell_len(model + sep + effort + sep + mode_text + " mode") <= width:
+                mode_text += " mode"
+            show_effort = cell_len(model + sep + effort + sep + mode_text) <= width
+            separator = (sep + effort if show_effort else "") + sep
             available = max(1, width - cell_len(separator + mode_text))
-            if cell_len(model) > available:
-                model = set_cell_size(model, available - 1).rstrip() + "…"
             return Text.assemble(
-                (model, self.current_theme.foreground if connected else self.current_theme.warning),
-                separator, (mode_text, color),
+                (_fit_label(model, available), model_style), (separator, secondary),
+                (mode_text, f"bold {color}"),
             )
         tokens, percent, cost = (
             self._context_label(), self._context_percent_label(), self._cost_label())
@@ -899,25 +972,27 @@ class AgentApp(App[None]):
         # Reserve the same number of rows throughout a turn at a given width.
         split = width < 68
         model_width = max(1, width - cell_len(sep + effort + ("" if split else sep + usage)))
-        if cell_len(model) > model_width:
-            model = set_cell_size(model, model_width - 1).rstrip() + "…"
+        model = _fit_label(model, model_width)
         if split and cell_len(usage) > width:
-            usage = sep.join((tokens.removesuffix(" tokens"), percent, cost))
-        text = Text()
-        if connected:
-            text.append(model, style=self.current_theme.foreground)
-        else:
-            text.append(model, style=self.current_theme.warning)
-        text.append(sep + effort + ("\n" if split else sep) + usage)
-        return text
+            usage = sep.join((tokens.split()[0], percent, cost))
+            if cell_len(usage) > width:
+                usage = " ".join((tokens.split()[0], percent, cost))
+        return Text.assemble(
+            (model, model_style), (sep, muted), (effort, secondary),
+            ("\n" if split else sep, muted), (usage, secondary),
+        )
 
     def _placeholder(self) -> str:
         if self._busy:
             queued = f" · {len(self._queue)} queued" if self._queue else ""
             return "Queue a follow-up…" + queued
         if self._landing:
-            return ("Ask about this project or describe a change…"
-                    if self.size.width >= 54 else "Ask or describe a change…")
+            width = self._grid.text_width
+            for label in ("Ask about this project or describe a change…",
+                          "Ask or describe a change…", "Ask anything…"):
+                if cell_len(label) <= width:
+                    return label
+            return "Ask…"
         return "Ask anything…"
 
     def _verdict(self, result: dict) -> tuple[str, str]:
@@ -978,14 +1053,14 @@ class AgentApp(App[None]):
                 text += f"  ·  cache {cache_rate:.0f}%"
             if data.get("cost") is not None:
                 text += f"  ·  ${data['cost']:.6f} {data.get('cost_source', 'estimated')}"
-        self._notice(text, color)
+        self._notice(text, color, title=title)
 
     def action_toggle_sidebar(self) -> None:
         self._sidebar_visible = not self._sidebar_visible
-        self.set_class(not self._sidebar_visible, "sidebar-off")
+        self._last_size = (-1, -1)
+        self._apply_layout()
         if self._sidebar_visible and not self.has_class("roomy"):
             self._notice("Sidebar needs 110 columns and 20 rows outside mini mode.")
-        self._refresh()
 
     def action_verification_modal(self) -> None:
         result = self._turn_results.get(self.session.id)
@@ -1026,54 +1101,81 @@ class AgentApp(App[None]):
             if self.config.dangerously_skip_permissions:
                 warnings.append("Permission prompts disabled")
             banner.update(" · ".join(warnings))
+            grid = self._grid
+            height = self.size.height
+            if warnings:
+                height -= banner.get_content_height(self.size, self.size, grid.text_width)
+            self.set_class(height < 7, "minimal")
+            if self._landing and self._landing_notice:
+                # Reserve extra wrapped notice lines before choosing the hero
+                # and padding. The base layout already allows a one-line hint.
+                lines = Text(self._landing_notice[0]).wrap(self.console, grid.text_width)
+                height -= max(0, len(lines) - 1)
+            self.set_class(height < 18, "short")
+            self.set_class(height < 12, "tiny")
+            self.set_class(height >= 32, "tall")
             prompt = self.query_one("#prompt", Composer)
             provider = self._provider_id()
             connected = self._provider_connected(provider)
             needs_setup = not connected and not self.config.fallback_models
-            prompt.placeholder = (
-                "/connect to get started" if self._landing and not self._busy
-                and needs_setup and self.has_class("tiny") else self._placeholder())
+            if self._landing and not self._busy and needs_setup and self.has_class("tiny"):
+                prompt.placeholder = "/connect to get started" if grid.text_width >= 23 else "/connect"
+            else:
+                prompt.placeholder = self._placeholder()
             if self._landing:
                 theme = self.current_theme
-                gutters = 2 if self.has_class("narrow") else 4
-                width = min(self.size.width - gutters, LANDING_WIDTH)
+                width = grid.width
                 self.query_one("#landing-hero", Static).update(landing_hero(
                     foreground=theme.foreground, dark=theme.dark,
-                    width=width, height=self.size.height))
+                    width=width, height=height))
                 tagline = (Text.assemble(
-                    ("Explore the code. ", f"bold {theme.foreground}"),
-                    ("Make the change.", theme.variables["heading"]),
+                    ("Explore the code. ", theme.foreground),
+                    ("Make the change.", f"bold {theme.variables['heading']}"),
                 ) if width >= 34 else Text("Your coding workspace.", style=f"bold {theme.foreground}"))
                 self.query_one("#landing-tagline", Static).update(tagline)
-                workspace = Text("Workspace  ", style=theme.primary)
+                workspace = Text()
+                workspace.append("Workspace  ", style=theme.variables["secondary-text"])
                 workspace.append(
-                    self.config.workdir.name or str(self.config.workdir),
-                    style=theme.foreground)
+                    _fit_label(self.config.workdir.name or str(self.config.workdir),
+                               width - cell_len(workspace.plain)),
+                    style=f"bold {theme.primary}")
                 self.query_one("#landing-workspace", Static).update(workspace)
                 for suffix, label, short, key in (
                     ("commands", "Commands", "Menu", "Ctrl+P"),
                     ("models", "Models", "Model", "Ctrl+L"),
-                    ("sessions", "Sessions", "Sessions", "Ctrl+R"),
+                    ("sessions", "Sessions", "Resume", "Ctrl+R"),
                 ):
-                    self.query_one(f"#landing-{suffix}", Button).label = (
-                        Text.assemble(label, (f"  {key}", "dim")) if width >= 58 else short)
+                    button = self.query_one(f"#landing-{suffix}", Button)
+                    # Three equal buttons, two one-cell gaps and two outer margins.
+                    if (width - 4) // 3 >= 18:
+                        button.label = Text.assemble(
+                            label, (f"  {key}", f"not bold {theme.variables['secondary-text']}"))
+                    else:
+                        button.label = label if width >= 34 else short
                 detail = Text()
                 if self._landing_notice is not None:
                     message, style = self._landing_notice
                     detail.append(message, style=style)
                 elif needs_setup:
-                    detail.append("Type /connect to choose a provider" if width >= 36
-                                  else "/connect to get started",
-                                  style=theme.warning)
+                    setup = "Type /connect to choose a provider"
+                    if cell_len(setup) > grid.text_width:
+                        setup = "/connect to get started" if grid.text_width >= 23 else "/connect"
+                    detail.append(setup, style=theme.warning)
                 elif "config" in self.agent.mcp.errors:
                     detail.append("MCP configuration invalid · /mcp",
                                   style=theme.warning)
-                elif width >= 46 and self.size.height >= 24:
-                    detail.append("Enter send  ·  Ctrl+J newline  ·  /help keys",
-                                  style=theme.variables["secondary-text"])
+                elif grid.text_width >= 44 and height >= 24:
+                    for key, action in (("Enter", "send"), ("Ctrl+J", "newline"),
+                                        ("/help", "keys")):
+                        if detail:
+                            detail.append("  ·  ", style=theme.variables["muted"])
+                        detail.append(key, style=f"bold {theme.primary}")
+                        detail.append(f" {action}")
                 notice = self.query_one("#landing-detail", Static)
                 notice.update(detail)
                 notice.set_class(bool(detail), "has-notice")
+                notice.set_class(bool(self._landing_notice), "message")
+                notice.tooltip = detail if self._landing_notice else None
             footer = self.query_one("#footer", Static)
             footer.update(self._footer_text(connected))
             state = "configured" if connected else "not configured"
@@ -1087,12 +1189,16 @@ class AgentApp(App[None]):
         if (width, height) == self._last_size:
             return
         self._last_size = (width, height)
-        self.set_class(height < 18, "short")
-        self.set_class(height < 12, "tiny")
         self.set_class(width < 31, "slim")
-        self.set_class(width < 60, "narrow")
+        narrow = width < 60
+        if narrow != self.has_class("narrow"):
+            self.set_class(narrow, "narrow")
+            for command, row in zip(self._suggestions, self._suggestion_rows):
+                row.update(self._suggestion_label(command))
         self.set_class(width >= 110 and height >= 20 and not self._mini, "roomy")
         self.set_class(not self._sidebar_visible, "sidebar-off")
+        grid = self._grid
+        self.query_one("#workspace-main").styles.padding = (0, grid.right, 0, grid.left)
         self._refresh()
 
     def _set_landing(self, show: bool) -> None:
@@ -1420,7 +1526,11 @@ class AgentApp(App[None]):
         self._add(ProgressRow(snippet))
         self._history.append(f"✻ {snippet}")
 
-    def _notice(self, text: str, style: str = DIM) -> None:
+    def _notice(self, text: str, style: str = DIM, *, title: str = "") -> None:
+        theme = self.current_theme
+        style = {DIM: theme.variables["secondary-text"], FAINT: theme.variables["muted"],
+                 SUCCESS: theme.success, WARNING: theme.warning, ERROR: theme.error,
+                 ACCENT: theme.primary}.get(style, style)
         if getattr(self, "_landing", False):
             self._landing_notice = (_one_line(text, 150), style)
             self._history.append(f"· {text}")
@@ -1429,17 +1539,21 @@ class AgentApp(App[None]):
         self._end_activity()
         content = Text()
         if getattr(self, "timestamps", False):
-            content.append(time.strftime("[%H:%M] "), style=FAINT)
-        content.append("• ", style=FAINT)
-        content.append(text, style=style)
+            content.append(time.strftime("[%H:%M] "), style=theme.variables["muted"])
+        content.append("• ", style=style if title else theme.variables["muted"])
+        if title:
+            content.append(title, style=f"bold {style}")
+            content.append(text[len(title):])
+        else:
+            content.append(text, style=style)
         self._add(Static(content, classes="system", markup=False))
         self._history.append(f"· {text}")
 
     def _error(self, text: str) -> None:
         self._end_activity()
         content = Text()
-        content.append("! ", style=f"bold {ERROR}")
-        content.append(text, style=ERROR)
+        content.append("! ", style="bold")
+        content.append(text)
         self._add(Static(content, classes="error", markup=False))
         self._history.append(f"! {text}")
 
@@ -1549,21 +1663,18 @@ class AgentApp(App[None]):
             pad_edge=False,
             expand=False,
             padding=(0, 1),
-            header_style=f"bold {DIM}",
-            border_style=FAINT,
+            header_style=f"bold {self.current_theme.primary}",
+            border_style=self.current_theme.variables["muted"],
         )
         for index, header in enumerate(headers):
             table.add_column(
                 header,
-                style=TEXT if index == 0 else DIM,
-                no_wrap=index == 0,
+                style="bold" if index == 0 else "",
+                no_wrap=index == 0 and not self.has_class("narrow"),
                 overflow="fold",
             )
         for row in rows:
-            table.add_row(*[
-                Text(str(cell), style=TEXT if index == 0 else DIM)
-                for index, cell in enumerate(row)
-            ])
+            table.add_row(*(Text(str(cell)) for cell in row))
         # Command output is read from the top; keep its header in view even
         # when the table is taller than the transcript viewport.
         self._add(Static(table, classes="table", markup=False), focus_top=True)
@@ -1638,7 +1749,7 @@ class AgentApp(App[None]):
         if detail and detail != "{}":
             text.append(f"  {detail}")
         if duration is not None:
-            text.append(f"  ·  {duration:.1f}s")
+            text.append(f"  ·  {duration:.1f}s", style=theme.variables["muted"])
         return text
 
     def _result_lines(self, name: str, result: str) -> tuple[list[str], bool]:
@@ -2706,13 +2817,22 @@ class AgentApp(App[None]):
         if view is not None:
             view.remove_class("visible")
 
+    def _suggestion_label(self, command: str) -> Text:
+        label = Text(command, no_wrap=True, overflow="ellipsis")
+        spec = self.commands.get(command)
+        if not self.has_class("narrow") and spec and spec.description:
+            gap = " " * max(2, 17 - cell_len(command))
+            label.append(gap + spec.description,
+                         style=f"not bold {self.current_theme.variables['secondary-text']}")
+        return label
+
     def _render_suggestions(self) -> None:
         view = self._suggestion_view()
         if view is None:
             return
         view.remove_children()
         self._suggestion_rows = [
-            Static(command, classes="suggestion-row", markup=False)
+            Static(self._suggestion_label(command), classes="suggestion-row", markup=False)
             for command in self._suggestions
         ]
         self._suggestion_rows[0].add_class("selected")
