@@ -359,10 +359,13 @@ def _levels_for_route(config: Any, provider: str,
        levels for the NIM/DeepSeek-direct route itself.
     3. exact model id, global. An explicit unsupported entry returns
        ``set()`` and blocks the fuzzy tiers below.
-    4. free-alias tiers: with no exact free entry, the un-free and family
-       ids are combined per scope (provider first, then global) so a
-       gateway wrapper only advertises levels common to its variants;
-       an explicit unsupported alias in that scope returns ``set()``.
+    4. free-alias tiers: with no exact free entry, the family id is tried
+       before the un-free id, per scope (provider first, then global) --
+       the historical candidate order. The global un-free entry is itself
+       an intersection across every provider listing that id, so
+       intersecting it again with the family entry would collapse the
+       verified free route to a single level. An explicit unsupported
+       alias in that scope returns ``set()``.
     5. family id (version suffix stripped), provider-scoped then global.
     6. legacy bare-id suffix match over qualified global keys, only when
        every matching key agrees.
@@ -431,7 +434,8 @@ def _levels_for_route(config: Any, provider: str,
         return exact
 
     if is_free and len(candidates) > 1:
-        aliases = candidates[1:]
+        # Historical order: stable family first, then the un-free id.
+        aliases = list(reversed(candidates[1:]))
         scopes: list[tuple[dict, set[str]]] = []
         for pid in pid_candidates:
             scoped = providers.get(pid)
@@ -440,19 +444,12 @@ def _levels_for_route(config: Any, provider: str,
                                unsupported_providers.get(pid, set())))
         scopes.append((global_models, unsupported_models))
         for mapping, unsupported in scopes:
-            entries: list[frozenset[str]] = []
-            found = False
             for alias in aliases:
                 result = _present_levels(mapping.get(alias))
                 if result is not None:
-                    found = True
-                    if not result:
-                        return set()
-                    entries.append(frozenset(result))
-                elif alias in unsupported:
+                    return result
+                if alias in unsupported:
                     return set()
-            if found and entries:
-                return set(_combined(entries))
 
     for alias in candidates[1:]:
         result = lookup(alias)

@@ -353,9 +353,18 @@ class EffortCatalogTests(unittest.TestCase):
             levels_for(self.config, "tokenrouter",
                        "deepseek/deepseek-v4.1-flash-1017-free"),
             {"low"})
-        # ...while without it the free variants intersect, as before.
+        # ...while without it the free variants resolve through the family.
         self._write({"deepseek/deepseek-v4.1-flash-1017":
                          ["none", "low", "high", "max"],
+                     "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]})
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017-free"),
+            {"low", "high", "max"})
+        # The shipped catalog's global un-free entry is already an
+        # intersection across providers ({high}); the family entry must
+        # still win so the verified free route keeps low/high/max.
+        self._write({"deepseek/deepseek-v4.1-flash-1017": ["high"],
                      "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]})
         self.assertEqual(
             levels_for(self.config, "tokenrouter",
