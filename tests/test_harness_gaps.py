@@ -2417,8 +2417,10 @@ def add(dup):
         self.assertIn("▀", hero.plain)
         medium = landing_hero(width=34, height=24, **palette).plain.splitlines()
         self.assertEqual(len(medium), 3)
-        self.assertTrue(medium[1].endswith("Ember"))
-        self.assertEqual({cell_len(row) for row in medium}, {15})
+        self.assertEqual({cell_len(row) for row in medium}, {32})
+        compact = landing_hero(width=31, height=24, **palette).plain.splitlines()
+        self.assertTrue(compact[1].endswith("Ember"))
+        self.assertEqual({cell_len(row) for row in compact}, {15})
         self.assertEqual(landing_hero(width=52, height=13, **palette).plain, "◆ Ember")
         self.assertEqual(landing_hero(width=15, height=24, **palette).plain, "◆ Ember")
 

@@ -644,9 +644,11 @@ class RedesignTests(unittest.TestCase):
             self.assertEqual(stream.render().plain, "Partial answer▍")
             row = stream.parent
             app._on_event("final", {"text": "Partial answer complete."})
-            await pilot.pause()
-            await pilot.pause()
-            self.assertFalse(app.query(".stream"))
+            # Markdown mounts asynchronously after the next refresh. Frame
+            # counts vary with the terminal driver and CI load.
+            async with asyncio.timeout(5):
+                while app.query(".stream"):
+                    await pilot.pause()
             markdown = app.query_one("Markdown")
             self.assertIs(markdown.parent, row)
             self.assertEqual(markdown.source, "Partial answer complete.")
