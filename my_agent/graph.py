@@ -208,6 +208,23 @@ TUI_PROGRESS_PROMPT = (
 )
 
 
+def _adaptive_effort(config: Any) -> bool:
+    """True only for the opt-in local heuristic (adaptive with auto on).
+
+    The default auto mode is provider-managed and the manual mode is a fixed
+    level; neither may classify, escalate, or calibrate locally. A literal
+    ``reasoning_effort="adaptive"`` assigned after construction (bypassing
+    Config normalization) also counts. Duck-typed legacy configs without the
+    adaptive field keep the old auto behaviour.
+    """
+    if str(getattr(config, "reasoning_effort", "") or "").strip().lower() == "adaptive":
+        return True
+    adaptive = getattr(config, "reasoning_effort_adaptive", None)
+    if adaptive is None:
+        return bool(getattr(config, "reasoning_effort_auto", True))
+    return bool(adaptive and getattr(config, "reasoning_effort_auto", True))
+
+
 class Agent:
     def __init__(
         self,
@@ -380,7 +397,7 @@ class Agent:
         This is a deterministic heuristic, not a second model call: short
         questions use less reasoning, multi-step code work uses full reasoning.
         """
-        if not bool(getattr(config, "reasoning_effort_auto", True)):
+        if not _adaptive_effort(config):
             return ""
         text = str(goal or "").strip()
         lowered = f" {text.lower()} "
@@ -398,7 +415,7 @@ class Agent:
         simple = len(text) < 120 and not any(mark in lowered
                                               for mark in complex_markers)
         if simple:
-            return "low"
+            return sanitize_effort("low", provider, model_name, supported)
         complex_task = (len(text) > 400
                         or sum(mark in lowered for mark in complex_markers) >= 2)
         level = "high" if complex_task else "medium"
@@ -425,7 +442,9 @@ class Agent:
         """Step one level up when a task is proving harder than expected."""
         supported = effort_support(provider, model_name, levels)
         ladder = [item for item in ("none", "low", "medium", "high", "xhigh",
-                                     "max") if item in supported] or ["medium"]
+                                     "max") if item in supported]
+        if not ladder:
+            return ""
         if level == "none" and "none" not in supported and ladder:
             return ladder[0]
         current = sanitize_effort(level, provider, model_name, levels) or "low"
@@ -559,8 +578,18 @@ class Agent:
         model_led = self.config.model_led
         first_request = (goal if self.config.compact_prompt_metadata and not any(
             message.get("role") == "user" for message in self.session.messages) else None)
-        if getattr(self.config, "reasoning_effort_auto", True):
+        if _adaptive_effort(self.config):
+            # Normalize a literal "adaptive" assigned after construction,
+            # then classify: reasoning_effort holds the selected level.
+            if str(getattr(self.config, "reasoning_effort", "") or "").strip().lower() == "adaptive":
+                self.config.reasoning_effort_adaptive = True
+                self.config.reasoning_effort_auto = True
+                self.config.reasoning_effort = ""
             self.config.reasoning_effort = self.choose_effort(goal, self.config)
+        elif getattr(self.config, "reasoning_effort_auto", True):
+            # Provider-managed default: no local heuristic, no level sent.
+            self.config.reasoning_effort = ""
+        # Manual mode (auto off) keeps the user's selected level untouched.
         self._turn_finished = False
         read_cache: dict[str, str] = {}
         turn_tool_cache: dict[str, str] = {}
@@ -963,14 +992,18 @@ class Agent:
             if self.last_turn_cost is not None:
                 self.last_turn_cost_source = next(iter(cost_sources)) if len(cost_sources) == 1 else "mixed"
             if (getattr(self.config, "calibrate_effort", True)
+                    and _adaptive_effort(self.config)
+                    and self.config.reasoning_effort
                     and self.outcome in {"complete", "incomplete",
                                          "verification_failed"}):
+                # Calibration is part of the adaptive heuristic: only runs
+                # whose level we actually selected (and know) are evidence.
                 success = self.outcome == "complete" and self.last_verification != "failed"
                 try:
                     calibration.record(
                         calibration.store_path(self.config),
                         calibration.scope(goal),
-                        self.config.reasoning_effort or "medium", success,
+                        self.config.reasoning_effort, success,
                         turn_tokens, turn_cost if cost_known else 0.0)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("swallowed exception", exc_info=exc)
@@ -1968,7 +2001,7 @@ class Agent:
                             last_verify_failure = signature
                             edits_since_verify = False
                             verify_failures += 1
-                            if getattr(self.config, "reasoning_effort_auto", True):
+                            if _adaptive_effort(self.config):
                                 provider, _, model_name = str(self.config.model).partition("/")
                                 self.config.reasoning_effort = self.escalate_effort(
                                     self.config.reasoning_effort, provider, model_name,
@@ -2010,7 +2043,7 @@ class Agent:
                         entry["tool"].name, entry.get("args") or {},
                         not (failed or verdict_failed), entry["result"] or "")
                     if warning and not model_led:
-                        if getattr(self.config, "reasoning_effort_auto", True):
+                        if _adaptive_effort(self.config):
                             provider, _, model_name = str(self.config.model).partition("/")
                             self.config.reasoning_effort = self.escalate_effort(
                                 self.config.reasoning_effort, provider, model_name,
@@ -2374,7 +2407,7 @@ class Agent:
                 )
                 summary_scope = (
                     self.llm.auxiliary_budget()
-                    if verified_summary and self.config.reasoning_effort_auto
+                    if verified_summary and _adaptive_effort(self.config)
                     and isinstance(self.llm, provider_llm.LLM)
                     else nullcontext()
                 )

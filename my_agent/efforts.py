@@ -3,6 +3,23 @@
 Providers' own /models endpoints often expose only ``reasoning: true``.
 models.dev publishes ``reasoning_options`` with exact effort values; fetch it
 when the model catalog refreshes, but keep the last good copy for offline use.
+
+Lookup contract (``levels_for``):
+
+* ``None`` -- unknown: no catalog has been fetched and the route is not a
+  verified bundled model. Callers (``llm.effort_support``) may then apply
+  their provider/model fallbacks.
+* ``set()`` -- known no effort: the catalog explicitly says ``reasoning`` is
+  false or offers no ``effort``-typed option for this model, or a fetched
+  catalog has no usable entry. Callers must not substitute a guess.
+* a non-empty set -- the exact levels for the queried route.
+
+Exact model/provider entries always outrank family/version-stripped and
+bare-id fuzzy matches, and verified offline levels for an exact route
+outrank global cross-provider listings. Explicit unsupported entries are
+stored separately from positive levels so they block those fallbacks
+without appearing in ``parse_catalog`` (which stays a positive-levels-only
+map). The verified TokenRouter free route never exposes ``none``.
 """
 
 from __future__ import annotations
@@ -24,6 +41,42 @@ URL = "https://models.dev/api.json"
 CACHE_TTL = 6 * 60 * 60
 _LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _LEVEL_SET = set(_LEVELS)
+
+# Verified exact-model levels usable before/without a fetched catalog.
+# These are level tables only; they register no selectable models.
+# NIM entries are the bundled-route levels from the verified catalog.
+# The live catalog lists Lightning with a toggle-only reasoning option;
+# its verified profiles still apply (the llm layer maps them through
+# NIM's thinking_token_budget), so toggle-only/no-effort listings for a
+# verified model never mark that route unsupported.
+# Direct DeepSeek entries follow the official thinking-mode guide
+# (api-docs.deepseek.com/guides/thinking_mode): reasoning_effort accepts
+# low/high/max and thinking can be disabled, advertised here as "none"
+# (the llm layer owns that custom encoding). Gateways serving models with
+# the same bare ids must use catalog entries instead.
+_DEEPSEEK_DIRECT = frozenset(("none", "low", "high", "max"))
+_VERIFIED_LEVELS: dict[str, dict[str, frozenset[str]]] = {
+    "nvidia": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": frozenset(
+            ("none", "low", "medium", "high")),
+        "nemotron-3.5-lightning-30b-a3b": frozenset(
+            ("none", "low", "medium", "high")),
+        "nvidia/nemotron-3-ultra-550b-a55b": frozenset(
+            ("none", "medium", "high")),
+        "nemotron-3-ultra-550b-a55b": frozenset(("none", "medium", "high")),
+    },
+    "deepseek": {
+        "deepseek-flash": _DEEPSEEK_DIRECT,
+        "deepseek/deepseek-flash": _DEEPSEEK_DIRECT,
+        "deepseek-v4-pro": _DEEPSEEK_DIRECT,
+        "deepseek/deepseek-v4-pro": _DEEPSEEK_DIRECT,
+    },
+}
+
+# The verified TokenRouter free route rejects "none" even when a catalog
+# advertises it (see llm.TOKENROUTER_CACHE_TESTED_MODEL; kept as a literal
+# here to avoid a circular import). Its levels never include "none".
+_TOKENROUTER_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1017-free"
 
 # Ember provider id -> models.dev provider id where they differ.
 PROVIDER_ALIASES = {
@@ -91,110 +144,353 @@ def _combined(options: list[frozenset[str]]) -> list[str]:
     return [item for item in _LEVELS if item in chosen]
 
 
+def _present_levels(values: Any) -> set[str] | None:
+    """Levels for a cache entry, or None when the entry is absent/corrupt.
+
+    An empty list is a present entry with no levels (explicit unsupported in
+    hand-written/older caches), not a missing entry.
+    """
+    if not isinstance(values, list):
+        return None
+    return {str(item) for item in values}
+
+
+def _key_set(value: Any) -> set[str]:
+    if isinstance(value, list):
+        return {str(item).lower() for item in value
+                if isinstance(item, str) and item}
+    if isinstance(value, dict):
+        return {str(item).lower() for item in value if item}
+    return set()
+
+
+def _unsupported_maps(data: Any) -> tuple[dict[str, set[str]], set[str]]:
+    """Explicit-unsupported maps from a cache, tolerating older shapes."""
+    raw = data.get("unsupported") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}, set()
+    providers: dict[str, set[str]] = {}
+    raw_providers = raw.get("providers")
+    if isinstance(raw_providers, dict):
+        for pid, keys in raw_providers.items():
+            providers[str(pid).lower()] = _key_set(keys)
+    return providers, _key_set(raw.get("models"))
+
+
+def _verified_levels(provider: str, model_name: str) -> set[str] | None:
+    """Offline verified levels for an exact route, or None when unverified."""
+    raw_provider = str(provider or "").strip().lower()
+    canonical = PROVIDER_ALIASES.get(raw_provider, raw_provider)
+    table = _VERIFIED_LEVELS.get(canonical)
+    if not table:
+        return None
+    name = str(model_name or "").strip().lower()
+    if not name:
+        return None
+    forms = [name]
+    if name.startswith("nim/"):
+        forms.append(name[len("nim/"):])
+    forms.append(name.rsplit("/", 1)[-1])
+    for form in forms:
+        levels = table.get(form)
+        if levels is not None:
+            return set(levels)
+    return None
+
+
 def _detail(data: Any) -> dict[str, dict]:
-    """Return provider-scoped and global model -> levels maps."""
+    """Provider/global positive levels plus explicit-unsupported key lists.
+
+    A model is positively listed only when ``reasoning`` is true and an
+    ``effort``-typed option yields valid levels; values under any other
+    option type are never reinterpreted as effort levels. Explicit
+    unsupported means ``reasoning`` is false, or reasoning is true but no
+    effort-typed option yields levels. A missing/non-boolean ``reasoning``
+    flag is unknown and recorded in neither map. Within one scope a
+    positive listing wins over a contradictory unsupported listing (the
+    same most-common/widest rule ``_combined`` applies to disjoint sets).
+
+    Two verified-route exceptions, both driven by a ``toggle`` option
+    (thinking on/off) that a known adapter can map: for a verified model
+    a toggle alongside effort values also yields ``none`` (disabled),
+    and a reasoning model with no effort values at all (e.g. Lightning's
+    toggle-only listing) is recorded in neither map, so the verified
+    offline levels apply instead of an unsupported verdict.
+    """
+    empty = {"providers": {}, "models": {},
+             "unsupported": {"providers": {}, "models": []}}
     if not isinstance(data, dict):
-        return {"providers": {}, "models": {}}
+        return empty
     providers: dict[str, dict[str, list[frozenset[str]]]] = {}
     groups: dict[str, list[frozenset[str]]] = {}
+    unsupported_providers: dict[str, set[str]] = {}
+    unsupported_models: set[str] = set()
     for pid, provider in data.items():
         if not isinstance(provider, dict):
             continue
         models = provider.get("models")
         if not isinstance(models, dict):
             continue
-        scope = providers.setdefault(str(pid).lower(), {})
+        pid_key = str(pid).lower()
+        scope = providers.setdefault(pid_key, {})
         for model in models.values():
-            if not isinstance(model, dict) or model.get("reasoning") is not True:
+            if not isinstance(model, dict):
+                continue
+            reasoning = model.get("reasoning")
+            if reasoning is not True and reasoning is not False:
                 continue
             found: set[str] = set()
-            for option in model.get("reasoning_options") or []:
-                if isinstance(option, dict) and option.get("type") == "effort":
-                    found |= _levels(option.get("values"))
-            if not found:
-                continue
-            frozen = frozenset(found)
+            has_toggle = False
+            options = model.get("reasoning_options")
+            if isinstance(options, list):
+                for option in options:
+                    if not isinstance(option, dict):
+                        continue
+                    if option.get("type") == "effort":
+                        found |= _levels(option.get("values"))
+                    elif option.get("type") == "toggle":
+                        has_toggle = True
             full = str(model.get("id") or "").lower()
             canonical = str(model.get("canonical_model_id") or "").lower()
             keys = {full, canonical, full.rsplit("/", 1)[-1],
                     canonical.rsplit("/", 1)[-1]}
-            for key in keys:
-                if key:
+            keys.discard("")
+            verified = (_verified_levels(pid_key, full) is not None
+                        or _verified_levels(pid_key, canonical) is not None)
+            if reasoning is True and found:
+                if has_toggle and verified:
+                    found.add("none")
+                frozen = frozenset(found)
+                for key in keys:
                     scope.setdefault(key, []).append(frozen)
                     groups.setdefault(key, []).append(frozen)
+            elif reasoning is True and verified:
+                # Toggle-only/no-effort listing for a verified model: the
+                # adapter maps Ember profiles itself, so record neither a
+                # positive listing nor an unsupported verdict.
+                continue
+            else:
+                unsupported_providers.setdefault(pid_key, set()).update(keys)
+                unsupported_models.update(keys)
+    combined_providers = {
+        pid: {key: _combined(items) for key, items in scope.items()}
+        for pid, scope in providers.items()
+    }
+    combined_models = {key: _combined(items) for key, items in groups.items()}
+    clean_providers = {
+        pid: sorted(keys - set(combined_providers.get(pid, {})))
+        for pid, keys in unsupported_providers.items()
+    }
     return {
-        "providers": {
-            pid: {key: _combined(items) for key, items in scope.items()}
-            for pid, scope in providers.items()
+        "providers": combined_providers,
+        "models": combined_models,
+        "unsupported": {
+            "providers": {pid: keys for pid, keys in clean_providers.items()
+                          if keys},
+            "models": sorted(unsupported_models - set(combined_models)),
         },
-        "models": {key: _combined(items) for key, items in groups.items()},
     }
 
 
+def _detail_has_entries(detail: Any) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    unsupported = detail.get("unsupported")
+    if not isinstance(unsupported, dict):
+        unsupported = {}
+    return bool(detail.get("models") or detail.get("providers")
+                or unsupported.get("models") or unsupported.get("providers"))
+
+
 def parse_catalog(data: Any) -> dict[str, list[str]]:
-    """Extract the global model -> exact effort levels map."""
+    """Extract the global model -> exact effort levels map.
+
+    Positive levels only: explicitly unsupported models are omitted here
+    and distinguished via the cache's ``unsupported`` section instead.
+    """
     return _detail(data)["models"]
 
 
 def load(config: Any) -> dict[str, Any]:
     data = _read(cache_path(config))
-    if isinstance(data.get("models"), dict):
+    # Older caches carry only "models"; accept any section our writer emits
+    # so a catalog of only explicit-unsupported models still loads.
+    if any(isinstance(data.get(key), dict)
+           for key in ("models", "providers", "unsupported")):
         return data
     return {}
 
 
-def _names(model_name: str) -> list[str]:
+def _name_candidates(model_name: str) -> tuple[list[str], bool]:
+    """(exact-first candidate names, is_free_alias) for a model id.
+
+    Order is exact id, then the un-free id, then the stable family with a
+    trailing version number stripped. Free aliases are often versioned
+    gateway wrappers, so callers treat the un-free/family tiers specially
+    (see ``levels_for``) -- but an exact free entry still wins outright.
+    """
     name = str(model_name or "").strip().lower()
     if not name:
-        return []
-    names = [name]
+        return [], False
     unfree = re.sub(r"(?::free|-free)$", "", name)
-    if unfree != name:
-        base = re.sub(r"-\d{3,4}$", "", unfree)
-        # Free aliases are often versioned gateway wrappers. Start from the
-        # stable family, then the versioned id, then the exact free id.
-        names = [base, unfree, name]
-    else:
-        base = re.sub(r"-\d{3,4}$", "", name)
-        if base != name:
-            names.append(base)
-    return list(dict.fromkeys(item for item in names if item))
+    is_free = unfree != name
+    family = re.sub(r"-\d{3,4}$", "", unfree if is_free else name)
+    candidates = list(dict.fromkeys(
+        item for item in (name, unfree, family) if item))
+    return candidates, is_free
 
 
-def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
-    """Exact levels for a route, or None when no catalog has been fetched yet.
+def _names(model_name: str) -> list[str]:
+    return _name_candidates(model_name)[0]
 
-    An empty set means the catalog is present but has no exact entry, so callers
-    must not substitute a provider-wide guess for that model.
+
+def _levels_for_route(config: Any, provider: str,
+                      model_name: str) -> set[str] | None:
+    """Exact levels for a route; see the module docstring for the contract.
+
+    Precedence, highest first:
+
+    1. exact model id, provider-scoped (queried provider id, then its
+       models.dev alias). A positive entry wins; an explicit unsupported
+       entry returns ``set()`` and blocks every lower tier.
+    2. verified offline levels for an exact route (bundled NIM models and
+       the direct DeepSeek models). These outrank global entries, so a
+       cross-provider global listing can never replace the verified
+       levels for the NIM/DeepSeek-direct route itself.
+    3. exact model id, global. An explicit unsupported entry returns
+       ``set()`` and blocks the fuzzy tiers below.
+    4. free-alias tiers: with no exact free entry, the un-free and family
+       ids are combined per scope (provider first, then global) so a
+       gateway wrapper only advertises levels common to its variants;
+       an explicit unsupported alias in that scope returns ``set()``.
+    5. family id (version suffix stripped), provider-scoped then global.
+    6. legacy bare-id suffix match over qualified global keys, only when
+       every matching key agrees.
+
+    A fetched catalog with no deciding entry returns ``set()``; with no
+    catalog at all (and no verified route) the result is ``None``.
     """
     data = load(config)
-    providers = data.get("providers") or {}
-    global_models = data.get("models") or {}
-    if not global_models:
+    providers = data.get("providers") if isinstance(
+        data.get("providers"), dict) else {}
+    global_models = data.get("models") if isinstance(
+        data.get("models"), dict) else {}
+    unsupported_providers, unsupported_models = _unsupported_maps(data)
+    unsupported_raw = data.get("unsupported")
+    catalog_present = bool(
+        global_models or providers
+        or (isinstance(unsupported_raw, dict)
+            and (unsupported_raw.get("models")
+                 or unsupported_raw.get("providers"))))
+    candidates, is_free = _name_candidates(model_name)
+    if not candidates:
+        return set() if catalog_present else None
+
+    raw_provider = str(provider or "").strip().lower()
+    pid_candidates = list(dict.fromkeys(
+        item for item in (raw_provider,
+                          PROVIDER_ALIASES.get(raw_provider, raw_provider))
+        if item))
+
+    def scoped_lookup(name: str) -> set[str] | None:
+        for pid in pid_candidates:
+            scoped = providers.get(pid)
+            if isinstance(scoped, dict):
+                result = _present_levels(scoped.get(name))
+                if result is not None:
+                    return result
+            if name in unsupported_providers.get(pid, set()):
+                return set()
         return None
-    names = _names(model_name)
-    if not names:
-        return set()
-    pid = PROVIDER_ALIASES.get(str(provider or "").lower(),
-                                str(provider or "").lower())
-    scoped = providers.get(pid) or {}
-    for name in names:
-        values = scoped.get(name)
-        if isinstance(values, list) and values:
-            return {str(item) for item in values}
-    for name in names:
-        values = global_models.get(name)
-        if isinstance(values, list) and values:
-            return {str(item) for item in values}
+
+    def global_lookup(name: str) -> set[str] | None:
+        result = _present_levels(global_models.get(name))
+        if result is not None:
+            return result
+        if name in unsupported_models:
+            return set()
+        return None
+
+    def lookup(name: str) -> set[str] | None:
+        """Provider-scoped then global entry for one name; None if absent."""
+        result = scoped_lookup(name)
+        if result is not None:
+            return result
+        return global_lookup(name)
+
+    exact = scoped_lookup(candidates[0])
+    if exact is not None:
+        return exact
+
+    verified = _verified_levels(raw_provider, candidates[0])
+    if verified is not None:
+        return verified
+
+    exact = global_lookup(candidates[0])
+    if exact is not None:
+        return exact
+
+    if is_free and len(candidates) > 1:
+        aliases = candidates[1:]
+        scopes: list[tuple[dict, set[str]]] = []
+        for pid in pid_candidates:
+            scoped = providers.get(pid)
+            if isinstance(scoped, dict):
+                scopes.append((scoped,
+                               unsupported_providers.get(pid, set())))
+        scopes.append((global_models, unsupported_models))
+        for mapping, unsupported in scopes:
+            entries: list[frozenset[str]] = []
+            found = False
+            for alias in aliases:
+                result = _present_levels(mapping.get(alias))
+                if result is not None:
+                    found = True
+                    if not result:
+                        return set()
+                    entries.append(frozenset(result))
+                elif alias in unsupported:
+                    return set()
+            if found and entries:
+                return set(_combined(entries))
+
+    for alias in candidates[1:]:
+        result = lookup(alias)
+        if result is not None:
+            return result
+
     # Older caches may contain only provider-qualified keys. Accept a bare
-    # lookup when every matching qualified key agrees.
-    bare = names[0].rsplit("/", 1)[-1]
+    # lookup when every matching qualified key agrees. The bare source is
+    # the family id for free aliases and the exact id otherwise, matching
+    # the historical candidate order for such caches.
+    primary = candidates[-1] if is_free else candidates[0]
+    bare = primary.rsplit("/", 1)[-1]
     matches = {
         frozenset(str(item) for item in values)
         for key, values in global_models.items()
-        if key.rsplit("/", 1)[-1] == bare and isinstance(values, list) and values
+        if isinstance(key, str) and key.rsplit("/", 1)[-1] == bare
+        and isinstance(values, list)
     }
-    return set(next(iter(matches))) if len(matches) == 1 else set()
+    if len(matches) == 1:
+        return set(next(iter(matches)))
+    return set() if catalog_present else None
+
+
+def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
+    """Exact levels for a route (see ``_levels_for_route`` for precedence).
+
+    The verified TokenRouter free route rejects ``none`` even when a
+    catalog advertises it, so that level is stripped for that exact
+    route regardless of which tier produced it.
+    """
+    result = _levels_for_route(config, provider, model_name)
+    if result and str(provider or "").strip().lower() == "tokenrouter":
+        name = str(model_name or "").strip().lower()
+        if name == _TOKENROUTER_FREE_MODEL or \
+                name.rsplit("/", 1)[-1] == _TOKENROUTER_FREE_MODEL.rsplit(
+                    "/", 1)[-1]:
+            result.discard("none")
+    return result
 
 
 def refresh(config: Any, timeout: float = 20.0) -> dict[str, Any]:
@@ -223,7 +519,7 @@ def refresh(config: Any, timeout: float = 20.0) -> dict[str, Any]:
     except ValueError:
         return cached
     detail = _detail(payload)
-    if not detail["models"]:
+    if not _detail_has_entries(detail):
         return cached
     fresh = {"at": time.time(), "etag": response.headers.get("etag", ""),
              **detail}
