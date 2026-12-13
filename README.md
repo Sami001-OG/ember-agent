@@ -129,6 +129,20 @@ Some terminals intercept shortcuts. Use `/sessions`, `/stash`, `/mini`, `/search
 
 Set `TEXTUAL_ANIMATIONS=none` before starting Ember to keep the welcome flame and running indicator still. Turn timestamps and speed measurements stay in local session records; Ember does not append them to your prompts.
 
+### Who controls reasoning?
+
+`/effort auto` is the default. Ember sends your request without classifying its difficulty or setting a reasoning level. The provider decides how to handle it. Some models still reason on every request, including a greeting.
+
+- `/effort adaptive` opts into Ember's local estimate based on the prompt and, when available, verified outcomes.
+- `/effort` lists available controls for the selected model. Choose a fixed level with, for example, `/effort high`. `/effort none` requests disabled reasoning where supported.
+- `/think hide` and `/think show` change what you see. Hiding reasoning does not reduce token use or change the effort setting.
+
+To set a startup preference, use `REASONING_EFFORT=auto`, `adaptive`, or a supported level in `.env`. Leave it blank for the default.
+
+On NVIDIA Lightning, Ember maps `low` and `medium` to thinking budgets of 512 and 2,048 tokens, respectively, up to half the request's output allowance. `high` enables thinking without a separate thinking budget. Ultra offers `none`, `medium` and `high`. `auto` sets neither a thinking toggle nor a budget.
+
+During tool use, supported adapters can return continuation data to the same model and endpoint. Ember keeps this data in memory. It does not reconstruct it from saved reasoning when you resume a session.
+
 ### Giving Ember context
 
 - Be specific about the behavior to change, what must stay intact, and the check that proves success. In chat try `Read lines 20–75 of src/parser.py and inspect tests/. Preserve the public API. Run the parser tests.`
