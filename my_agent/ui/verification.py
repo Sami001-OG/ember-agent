@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from rich.text import Text
+from textual import events
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -22,20 +23,27 @@ class VerificationScreen(ModalScreen[None]):
     #verification-shell {
         width: 88;
         max-width: 96%;
-        height: 86%;
-        max-height: 35;
+        height: auto;
         padding: 1 2;
         background: $surface;
         border: round $primary 45%;
     }
     #verification-title { height: 1; text-style: bold; color: $primary; }
-    #verification-body { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    #verification-body { height: auto; margin-top: 1; scrollbar-size-vertical: 1; }
+    VerificationScreen.compact #verification-shell { padding: 0 1; }
     #verification-hint { height: 1; color: $secondary-text; text-align: right; }
     """
 
     def __init__(self, result: dict) -> None:
         super().__init__()
         self.result = result or {}
+
+    def on_resize(self, event: events.Resize) -> None:
+        compact = event.size.height < 20
+        self.set_class(compact, "compact")
+        chrome = 5 if compact else 7
+        self.query_one("#verification-body").styles.max_height = max(
+            1, min(28, event.size.height - chrome - 2))
 
     def _verdict(self) -> tuple[str, str]:
         theme = self.app.current_theme

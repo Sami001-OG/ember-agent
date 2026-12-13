@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
@@ -30,7 +31,7 @@ class SelectionListView(VerticalScroll):
 
     def on_resize(self, event: events.Resize) -> None:
         for row in self.query(".selected"):
-            self.scroll_to_widget(row, animate=False)
+            self.scroll_to_widget(row, animate=False, immediate=True)
 
 
 class _ListScreen(ModalScreen[str]):
@@ -42,6 +43,20 @@ class _ListScreen(ModalScreen[str]):
 
     def _update_hint(self, width: int) -> None:
         raise NotImplementedError
+
+    def _fit_list(self, shell: str, count: int, *, searchable: bool) -> None:
+        # Budget for borders, title, hint, and (when present) a search field.
+        # Use the unfiltered count so the dialog stays still while typing.
+        compact = self.has_class("compact")
+        chrome = 4 if compact else 8
+        if searchable:
+            chrome += 1 if compact else 2
+        self.query_one(shell).styles.max_height = chrome + min(16, max(2, count))
+
+    @property
+    def _secondary(self) -> str:
+        theme = self.app.current_theme
+        return theme.variables.get("secondary-text", theme.foreground)
 
 
 class CommandPaletteScreen(_ListScreen):
@@ -62,7 +77,7 @@ class CommandPaletteScreen(_ListScreen):
         margin: 1 0;
         border-bottom: solid $panel;
     }
-    #palette-list { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    #palette-list { height: 1fr; margin: 1 0; scrollbar-size-vertical: 1; }
     CommandPaletteScreen.compact #palette { padding: 0 1; }
     CommandPaletteScreen.compact #palette-filter, CommandPaletteScreen.compact #palette-list {
         margin: 0;
@@ -73,12 +88,12 @@ class CommandPaletteScreen(_ListScreen):
     }
     .palette-row.selected {
         background: $panel;
-        color: $prompt-accent;
+        color: $primary;
         border-left: solid $primary;
         padding-left: 0;
         text-style: bold;
     }
-    #palette-hint { height: 1; color: $secondary-text; text-align: right; }
+    #palette-hint { height: 1; color: $text-muted; text-align: right; }
     """
 
     BINDINGS = [
@@ -120,7 +135,7 @@ class CommandPaletteScreen(_ListScreen):
         view.remove_children()
         if not self.rows:
             view.mount(Static("No matches. Try a shorter search.", markup=False))
-        secondary = self.app.current_theme.variables["secondary-text"]
+        secondary = self._secondary
         for index, (cmd, desc) in enumerate(self.rows):
             row = Static(_picker_label(cmd, desc, secondary), classes="palette-row", markup=False)
             if index == self.selected:
@@ -186,7 +201,7 @@ class PickerScreen(_ListScreen):
     }
     #picker-title { height: 1; color: $primary; text-style: bold; }
     #picker-filter { height: 1; margin: 1 0; border-bottom: solid $panel; }
-    #picker-list { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
+    #picker-list { height: 1fr; margin: 1 0; scrollbar-size-vertical: 1; }
     PickerScreen.compact #picker { padding: 0 1; }
     PickerScreen.compact #picker-filter, PickerScreen.compact #picker-list { margin: 0; }
     .picker-row {
@@ -195,12 +210,12 @@ class PickerScreen(_ListScreen):
     }
     .picker-row.selected {
         background: $panel;
-        color: $prompt-accent;
+        color: $primary;
         border-left: solid $primary;
         padding-left: 0;
         text-style: bold;
     }
-    #picker-hint { height: 1; color: $secondary-text; text-align: right; }
+    #picker-hint { height: 1; color: $text-muted; text-align: right; }
     """
 
     BINDINGS = [
@@ -234,6 +249,7 @@ class PickerScreen(_ListScreen):
             yield Static(id="picker-hint")
 
     def on_mount(self) -> None:
+        self._fit_width()
         field = self.query_one("#picker-filter", Input)
         field.value = self.initial_query
         self._filter(self.initial_query)
@@ -241,7 +257,18 @@ class PickerScreen(_ListScreen):
 
     def set_items(self, items: list[tuple[str, str]]) -> None:
         self.items = items
+        self._fit_width()
         self._filter(self.query_one("#picker-filter", Input).value)
+
+    def _fit_width(self) -> None:
+        # Include the row padding, divider, scrollbar and dialog frame.
+        width = max(54, cell_len(self.title_text) + 9, cell_len(self.empty_text) + 6)
+        for key, detail in self.items:
+            label = self.label_for(key) if self.label_for else key
+            width = max(width, cell_len(label) + (5 + cell_len(detail) if detail else 0) + 9)
+            if width >= 82:
+                break
+        self.query_one("#picker").styles.width = min(82, width)
 
     def _filter(self, query: str) -> None:
         self.rows = [(item_id, detail) for item_id, detail in self.items
@@ -252,7 +279,7 @@ class PickerScreen(_ListScreen):
         view = self.query_one("#picker-list", VerticalScroll)
         view.remove_children()
         widgets = []
-        secondary = self.app.current_theme.variables["secondary-text"]
+        secondary = self._secondary
         for index, (item_id, detail) in enumerate(self.rows):
             label = self.label_for(item_id) if self.label_for else item_id
             row = Static(_picker_label(label, detail, secondary), classes="picker-row", markup=False)
@@ -269,6 +296,7 @@ class PickerScreen(_ListScreen):
         self._update_hint(self.app.size.width)
 
     def _update_hint(self, width: int) -> None:
+        self._fit_list("#picker", len(self.items), searchable=True)
         hint = ("↑↓ · Enter · Esc" if width < 58
                 else "↑↓ select · Enter choose · Esc close")
         self.query_one("#picker-hint", Static).update(f"{len(self.rows)}  ·  {hint}")
@@ -361,8 +389,9 @@ class SessionDialogScreen(_ListScreen):
         width: 90; max-width: 96%; height: 84%; max-height: 22;
         background: $surface; border: round $primary 45%; padding: 1 2;
     }
-    #session-list { height: 1fr; scrollbar-size-vertical: 1; }
+    #session-list { height: 1fr; margin: 1 0; scrollbar-size-vertical: 1; }
     SessionDialogScreen.compact #session-shell { padding: 0 1; }
+    SessionDialogScreen.compact #session-list { margin: 0; }
     #session-title { height: 1; color: $primary; text-style: bold; }
     .session-row {
         height: 1; padding: 0 1; color: $foreground;
@@ -370,12 +399,12 @@ class SessionDialogScreen(_ListScreen):
     }
     .session-row.selected {
         background: $panel;
-        color: $prompt-accent;
+        color: $primary;
         border-left: solid $primary;
         padding-left: 0;
         text-style: bold;
     }
-    #session-hint { height: 1; color: $secondary-text; text-align: right; }
+    #session-hint { height: 1; color: $text-muted; text-align: right; }
     """
 
     BINDINGS = [
@@ -408,6 +437,7 @@ class SessionDialogScreen(_ListScreen):
         self._render_rows()
 
     def _update_hint(self, width: int) -> None:
+        self._fit_list("#session-shell", len(self.entries), searchable=False)
         self.query_one("#session-hint", Static).update(
             "Enter · N · R · D" if width < 50 else "Enter open · N new · R rename · D delete")
 
@@ -417,7 +447,7 @@ class SessionDialogScreen(_ListScreen):
         view = self.query_one("#session-list", VerticalScroll)
         view.remove_children()
         widgets = []
-        secondary = self.app.current_theme.variables["secondary-text"]
+        secondary = self._secondary
         for index, (sid, title, messages) in enumerate(self.entries):
             marker = "• " if sid == self.current else "  "
             label = _picker_label(marker + (title or sid), f"{sid} · {messages}", secondary)

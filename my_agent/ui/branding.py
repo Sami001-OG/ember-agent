@@ -58,8 +58,16 @@ _LETTERS = {
     "R": ("wwwww.", "ww..ww", "ww..ww", "wwwww.", "ww.ww.", "ww..ww", "ww...w"),
 }
 _WORDMARK = tuple(".".join(row) for row in zip(*(_LETTERS[c] for c in "EMBER")))
+_COMPACT_LETTERS = {
+    "E": ("www", "w..", "www", "w..", "www"),
+    "M": ("w...w", "ww.ww", "w.w.w", "w...w", "w...w"),
+    "B": ("www.", "w..w", "www.", "w..w", "www."),
+    "R": ("www.", "w..w", "www.", "w.w.", "w..w"),
+}
+_COMPACT_WORDMARK = tuple(".".join(row) for row in zip(*(_COMPACT_LETTERS[c] for c in "EMBER")))
 LANDING_HERO_WIDTH = len(_EMBER[0]) + 3 + len(_WORDMARK[0])
-LANDING_WIDTH = 64
+COMPACT_HERO_WIDTH = len(_SMALL_EMBER[0]) + 2 + len(_COMPACT_WORDMARK[0])
+LANDING_WIDTH = 80
 _EMBER_COLORS = {
     True: ("#8C62BD", "#BA8AEB", "#E493C9", "#FFB779", "#FFE6AD"),
     False: ("#715398", "#884AAC", "#A04880", "#AC4B27", "#803110"),
@@ -99,7 +107,7 @@ def _half_cells(top: str, bottom: str, palette: dict[str, str]) -> Text:
 
 
 def landing_hero(*, foreground: str, dark: bool, width: int, height: int) -> Text:
-    """An original terminal-native flame and lettering in three sizes."""
+    """Choose a pixel grid that fits both axes without stretching the glyphs."""
     palette = {**dict(zip("abcde", _EMBER_COLORS[dark])), "w": foreground}
     text = Text(no_wrap=True)
     if height < 14 or width < 16:
@@ -107,19 +115,23 @@ def landing_hero(*, foreground: str, dark: bool, width: int, height: int) -> Tex
         text.append("Ember", style=f"bold {foreground}")
         return text
 
-    wide = width >= LANDING_HERO_WIDTH and height >= 23
-    mark = _EMBER if wide else _SMALL_EMBER
-    if wide:
+    mark = _SMALL_EMBER
+    wordmark = ()
+    gap = "   "
+    if width >= LANDING_HERO_WIDTH and height >= 23:
+        mark = _EMBER
         empty = "." * len(_WORDMARK[0])
         wordmark = (empty,) * 2 + _WORDMARK + (empty,) * 3
+    elif width >= COMPACT_HERO_WIDTH and height >= 18:
+        gap = "  "
+        wordmark = _COMPACT_WORDMARK + ("." * len(_COMPACT_WORDMARK[0]),)
     for row in range(0, len(mark), 2):
         if row:
             text.append("\n")
         text.append_text(_half_cells(mark[row], mark[row + 1], palette))
-        if wide:
-            text.append("   ")
+        text.append(gap)
+        if wordmark:
             text.append_text(_half_cells(wordmark[row], wordmark[row + 1], palette))
         else:
-            text.append("   ")
             text.append("Ember" if row == 2 else " " * 5, style=f"bold {foreground}")
     return text
