@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,8 +53,14 @@ class RequiredSandboxTests(unittest.TestCase):
         binary.write_text("fixture", encoding="utf-8")
         caps = Capabilities(str(binary), "", "", "bwrap")
         parent = {"mnt": "mnt:[1]", "pid": "pid:[2]", "net": "net:[3]"}
-        with (patch("my_agent.sandbox.os.readlink",
-                    side_effect=lambda path: parent[path.rsplit("/", 1)[-1]]),
+        real_readlink = os.readlink
+
+        def readlink(path, *args, **kwargs):
+            if str(path).startswith("/proc/self/ns/"):
+                return parent[str(path).rsplit("/", 1)[-1]]
+            return real_readlink(path, *args, **kwargs)
+
+        with (patch("my_agent.sandbox.os.readlink", side_effect=readlink),
               patch("my_agent.sandbox.subprocess.run",
                     return_value=SimpleNamespace(returncode=0, stdout="mnt:[4]\npid:[5]\nnet:[3]\n")
                     ) as probe):

@@ -41,9 +41,20 @@ ARG_PROMPTS = {
 }
 
 def cmd_help(app, value):
-        registry = getattr(app, "commands", COMMAND_REGISTRY)
-        app._add_table(["command", "description"],
-                       registry.help_rows(), "commands")
+    query = value.strip().lower().lstrip("/")
+    if query == "keys":
+        rows = [("Enter", "Send"), ("Ctrl+J", "New line")]
+        rows.extend((binding.key.title(), binding.description)
+                    for binding in app.BINDINGS if binding.description)
+        app._add_table(["key", "action"], rows, "keyboard shortcuts")
+        return
+    registry = getattr(app, "commands", COMMAND_REGISTRY)
+    rows = [(usage, text) for usage, text in registry.help_rows()
+            if query in f"{usage} {text}".lower()]
+    if not rows:
+        app._notice("No matches · /help lists commands · /help keys shows shortcuts", DIM)
+        return
+    app._add_table(["command", "description"], rows, "commands")
 
 def cmd_status(app, value):
         mode, _ = app._mode()
@@ -141,7 +152,7 @@ def cmd_models(app, value):
         rows = []
         for choice in choices:
             spec = specs.get(choice.provider)
-            ready = bool(spec and catalog.is_connected(spec))
+            ready = choice.key_set or bool(spec and catalog.is_connected(spec))
             rows.append((
                 choice.provider,
                 choice.name,
@@ -205,6 +216,8 @@ def cmd_connect(app, value):
         app.push_screen(PickerScreen("connect provider", items), chosen)
 
 def cmd_disconnect(app, value):
+        from ..model_defaults import DEFAULT_MODEL
+
         provider = str(value or "").strip()
         if not provider:
             app._notice("usage: /disconnect <provider>", DIM)
@@ -213,7 +226,17 @@ def cmd_disconnect(app, value):
                      if item.id == provider or item.name.lower() == provider.lower()),
                     None)
         target = spec.id if spec else provider
+        if app._busy:
+            app._notice("wait for the current turn to finish", WARNING)
+            return
         if AuthStore().remove(target):
+            app.config.fallback_models = [route for route in app.config.fallback_models
+                                          if route.partition("/")[0] != target]
+            app.agent.fallback_models = list(app.config.fallback_models)
+            if target in {app._provider_id(), app.agent._active_model.partition("/")[0]}:
+                # Replace the live client as well as dropping its persisted credentials.
+                selected = app.config.model if target != app._provider_id() else DEFAULT_MODEL
+                app._apply_model(selected)
             app._notice(f"disconnected {target}", SUCCESS)
         else:
             app._notice(f"no stored key for {target}", WARNING)
@@ -642,11 +665,12 @@ def cmd_usage(app, value):
                 unknown = True
             else:
                 total += breakdown["total"]
+            known_cache = ("cached_tokens" in usage and not usage.get("_cache_unknown_calls"))
             rows.append((
                 model,
                 breakdown["prompt_tokens"],
-                breakdown["cached_tokens"],
-                breakdown["uncached_tokens"],
+                breakdown["cached_tokens"] if known_cache else "—",
+                breakdown["uncached_tokens"] if known_cache else "—",
                 breakdown["completion_tokens"],
                 format_cost(breakdown["total"]), breakdown["source"],
             ))

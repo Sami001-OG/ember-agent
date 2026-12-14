@@ -590,6 +590,45 @@ class GapTests(unittest.TestCase):
         self.assertNotIn("alpha", missing)
         self.assertIn("beta", Agent.missing_spec_functions("hello", self.root))
 
+    def test_config_effort_modes_normalize(self) -> None:
+        provider = self.config()
+        self.assertEqual((provider.reasoning_effort,
+                          provider.reasoning_effort_auto,
+                          provider.reasoning_effort_adaptive),
+                         ("", True, False))
+        explicit = self.config(reasoning_effort="AUTO", reasoning_effort_auto=False)
+        self.assertTrue(explicit.reasoning_effort_auto)
+        self.assertEqual(explicit.reasoning_effort, "")
+        self.assertEqual(explicit.effort_mode, "auto")
+        adaptive = self.config(reasoning_effort="adaptive")
+        self.assertEqual((adaptive.reasoning_effort,
+                          adaptive.reasoning_effort_auto,
+                          adaptive.reasoning_effort_adaptive),
+                         ("", True, True))
+        # A named level is a manual override with or without the legacy flag.
+        for overrides in ({"reasoning_effort": "high"},
+                          {"reasoning_effort": "HIGH"},
+                          {"reasoning_effort": "high",
+                           "reasoning_effort_auto": True},
+                          {"reasoning_effort": "high",
+                           "reasoning_effort_auto": False}):
+            manual = self.config(**overrides)
+            self.assertEqual((manual.reasoning_effort,
+                              manual.reasoning_effort_auto,
+                              manual.reasoning_effort_adaptive),
+                             ("high", False, False))
+        # An adaptive config carrying its classified level survives a copy
+        # (fallback routing uses replace()/for_model()) without flipping
+        # to manual.
+        selected = adaptive.for_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
+        selected.reasoning_effort = "low"
+        copied = selected.for_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
+        self.assertEqual(copied.effort_mode, "adaptive")
+        self.assertEqual((copied.reasoning_effort,
+                          copied.reasoning_effort_auto,
+                          copied.reasoning_effort_adaptive),
+                         ("low", True, True))
+
     def test_tokenrouter_provider_and_effort(self) -> None:
         from my_agent.llm import LLM, sanitize_effort
 
@@ -624,10 +663,10 @@ class GapTests(unittest.TestCase):
         self.assertEqual(sanitize_effort("medium", *route), "high")
         self.assertEqual(sanitize_effort("xhigh", *route), "max")
         self.assertEqual(sanitize_effort("max", *route), "max")
-        # An unlisted model on the same provider must not inherit another
-        # model's exact levels.
-        self.assertEqual(effort_support("zenmux-ai", "z-ai/other"),
-                         {"low", "medium", "high"})
+        # An unlisted model on an unrecognized provider must not invent
+        # levels, nor inherit another model's exact levels.
+        self.assertEqual(effort_support("zenmux-ai", "z-ai/other"), set())
+        self.assertEqual(sanitize_effort("high", "zenmux-ai", "z-ai/other"), "")
         for requested, sent in (("medium", "high"), ("max", "max")):
             cfg = self.config(
                 model=f"{route[0]}/{route[1]}", reasoning_effort=requested,
@@ -639,23 +678,64 @@ class GapTests(unittest.TestCase):
                 llm.close()
             self.assertEqual(payload["reasoning_effort"], sent)
 
-    def test_effort_reselects_each_turn(self) -> None:
+    def test_adaptive_effort_reselects_each_turn(self) -> None:
         from my_agent.graph import Agent
         from my_agent.llm import ChatResponse
         from tests.test_agent_flow import FakeLLM
 
-        cfg = self.config()
+        cfg = self.config(reasoning_effort="adaptive")
+        self.assertTrue(cfg.reasoning_effort_auto)
+        self.assertTrue(cfg.reasoning_effort_adaptive)
+        self.assertEqual(cfg.reasoning_effort, "")
         agent = Agent(cfg)
         agent.llm = FakeLLM([ChatResponse("a", [], {}), ChatResponse("b", [], {})])
         agent.run("What time is it?")
         first = cfg.reasoning_effort
         agent.run("Implement a parser, refactor callers and fix the tests")
-        self.assertEqual(first, "low")
+        # NIM Lightning advertises none/low/medium/high, so the trivial
+        # prompt classifies to a supported "none", not an invented level.
+        self.assertEqual(first, "none")
         self.assertEqual(cfg.reasoning_effort, "high")
+        self.assertTrue(cfg.reasoning_effort_adaptive)
+
+    def test_provider_auto_is_default_without_local_effort(self) -> None:
+        from my_agent import calibration
+        from my_agent.graph import Agent
+        from my_agent.llm import ChatResponse
+        from tests.test_agent_flow import FakeLLM
+
+        cfg = self.config()
+        self.assertEqual(cfg.reasoning_effort, "")
+        self.assertTrue(cfg.reasoning_effort_auto)
+        self.assertFalse(cfg.reasoning_effort_adaptive)
+        agent = Agent(cfg)
+        agent.llm = FakeLLM([ChatResponse("a", [], {}), ChatResponse("b", [], {})])
+        agent.run("What time is it?")
+        self.assertEqual(cfg.reasoning_effort, "")
+        agent.run("Implement a parser, refactor callers and fix the tests")
+        # Provider-managed: no heuristic level is selected locally, and no
+        # calibration evidence is fabricated (e.g. a fake "medium") for a
+        # level the provider chose itself.
+        self.assertEqual(cfg.reasoning_effort, "")
+        self.assertEqual(calibration.load(calibration.store_path(cfg)), {})
+
+    def test_adaptive_run_records_calibration(self) -> None:
+        from my_agent import calibration
+        from my_agent.graph import Agent
+        from my_agent.llm import ChatResponse
+        from tests.test_agent_flow import FakeLLM
+
+        cfg = self.config(reasoning_effort="adaptive")
+        agent = Agent(cfg)
+        agent.llm = FakeLLM([ChatResponse("a", [], {})])
+        agent.run("What time is it?")
+        self.assertEqual(cfg.reasoning_effort, "none")
+        data = calibration.load(calibration.store_path(cfg))
+        self.assertEqual(data["qa:small"]["none"]["runs"], 1)
 
     def test_effort_slash_command(self) -> None:
         from my_agent.tui import AgentApp
-        from my_agent.ui.commands_extra import cmd_effort
+        from my_agent.ui.commands_extra import cmd_effort, cmd_think
 
         async def scenario() -> None:
             app = AgentApp(self.config())
@@ -664,21 +744,53 @@ class GapTests(unittest.TestCase):
                 cmd_effort(app, "high")
                 self.assertEqual(app.config.reasoning_effort, "high")
                 self.assertFalse(app.config.reasoning_effort_auto)
+                self.assertFalse(app.config.reasoning_effort_adaptive)
                 cmd_effort(app, "auto")
                 self.assertEqual(app.config.reasoning_effort, "")
                 self.assertTrue(app.config.reasoning_effort_auto)
+                self.assertFalse(app.config.reasoning_effort_adaptive)
+                cmd_effort(app, "adaptive")
+                self.assertEqual(app.config.reasoning_effort, "")
+                self.assertTrue(app.config.reasoning_effort_auto)
+                self.assertTrue(app.config.reasoning_effort_adaptive)
                 cmd_effort(app, "bogus")
                 self.assertTrue(app.config.reasoning_effort_auto)
+                self.assertTrue(app.config.reasoning_effort_adaptive)
+                # /think is visibility only: a level must not change effort.
+                cmd_think(app, "high")
+                self.assertTrue(app.config.reasoning_effort_auto)
+                self.assertTrue(app.config.reasoning_effort_adaptive)
+                cmd_think(app, "hide")
+                self.assertFalse(app._show_thinking)
+                self.assertTrue(app.config.reasoning_effort_adaptive)
+                cmd_think(app, "show")
+                self.assertTrue(app._show_thinking)
 
         asyncio.run(scenario())
 
     def test_dynamic_reasoning_effort(self) -> None:
         from my_agent.llm import LLM
 
-        cfg = self.config(model="nim/nvidia/nemotron-3.5-lightning-30b-a3b",
-                          reasoning_effort="low")
-        llm = LLM(cfg)
-        self.assertEqual(llm._payload([], [], False)["reasoning_effort"], "low")
+        # NIM Lightning has no reasoning_effort scale: the llm layer maps
+        # levels onto its thinking toggle/budget instead.
+        lightning = "nim/nvidia/nemotron-3.5-lightning-30b-a3b"
+        for level, kwargs in (
+                ("none", {"enable_thinking": False}),
+                ("low", {"enable_thinking": True,
+                         "thinking_token_budget": 512}),
+                ("medium", {"enable_thinking": True,
+                            "thinking_token_budget": 2048}),
+                ("high", {"enable_thinking": True})):
+            cfg = self.config(model=lightning, reasoning_effort=level)
+            llm = LLM(cfg)
+            try:
+                payload = llm._payload([], [], False)
+            finally:
+                llm.close()
+            self.assertEqual(payload.get("chat_template_kwargs"), kwargs, level)
+            self.assertNotIn("reasoning_effort", payload, level)
+
+        cfg = self.config(model=lightning, reasoning_effort="low")
         cfg.model = "openrouter/nvidia/nemotron-3.5-lightning"
         cfg.reasoning_effort = "high"
         payload = LLM(cfg)._payload([], [], False)
@@ -686,18 +798,26 @@ class GapTests(unittest.TestCase):
 
         from my_agent.graph import Agent
 
+        # Provider-managed default: the local heuristic does not classify.
         fresh = self.config()
-        self.assertEqual(Agent.choose_effort("What time is it?", fresh), "low")
-        self.assertEqual(Agent.choose_effort("Explain quantum entanglement.", fresh),
-                         "low")
+        self.assertEqual(Agent.choose_effort("What time is it?", fresh), "")
+        # Adaptive opt-in classifies, always within the supported levels
+        # for the route (Lightning: none/low/medium/high).
+        adaptive = self.config(reasoning_effort="adaptive")
+        self.assertEqual(Agent.choose_effort("What time is it?", adaptive),
+                         "none")
+        self.assertEqual(Agent.choose_effort(
+            "Explain quantum entanglement.", adaptive), "low")
+        self.assertEqual(Agent.choose_effort(
+            "Implement a new parser, then refactor callers and fix tests",
+            adaptive), "high")
         self.assertEqual(Agent.escalate_effort("none", "nim"), "low")
         self.assertEqual(Agent.escalate_effort("high", "openai"), "high")
+        # An explicit empty supported set means no level may be invented.
+        self.assertEqual(Agent.escalate_effort("low", "nim", "x", set()), "")
         from my_agent.llm import sanitize_effort
         self.assertEqual(sanitize_effort("none", "openai"), "low")
         self.assertEqual(sanitize_effort("bogus", "nim"), "medium")
-        self.assertEqual(Agent.choose_effort(
-            "Implement a new parser, then refactor callers and fix tests", fresh),
-            "high")
         self.assertEqual(Agent.choose_effort("Summarize this",
             cfg.__class__(workdir=cfg.workdir, session_dir=cfg.session_dir,
                           memory_file=cfg.memory_file,
@@ -711,7 +831,7 @@ class GapTests(unittest.TestCase):
         agent = Agent(auto_cfg)
         agent.llm = FakeLLM([ChatResponse("ok", [], {})])
         agent.run("What time is it?")
-        self.assertEqual(auto_cfg.reasoning_effort, "low")
+        self.assertEqual(auto_cfg.reasoning_effort, "")
 
     def test_anthropic_usage_and_message_conversion(self) -> None:
         from my_agent.llm import LLM
@@ -2417,8 +2537,10 @@ def add(dup):
         self.assertIn("▀", hero.plain)
         medium = landing_hero(width=34, height=24, **palette).plain.splitlines()
         self.assertEqual(len(medium), 3)
-        self.assertTrue(medium[1].endswith("Ember"))
-        self.assertEqual({cell_len(row) for row in medium}, {15})
+        self.assertEqual({cell_len(row) for row in medium}, {32})
+        compact = landing_hero(width=31, height=24, **palette).plain.splitlines()
+        self.assertTrue(compact[1].endswith("Ember"))
+        self.assertEqual({cell_len(row) for row in compact}, {15})
         self.assertEqual(landing_hero(width=52, height=13, **palette).plain, "◆ Ember")
         self.assertEqual(landing_hero(width=15, height=24, **palette).plain, "◆ Ember")
 
