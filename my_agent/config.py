@@ -68,6 +68,8 @@ class Config:
     # Opt-in local heuristic: REASONING_EFFORT=adaptive. The default
     # (auto with no level) is provider-managed and sends no local effort.
     reasoning_effort_adaptive: bool = False
+    persist_continuations: bool = field(default_factory=lambda: os.getenv(
+        "PERSIST_CONTINUATIONS", "1").strip().lower() not in {"0", "false", "no", "off"})
     personality: str = os.getenv("PERSONALITY", "")
     # Let the model name a new session from its first request. The supported
     # entrypoints enable this through load_config; direct Config construction
@@ -263,6 +265,13 @@ class Config:
     ])
     mcp_config: Path = _path("MCP_CONFIG", PROJECT_ROOT / "mcp.json").resolve()
 
+    @property
+    def effort_mode(self) -> str:
+        """User-selected mode, independent of the level chosen for one adaptive turn."""
+        if self.reasoning_effort_auto:
+            return "adaptive" if self.reasoning_effort_adaptive else "auto"
+        return self.reasoning_effort or "auto"
+
     def __post_init__(self) -> None:
         # Normalize the three reasoning-effort modes. The string value is the
         # most specific signal (it arrives from REASONING_EFFORT), so it wins
@@ -276,10 +285,10 @@ class Config:
         # classifier (effort="low", auto=True, adaptive=True) is preserved
         # verbatim so replace()/for_model() copies do not flip modes.
         effort = str(self.reasoning_effort or "").strip().lower()
-        if effort == "adaptive":
+        if effort in {"auto", "adaptive"}:
             self.reasoning_effort = ""
             self.reasoning_effort_auto = True
-            self.reasoning_effort_adaptive = True
+            self.reasoning_effort_adaptive = effort == "adaptive"
         elif getattr(self, "reasoning_effort_adaptive", False):
             # Adaptive is only valid together with auto.
             self.reasoning_effort_auto = True

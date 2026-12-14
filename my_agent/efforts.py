@@ -481,11 +481,15 @@ def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
     route regardless of which tier produced it.
     """
     result = _levels_for_route(config, provider, model_name)
-    if result and str(provider or "").strip().lower() == "tokenrouter":
+    if str(provider or "").strip().lower() == "tokenrouter":
         name = str(model_name or "").strip().lower()
         if name == _TOKENROUTER_FREE_MODEL or \
                 name.rsplit("/", 1)[-1] == _TOKENROUTER_FREE_MODEL.rsplit(
                     "/", 1)[-1]:
+            # Fresh sessions may have no catalog yet. Do not fall through
+            # to provider-wide levels that this particular route rejects.
+            if result is None:
+                return {"low", "high", "max"}
             result.discard("none")
     return result
 

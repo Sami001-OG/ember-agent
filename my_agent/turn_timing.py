@@ -25,11 +25,19 @@ class TurnTiming:
     _has_prompt: bool = False
     _prompt_complete: bool = True
     _cache_complete: bool = True
+    _reasoning: int | None = 0
 
     def observe_usage(self, usage: dict[str, Any], *, incomplete: bool = False) -> None:
         prompt = usage.get("prompt_tokens")
         completion = usage.get("completion_tokens")
         cached = usage.get("cached_tokens")
+        # Reasoning is a subset of completion, not another billable total.
+        reasoning = usage.get("reasoning_tokens")
+        if (incomplete or type(reasoning) is not int or type(completion) is not int
+                or not 0 <= reasoning <= completion <= 2**63 - 1):
+            self._reasoning = None
+        elif self._reasoning is not None:
+            self._reasoning += reasoning
         if incomplete or type(prompt) is not int or not 0 <= prompt <= 2**63 - 1:
             self._prompt_complete = False
         else:
@@ -59,6 +67,7 @@ class TurnTiming:
             "duration": duration,
             "tokens_per_second": rate if rate is not None and math.isfinite(rate) else None,
             "prompt_tokens": prompt,
+            "reasoning_tokens": self._reasoning if self._has_usage and self._usage_complete else None,
             "cached_tokens": cached,
             "cache_hit_rate": round(100.0 * cached / prompt, 1)
             if prompt and cached is not None else None,

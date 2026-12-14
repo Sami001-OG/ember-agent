@@ -1,10 +1,10 @@
-"""Transient provider reasoning-continuation state.
+"""Provider reasoning-continuation state.
 
-Records are held only in memory on the owning ``LLM`` instance.  They are
-keyed by endpoint scope, the assistant message's effective ``ui_turn`` and a
+Records on the owning ``LLM`` instance can be restored from the authenticated
+session sidecar. Their keys include endpoint scope, the effective ``ui_turn`` and a
 fingerprint of that message's content/tool calls, so a record can only be
-replayed onto the exact assistant message it came from.  Nothing here is
-persisted, logged or returned through the session ``reasoning`` field.
+replayed onto the exact assistant message it came from. The display-only
+``reasoning`` field is never used to reconstruct protocol state.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def assistant_fingerprint(content: Any, tool_calls: Iterable[Any] | None) -> str
         call_id, name, arguments = _call_parts(call)
         parts.append(json.dumps([call_id, name, arguments],
                                 ensure_ascii=False, separators=(",", ":")))
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical(parts).encode("utf-8")).hexdigest()
 
 
 def merge_fragment_into(target: dict[str, Any], fragment: dict[str, Any]) -> None:
@@ -205,9 +205,3 @@ class ContinuationRecord:
     reasoning_content: str = ""
     thought_signatures: dict[str, dict[str, Any]] = field(default_factory=dict)
     tool_call_ids: tuple[str, ...] = ()
-
-    def matches(self, scope: tuple[str, str, str, str], fingerprint: str,
-                effective_turn: str | None) -> bool:
-        return (self.scope == scope and self.fingerprint == fingerprint
-                and (self.turn_id is None or effective_turn is None
-                     or self.turn_id == effective_turn))

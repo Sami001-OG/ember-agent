@@ -134,6 +134,7 @@ Set `TEXTUAL_ANIMATIONS=none` before starting Ember to keep the welcome flame an
 `/effort auto` is the default. Ember sends your request without classifying its difficulty or setting a reasoning level. The provider decides how to handle it. Some models still reason on every request, including a greeting.
 
 - `/effort adaptive` opts into Ember's local estimate based on the prompt and, when available, verified outcomes.
+- `/effort usage` compares reported reasoning tokens by model and mode across the last 24 turns in this session. Compare similar tasks. A missing or incomplete count is unknown, not zero. If `auto` is using more than you want, try `adaptive` or a lower supported level.
 - `/effort` lists available controls for the selected model. Choose a fixed level with, for example, `/effort high`. `/effort none` requests disabled reasoning where supported.
 - `/think hide` and `/think show` change what you see. Hiding reasoning does not reduce token use or change the effort setting.
 
@@ -141,7 +142,7 @@ To set a startup preference, use `REASONING_EFFORT=auto`, `adaptive`, or a suppo
 
 On NVIDIA Lightning, Ember maps `low` and `medium` to thinking budgets of 512 and 2,048 tokens, respectively, up to half the request's output allowance. `high` enables thinking without a separate thinking budget. Ultra offers `none`, `medium` and `high`. `auto` sets neither a thinking toggle nor a budget.
 
-During tool use, supported adapters can return continuation data to the same model and endpoint. Ember keeps this data in memory. It does not reconstruct it from saved reasoning when you resume a session.
+When you resume a session, Ember can restore the provider data needed to continue tool use. It saves this data separately under `.sessions/` and matches it to the original model, endpoint, turn and assistant message. Changing API keys invalidates earlier records. Ember never builds continuation data from the visible transcript. Set `PERSIST_CONTINUATIONS=0` for memory-only operation.
 
 ### Giving Ember context
 

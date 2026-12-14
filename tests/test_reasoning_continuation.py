@@ -2,7 +2,7 @@
 
 Opaque provider data (Anthropic signatures, OpenRouter reasoning_details,
 Gemini thought signatures, DeepSeek reasoning_content) must be replayed only
-from LLM-local memory onto the exact assistant message it came from, within
+from authenticated or in-memory state onto the exact assistant message, within
 the documented scope.  No live providers are contacted.
 """
 
@@ -20,6 +20,7 @@ import httpx
 from my_agent.config import Config
 from my_agent.llm import LLM, effort_support
 from my_agent.model_defaults import NIM_LIGHTNING, NIM_ULTRA
+from my_agent.session import Session
 
 TOOLS = [{"type": "function", "function": {
     "name": "read_file", "description": "Read a file",
@@ -82,6 +83,36 @@ class ContinuationTests(unittest.TestCase):
         llm.client.close()
         llm.client = httpx.Client(transport=httpx.MockTransport(send))
         return llm, requests
+
+    def streamed_tool_restart(self, model, body):
+        """Resume after the tool completed but before delivery of its result."""
+        session = Session.new(self.root)
+        session.append(USER)
+        source, _ = self.make_llm(model, [httpx.Response(200, content=body)],
+                                  stream=True, persist_continuations=True)
+        source.restore_continuations(session)
+        source.ask(session.messages, TOOLS, on_delta=lambda _: None)
+        session.append(assistant("", [("t1", "read_file", '{"path":"x.txt"}')]))
+        source.save_continuations(session)
+        source.close()
+        session.append({"role": "tool", "tool_call_id": "t1", "content": "c"})
+        session = Session.load(self.root, session.id)
+        session.append({"role": "user", "content": "continue", "ui_turn": "turn-2"})
+        final = ({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}
+                 if model.startswith("anthropic/") else
+                 {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+        resumed, requests = self.make_llm(model, [httpx.Response(200, json=final)],
+                                          persist_continuations=True)
+        resumed.restore_continuations(session)
+        resumed.ask(session.messages, TOOLS)
+        session.append({"role": "assistant", "content": "done", "ui_turn": "turn-2"})
+        session.append({"role": "user", "content": "new goal", "ui_turn": "turn-3"})
+        fresh, later = self.make_llm(model, [httpx.Response(200, json=final)],
+                                     persist_continuations=True)
+        fresh.restore_continuations(session)
+        fresh.ask(session.messages, TOOLS)
+        self.assertFalse(fresh._continuations)
+        return requests[0]["messages"][1]
 
     # ------------------------------------------------------------- effort #
     def test_provider_controlled_auto_omits_all_transports(self) -> None:
@@ -281,6 +312,8 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(blocks[0], {"type": "thinking", "thinking": "plan",
                                      "signature": "sig-9"})
         self.assertEqual(blocks[1], {"type": "redacted_thinking", "data": "red-1"})
+        self.assertEqual(self.streamed_tool_restart("anthropic/claude-test", body)["content"],
+                         blocks)
 
     def test_anthropic_unsigned_thinking_is_not_replayed(self) -> None:
         first = httpx.Response(200, json={
@@ -449,6 +482,8 @@ class ContinuationTests(unittest.TestCase):
             {"type": "reasoning.text", "text": "ab", "index": 0},
             {"type": "reasoning.encrypted", "data": "blob-2", "index": 1},
         ])
+        self.assertEqual(self.streamed_tool_restart("openrouter/test-model", body)["reasoning_details"],
+                         requests[1]["messages"][1]["reasoning_details"])
 
     # ------------------------------------------------------------ deepseek #
     def test_deepseek_reasoning_content_across_turns_and_no_tools_omits(self) -> None:
@@ -577,6 +612,8 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(
             requests[1]["messages"][1]["tool_calls"][0]["extra_content"],
             {"google": {"thought_signature": "sig"}})
+        self.assertEqual(self.streamed_tool_restart("gemini/gemini-test", body),
+                         requests[1]["messages"][1])
 
         # The same opaque field from a non-Gemini provider is never replayed.
         plain, plain_requests = self.make_llm(
