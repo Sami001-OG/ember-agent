@@ -203,6 +203,7 @@ def registry_for(config: Any) -> SkillRegistry:
 
     roots = list(config.skills_dirs) + [
         config.workdir / "skills",
+        Path(__file__).resolve().parent / "assets" / "skills",
         Path(__file__).resolve().parent.parent / "skills",
     ]
     return SkillRegistry(roots, user_root=config.workdir / "skills")

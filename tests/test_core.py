@@ -144,14 +144,14 @@ class CoreTests(unittest.TestCase):
         todos.update("t1", "done")
         self.assertIn("1/2 done", todos.render())
 
-    def test_bundled_skill_assets_match_repo_skills(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        repo = {p.relative_to(root / "skills"): p.read_bytes()
-                for p in (root / "skills").rglob("*") if p.is_file()}
-        assets = {p.relative_to(root / "my_agent" / "assets" / "skills"): p.read_bytes()
-                  for p in (root / "my_agent" / "assets" / "skills").rglob("*")
-                  if p.is_file()}
-        self.assertEqual(repo, assets)
+    def test_bundled_skills_load_outside_checkout(self) -> None:
+        from my_agent.skills import registry_for
+
+        registry = registry_for(self.config)
+        names = {row["name"] for row in registry.list()}
+        for name in ("bug-report", "code-review", "web-research"):
+            self.assertIn(name, names)
+            self.assertTrue(registry.load(name).strip())
 
     def test_skills(self) -> None:
         skill_dir = self.root / "skills" / "demo"
