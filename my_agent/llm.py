@@ -995,8 +995,8 @@ class LLM:
 
     def restore_continuations(self, session) -> None:
         """Bind to this chat before sending history, including after a tab or model switch."""
-        if self.api_mode != "anthropic" and self.provider not in {
-                "deepseek", "openrouter", "gemini", "google"}:
+        if (getattr(self, "api_mode", None) != "anthropic"
+                and getattr(self, "provider", None) not in {"deepseek", "openrouter", "gemini", "google"}):
             return
         binding = self._session_binding(session)
         changed = getattr(self, "_continuation_binding", None) != binding
