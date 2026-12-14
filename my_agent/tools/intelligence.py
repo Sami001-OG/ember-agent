@@ -89,8 +89,11 @@ def delegate_task(ctx: ToolContext, goal: str, model: str = "",
             allowed = {"core", "web"}
         allowed.discard("intel")  # no recursive delegation
         allowed.discard("mcp")
-        sub_config = ctx.config.overridden(
-            model=model or None,
+        base = ctx.config
+        if model:
+            from ..models import ModelCatalog
+            base = ModelCatalog(base).configured(model)
+        sub_config = base.overridden(
             toolsets=allowed,
             max_steps=10,
         )

@@ -65,6 +65,11 @@ class Config:
     reasoning_effort: str = os.getenv("REASONING_EFFORT", "")
     reasoning_effort_auto: bool = os.getenv(
         "REASONING_EFFORT_AUTO", "1") not in {"0", "false", "no"}
+    # Opt-in local heuristic: REASONING_EFFORT=adaptive. The default
+    # (auto with no level) is provider-managed and sends no local effort.
+    reasoning_effort_adaptive: bool = False
+    persist_continuations: bool = field(default_factory=lambda: os.getenv(
+        "PERSIST_CONTINUATIONS", "1").strip().lower() not in {"0", "false", "no", "off"})
     personality: str = os.getenv("PERSONALITY", "")
     # Let the model name a new session from its first request. The supported
     # entrypoints enable this through load_config; direct Config construction
@@ -103,9 +108,15 @@ class Config:
     anthropic_cache_ttl: str = field(
         default_factory=lambda: os.getenv("ANTHROPIC_CACHE_TTL", "5m").lower())
     trace_request_cache: bool = os.getenv("TRACE_REQUEST_CACHE", "0") == "1"
-    # Default on for the exact tested TokenRouter route; opt out with 0.
+    stable_system_prefix: bool = field(
+        default_factory=lambda: os.getenv("STABLE_SYSTEM_PREFIX", "1") == "1")
+    stable_policy_prefix: bool = field(
+        default_factory=lambda: os.getenv("STABLE_POLICY_PREFIX", "1") == "1")
+    anthropic_cache_history: bool = field(
+        default_factory=lambda: os.getenv("ANTHROPIC_CACHE_HISTORY", "0") == "1")
+    # Legacy route-specific switches remain valid for existing installations.
     tokenrouter_final_tool_cache: bool = os.getenv("TOKENROUTER_FINAL_TOOL_CACHE", "1") == "1"
-    # auto: keep tools on the tested TokenRouter route only.
+    # auto: retain schemas only on endpoints with known tool-disable support.
     # always: keep tools with tool_choice=none on any OpenAI-compatible route.
     # never: omit tools on the final request.
     final_tool_cache: str = os.getenv("FINAL_TOOL_CACHE", "auto").lower()
@@ -254,7 +265,41 @@ class Config:
     ])
     mcp_config: Path = _path("MCP_CONFIG", PROJECT_ROOT / "mcp.json").resolve()
 
+    @property
+    def effort_mode(self) -> str:
+        """User-selected mode, independent of the level chosen for one adaptive turn."""
+        if self.reasoning_effort_auto:
+            return "adaptive" if self.reasoning_effort_adaptive else "auto"
+        return self.reasoning_effort or "auto"
+
     def __post_init__(self) -> None:
+        # Normalize the three reasoning-effort modes. The string value is the
+        # most specific signal (it arrives from REASONING_EFFORT), so it wins
+        # over the legacy AUTO flag when the two disagree:
+        #   ""        -> provider-managed: auto=True, adaptive=False
+        #   "adaptive"-> local heuristic:  auto=True, adaptive=True, level=""
+        #   "high".. -> manual level:      auto=False, adaptive=False
+        # Legacy REASONING_EFFORT_AUTO=0 with a named level therefore stays
+        # manual, and a named level alone (AUTO defaulting on) also works.
+        # An already-adaptive config whose level was selected by the
+        # classifier (effort="low", auto=True, adaptive=True) is preserved
+        # verbatim so replace()/for_model() copies do not flip modes.
+        effort = str(self.reasoning_effort or "").strip().lower()
+        if effort in {"auto", "adaptive"}:
+            self.reasoning_effort = ""
+            self.reasoning_effort_auto = True
+            self.reasoning_effort_adaptive = effort == "adaptive"
+        elif getattr(self, "reasoning_effort_adaptive", False):
+            # Adaptive is only valid together with auto.
+            self.reasoning_effort_auto = True
+            self.reasoning_effort = effort
+        elif effort:
+            self.reasoning_effort = effort
+            self.reasoning_effort_auto = False
+            self.reasoning_effort_adaptive = False
+        else:
+            self.reasoning_effort = ""
+            self.reasoning_effort_adaptive = False
         if self.sandbox == "bwrap":
             self.sandbox = "required"
         if self.sandbox not in {"auto", "limits", "required", "none"}:

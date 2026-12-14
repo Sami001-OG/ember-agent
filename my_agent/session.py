@@ -12,6 +12,7 @@ import hashlib
 from itertools import chain
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import ExitStack, closing, contextmanager
@@ -23,6 +24,15 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .safety import scrub
+
+
+_LEGACY_TIMING = re.compile(
+    r"\n\nEmber turn timing: user prompt given at (?P<start>[\dT:.+-]+); task delivery pending\.\n"
+    r"Previous session turn(?:: none recorded\.| \(\w+, verification \w+, model [\w.:/@+-]+\): "
+    r"user prompt given at (?:[\dT:.+-]+|unknown); task delivered at (?:[\dT:.+-]+|unknown); "
+    r"elapsed (?:[\d.]+ s|unknown); prompt \+ completion rate (?:[\d.]+ tokens/s|unknown)\.)"
+    r"(?=\Z|\n\nCurrent workspace: [^\n]*\Z)"
+)
 
 
 def _prompt_title(session_id: str, messages: Iterable[dict[str, Any]]) -> str:
@@ -298,6 +308,8 @@ class Session:
     _saved_messages: list[dict[str, Any]] | None = field(
         default=None, init=False, repr=False, compare=False)
     _saved_count: int = field(default=0, init=False, repr=False, compare=False)
+    # Invalidate a client's protocol cache on reload, external edits or clear.
+    _history_epoch: object = field(default_factory=object, init=False, repr=False, compare=False)
     _saved_todos: list[dict[str, str]] = field(default_factory=list, init=False,
                                                repr=False, compare=False)
 
@@ -368,8 +380,27 @@ class Session:
                          if sequence is not None]
             if sequences:
                 session.log_seq = max(session.log_seq, max(sequences))
+        session._restore_legacy_prompts()
         session._remember_disk()
         return session
+
+    def _restore_legacy_prompts(self) -> None:
+        """Remove old generated suffixes only when corroborated by local receipts."""
+        starts = None
+        for message in self.messages:
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            turn = message.get("ui_turn")
+            content = message.get("content")
+            if not isinstance(turn, str) or not turn or not isinstance(content, str):
+                continue
+            pos = content.rfind("\n\nEmber turn timing:")
+            if pos < 0 or not (match := _LEGACY_TIMING.match(content, pos)):
+                continue
+            if starts is None:
+                starts = {str(r.get("id")): r.get("started_at") for r in self.ui_turns()}
+            if starts.get(turn) == match["start"]:
+                message["content"] = content[:pos] + content[match.end():]
 
     @classmethod
     def latest(cls, storage_dir: Path) -> "Session | None":
@@ -476,6 +507,7 @@ class Session:
     @staticmethod
     def _remove_sidecars(path: Path) -> None:
         for candidate in (path.with_suffix(".jsonl"), path.with_suffix(".ui.json"),
+                          path.with_suffix(".continuations"),
                           path.with_suffix(".trace.jsonl"), path.with_suffix(".trace.jsonl.1")):
             try:
                 candidate.unlink(missing_ok=True)
@@ -607,6 +639,7 @@ class Session:
         except ValueError as exc:
             raise SessionConflictError("Session changed or was removed. Reopen the session.") from exc
         self.messages = current.messages
+        self._history_epoch = current._history_epoch
         self.log_seq = current.log_seq
         self._log_count = current._log_count
         self.title, self.todos, self.updated = current.title, current.todos, current.updated
@@ -758,10 +791,12 @@ class Session:
         with self._write_lock():
             self._assert_current()
             self.messages = []
+            self._history_epoch = object()
             self._save_locked()
             _index_fts(self)
             self._last_index = time.monotonic()
             self.ui_path.unlink(missing_ok=True)
+            self.path.with_suffix(".continuations").unlink(missing_ok=True)
 
     def rename(self, title: str) -> None:
         with self._write_lock():

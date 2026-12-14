@@ -121,19 +121,14 @@ class TuiHealthTests(unittest.TestCase):
                     verify.assert_not_called()
                 self.assertEqual((root / "cow.html").read_text(encoding="utf-8"), html)
                 self.assertEqual([m["role"] for m in scripted.calls[0]], ["system", "user"])
-                self.assertRegex(
-                    scripted.calls[0][1]["content"],
-                    r"\Ahi\n\nEmber turn timing: user prompt given at [\dT:+.-]+; "
-                    r"task delivery pending\.\n"
-                    r"Previous session turn: none recorded\.\Z",
-                )
+                self.assertEqual(scripted.calls[0][1]["content"], "hi")
                 self.assertEqual(scripted.calls[0][0]["content"], TUI_PROGRESS_PROMPT)
                 self.assertEqual(scripted.calls[0][0], scripted.calls[2][0])
                 self.assertEqual(scripted.calls[2][:2], scripted.calls[0][:2])
                 self.assertEqual([m["role"] for m in scripted.calls[2]],
                                  ["system", "user", "assistant", "user", "assistant", "tool"])
                 self.assertEqual(scripted.calls[1][0], scripted.calls[2][0])
-                self.assertTrue(scripted.calls[1][-1]["content"].startswith(request))
+                self.assertEqual(scripted.calls[1][-1]["content"], request)
                 self.assertEqual(scripted.tool_schemas[0], scripted.tool_schemas[2])
                 names = {schema["function"]["name"] for schema in scripted.tool_schemas[0]}
                 self.assertTrue({"write_file", "web_fetch", "delegate_task", "verify"} <= names)

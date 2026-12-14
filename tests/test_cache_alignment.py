@@ -44,6 +44,52 @@ class CacheAlignmentTests(unittest.TestCase):
         agent.llm = agent.context.llm = llm
         return agent, llm
 
+    def test_portable_prefix_keeps_project_rules_and_relocates_only_path(self) -> None:
+        for model in ("openai/offline", "anthropic/offline", "nim/offline",
+                      "gemini/offline", "deepseek/offline", "custom-test/offline"):
+            with self.subTest(model=model):
+                agent = Agent(replace(self.config, model=model, api_key="fixture",
+                                      fallback_models=["anthropic/alternate"]))
+                self.addCleanup(agent.close)
+                rules = self.root / "AGENTS.md"
+                rules.write_text("Use formatter A.", encoding="utf-8")
+                first = agent._system_prompt("Inspect this project")
+                rules.write_text("Use formatter B.", encoding="utf-8")
+                second = agent._system_prompt("Inspect this project")
+                self.assertEqual(first.split("Use formatter A.")[0],
+                                 second.split("Use formatter B.")[0])
+                self.assertLess(first.index("Autonomy mode:"), first.index("Use formatter A."))
+                self.assertNotIn(str(self.root), first)
+                agent.config.prompt_cache = False
+                self.assertIn(str(self.root), agent._system_prompt("Inspect this project"))
+                self.assertFalse(agent.llm.retain_final_tools())
+
+    def test_stable_prefix_skips_only_the_duplicate_user_objective(self) -> None:
+        from my_agent.llm import TOKENROUTER_CACHE_TESTED_MODEL
+
+        agent = Agent(replace(self.config, model="tokenrouter/" + TOKENROUTER_CACHE_TESTED_MODEL,
+                              base_url=None, api_key="fixture", cache_aligned_context=False))
+        self.addCleanup(agent.close)
+        requests = []
+
+        def send(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "done"}}]})
+
+        agent.llm.client.close()
+        agent.llm.client = httpx.Client(transport=httpx.MockTransport(send))
+        for goal in ("Inspect a.txt", "Inspect b.txt"):
+            agent.run(goal)
+            messages = requests[-1]["messages"]
+            self.assertIn(goal, messages[-1]["content"])
+            self.assertNotIn(goal, messages[0]["content"])
+            self.assertIn("verification: unverified", messages[0]["content"])
+        self.assertEqual(requests[0]["messages"], requests[1]["messages"][:2])
+        self.assertEqual(requests[0]["tools"], requests[1]["tools"])
+        agent.task_state.update("constraints", "Keep the API stable.")
+        self.assertIn("Keep the API stable.", agent._system_prompt("Inspect b.txt"))
+        self.assertIn("Inspect b.txt", agent._system_prompt("another request"))
+
     def test_guided_snapshots_replay_without_changing_prompt_authority(self) -> None:
         (self.root / "SPEC.md").write_text("Implement `answer()`.\n", encoding="utf-8")
         (self.root / "AGENTS.md").write_text("Use the project formatter.\n", encoding="utf-8")

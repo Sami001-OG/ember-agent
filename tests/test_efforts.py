@@ -39,6 +39,16 @@ class EffortCatalogTests(unittest.TestCase):
         cache_path(self.config).write_text(json.dumps({
             "at": 1, "etag": '"x"', "models": models}), encoding="utf-8")
 
+    def _write_full(self, data):
+        cache_path(self.config).write_text(json.dumps({
+            "at": 1, "etag": '"x"', **data}), encoding="utf-8")
+
+    def _refresh(self, payload):
+        with mock.patch("my_agent.efforts.httpx.get",
+                        return_value=httpx.Response(
+                            200, json=payload, headers={"etag": '"x"'})):
+            return refresh(self.config)
+
     def test_parse_uses_the_common_exact_set_and_canonical_id(self) -> None:
         payload = {
             "one": {"models": {"glm": {
@@ -182,6 +192,260 @@ class EffortCatalogTests(unittest.TestCase):
             self.assertEqual(llm._payload([], [], False)["reasoning_effort"], "low")
         finally:
             llm.close()
+
+    def test_verified_offline_levels_without_catalog(self) -> None:
+        lightning = "nvidia/nemotron-3.5-lightning-30b-a3b"
+        ultra = "nvidia/nemotron-3-ultra-550b-a55b"
+        self.assertEqual(levels_for(self.config, "nim", lightning),
+                         {"none", "low", "medium", "high"})
+        self.assertEqual(levels_for(self.config, "nvidia", lightning),
+                         {"none", "low", "medium", "high"})
+        self.assertEqual(levels_for(self.config, "nim", ultra),
+                         {"none", "medium", "high"})
+        self.assertNotIn("low", levels_for(self.config, "nim", ultra))
+        self.assertEqual(
+            levels_for(self.config, "nim", "nemotron-3-ultra-550b-a55b"),
+            {"none", "medium", "high"})
+        # Unknown routes stay unknown; verified levels are route-gated.
+        self.assertIsNone(levels_for(self.config, "openai", "gpt-5.2"))
+        self.assertIsNone(levels_for(self.config, "openrouter", ultra))
+        self.assertIsNone(
+            levels_for(self.config, "tokenrouter", "deepseek-flash"))
+
+        # Exact direct DeepSeek models: low/high/max plus disabled thinking
+        # advertised as "none" (the llm layer owns that encoding).
+        for model in ("deepseek-flash", "deepseek-v4-pro",
+                      "deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"):
+            self.assertEqual(levels_for(self.config, "deepseek", model),
+                             {"none", "low", "high", "max"}, model)
+        deepseek_levels = levels_for(self.config, "deepseek", "deepseek-flash")
+        self.assertEqual(effort_support(
+            "deepseek", "deepseek-flash", deepseek_levels), deepseek_levels)
+        self.assertEqual(sanitize_effort(
+            "medium", "deepseek", "deepseek-flash", deepseek_levels), "high")
+        ultra_levels = levels_for(self.config, "nim", ultra)
+        self.assertEqual(
+            sanitize_effort("low", "nim", ultra, ultra_levels), "medium")
+
+        # Verified level tables register no additional selectable models.
+        from my_agent.model_defaults import BUNDLED_MODELS
+
+        registered = {name for names in BUNDLED_MODELS.values()
+                      for name in names}
+        self.assertNotIn("deepseek-flash", registered)
+        self.assertNotIn("deepseek-v4-pro", registered)
+
+        # A catalog that is silent on these models keeps the verified levels.
+        self._write({"openai/gpt-5.2": ["low"]})
+        self.assertEqual(levels_for(self.config, "nim", ultra),
+                         {"none", "medium", "high"})
+        self.assertEqual(levels_for(self.config, "deepseek", "deepseek-v4-pro"),
+                         {"none", "low", "high", "max"})
+
+        # A global-only listing cannot replace the verified route levels...
+        self._write({ultra: ["high"]})
+        self.assertEqual(levels_for(self.config, "nim", ultra),
+                         {"none", "medium", "high"})
+        # ...but a provider-scoped exact listing can.
+        self._write_full({
+            "providers": {"nvidia": {ultra: ["high"]}},
+            "models": {ultra: ["none", "medium", "high"]}})
+        self.assertEqual(levels_for(self.config, "nim", ultra), {"high"})
+        # An explicit provider-scoped unsupported verdict beats verified too.
+        self._write_full({
+            "providers": {},
+            "models": {},
+            "unsupported": {"providers": {"nvidia": [ultra]},
+                            "models": [ultra]}})
+        self.assertEqual(levels_for(self.config, "nim", ultra), set())
+
+    def test_toggle_only_lightning_and_deepseek_toggle_effort(self) -> None:
+        lightning = "nvidia/nemotron-3.5-lightning-30b-a3b"
+        payload = {
+            "nvidia": {"models": {
+                "lightning": {
+                    "id": lightning, "reasoning": True,
+                    "reasoning_options": [{"type": "toggle"}]},
+                "ultra": {
+                    "id": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "reasoning": True,
+                    "reasoning_options": [
+                        {"type": "toggle"},
+                        {"type": "effort",
+                         "values": ["medium", "high"]}]},
+            }},
+            "openrouter": {"models": {
+                "lightning": {"id": lightning, **_model(["low", "high"])},
+                "flash": {"id": "deepseek-flash",
+                          **_model(["low", "high", "max"])},
+            }},
+            "deepseek": {"models": {
+                "flash": {
+                    "id": "deepseek-flash", "reasoning": True,
+                    "reasoning_options": [
+                        {"type": "toggle"},
+                        {"type": "effort",
+                         "values": ["low", "high", "max"]}]},
+                "pro": {
+                    "id": "deepseek-v4-pro", "reasoning": True,
+                    "reasoning_options": [
+                        {"type": "toggle"},
+                        {"type": "effort",
+                         "values": ["low", "high", "max"]}]},
+            }},
+        }
+        self._refresh(payload)
+        # Toggle-only in the refreshed catalog: verified NIM profiles apply,
+        # not the cross-provider global listing from another gateway.
+        self.assertEqual(levels_for(self.config, "nim", lightning),
+                         {"none", "low", "medium", "high"})
+        self.assertEqual(parse_catalog(payload)[lightning], ["low", "high"])
+        # Toggle + effort on the verified NIM route also yields "none".
+        self.assertEqual(
+            levels_for(self.config, "nim",
+                       "nvidia/nemotron-3-ultra-550b-a55b"),
+            {"none", "medium", "high"})
+        # Direct DeepSeek toggle + effort: "none" is allowed.
+        self.assertEqual(levels_for(self.config, "deepseek", "deepseek-flash"),
+                         {"none", "low", "high", "max"})
+        self.assertEqual(levels_for(self.config, "deepseek", "deepseek-v4-pro"),
+                         {"none", "low", "high", "max"})
+        # A gateway listing effort without a toggle invents no "none".
+        self.assertEqual(
+            levels_for(self.config, "openrouter", "deepseek-flash"),
+            {"low", "high", "max"})
+
+    def test_tokenrouter_free_never_exposes_none(self) -> None:
+        free = "deepseek/deepseek-v4.1-flash-1017-free"
+        self.assertEqual(levels_for(self.config, "tokenrouter", free), {"low", "high", "max"})
+        self._write({free: ["none", "low"]})
+        self.assertEqual(levels_for(self.config, "tokenrouter", free), {"low"})
+        # The strip is specific to the TokenRouter route.
+        self.assertEqual(levels_for(self.config, "openrouter", free),
+                         {"none", "low"})
+        self._write({free: ["none"]})
+        self.assertEqual(levels_for(self.config, "tokenrouter", free), set())
+
+    def test_exact_levels_outrank_family_and_global_matches(self) -> None:
+        # A global exact entry beats a provider-scoped family entry.
+        self._write_full({
+            "providers": {"tokenrouter": {
+                "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]}},
+            "models": {
+                "deepseek/deepseek-v4.1-flash-1017": ["none", "low", "high"],
+                "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]}})
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017"),
+            {"none", "low", "high"})
+        # A provider-scoped exact entry (via its models.dev alias) beats
+        # the global exact entry for the same model.
+        self._write_full({
+            "providers": {"zenmux": {"z-ai/glm-5.4": ["max"]}},
+            "models": {"z-ai/glm-5.4": ["low", "high", "max"]}})
+        self.assertEqual(levels_for(self.config, "zenmux-ai", "z-ai/glm-5.4"),
+                         {"max"})
+        # An exact free entry beats the un-free/family intersection...
+        self._write({"deepseek/deepseek-v4.1-flash-1017-free": ["low"],
+                     "deepseek/deepseek-v4.1-flash-1017":
+                         ["none", "low", "high", "max"],
+                     "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]})
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017-free"),
+            {"low"})
+        # ...while without it the free variants resolve through the family.
+        self._write({"deepseek/deepseek-v4.1-flash-1017":
+                         ["none", "low", "high", "max"],
+                     "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]})
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017-free"),
+            {"low", "high", "max"})
+        # The shipped catalog's global un-free entry is already an
+        # intersection across providers ({high}); the family entry must
+        # still win so the verified free route keeps low/high/max.
+        self._write({"deepseek/deepseek-v4.1-flash-1017": ["high"],
+                     "deepseek/deepseek-v4.1-flash": ["low", "high", "max"]})
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017-free"),
+            {"low", "high", "max"})
+
+    def test_explicit_false_or_no_effort_option_is_unsupported(self) -> None:
+        payload = {
+            "openai": {"models": {
+                "plain": {"id": "openai/plain",
+                          **_model(["low"], reasoning=False)},
+                "budget": {"id": "openai/budget-only", "reasoning": True,
+                           "reasoning_options": [{
+                               "type": "budget_tokens",
+                               "values": ["low", "high", "max"]}]},
+                "toggle": {"id": "openai/toggle-only", "reasoning": True,
+                           "reasoning_options": [{"type": "toggle"}]},
+                "noopts": {"id": "openai/no-options", "reasoning": True},
+            }},
+            "nvidia": {"models": {
+                "blocked": {"id": "nvidia/blocked",
+                            **_model(["low"], reasoning=False)},
+                # No reasoning flag at all: unknown, not unsupported.
+                "mystery": {"id": "nvidia/mystery-1017",
+                            "reasoning_options": [{
+                                "type": "effort", "values": ["low"]}]},
+                "mystery-family": {"id": "nvidia/mystery",
+                                   **_model(["high"])},
+            }},
+            "other": {"models": {
+                "blocked": {"id": "nvidia/blocked",
+                            **_model(["low", "high"])},
+                "exact": {"id": "vendor/exact-1017",
+                          **_model(["low"], reasoning=False)},
+            }},
+            "probe": {"models": {
+                "family": {"id": "vendor/exact", **_model(["high"])},
+            }},
+        }
+        self._refresh(payload)
+        # Explicit false, a non-effort control, a bare toggle on an
+        # unverified model, and no options at all: all known-no-effort.
+        for model in ("openai/plain", "openai/budget-only",
+                      "openai/toggle-only", "openai/no-options"):
+            self.assertEqual(levels_for(self.config, "openai", model), set(),
+                             model)
+        plain = levels_for(self.config, "openai", "openai/plain")
+        self.assertEqual(sanitize_effort("high", "openai", "openai/plain",
+                                         plain), "")
+        # A provider-scoped false blocks the global positive listing.
+        self.assertEqual(levels_for(self.config, "nim", "nvidia/blocked"),
+                         set())
+        # A global explicit exact verdict blocks family fallbacks.
+        self.assertEqual(levels_for(self.config, "nim", "vendor/exact-1017"),
+                         set())
+        # An unknown exact listing (missing reasoning flag) blocks nothing:
+        # the family entry still applies.
+        self.assertEqual(levels_for(self.config, "nim", "nvidia/mystery-1017"),
+                         {"high"})
+        parsed = parse_catalog(payload)
+        self.assertNotIn("openai/plain", parsed)
+        self.assertNotIn("openai/budget-only", parsed)
+        self.assertNotIn("nvidia/mystery-1017", parsed)
+        self.assertEqual(parsed["nvidia/blocked"], ["low", "high"])
+
+    def test_unsupported_only_catalog_and_legacy_empty_entries(self) -> None:
+        self.assertIsNone(levels_for(self.config, "openai", "openai/plain"))
+        self._refresh({"openai": {"models": {
+            "plain": {"id": "openai/plain", "reasoning": False}}}})
+        self.assertEqual(levels_for(self.config, "openai", "openai/plain"),
+                         set())
+        # The catalog was fetched, so other models are known-no-match too.
+        self.assertEqual(levels_for(self.config, "openai", "openai/other"),
+                         set())
+        # Legacy caches: an explicit empty list blocks the family entry.
+        self._write({"acme/widget-1017": [], "acme/widget": ["high"]})
+        self.assertEqual(levels_for(self.config, "anything",
+                                    "acme/widget-1017"), set())
+        self.assertEqual(levels_for(self.config, "anything", "acme/widget"),
+                         {"high"})
 
 
 if __name__ == "__main__":

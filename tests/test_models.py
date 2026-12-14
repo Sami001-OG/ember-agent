@@ -102,6 +102,23 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual({item.model for item in candidates},
                          {"openai/gpt-4.1", "openai/gpt-4o"})
 
+    def test_disconnected_cached_model_cannot_be_used_for_fallback_or_delegation(self):
+        from my_agent.tools.intelligence import delegate_task
+        from my_agent.tools.registry import ToolContext
+
+        catalog = ModelCatalog(self.config)
+        catalog.set_models("openai", ["gpt-4o"])
+        route = "openai/gpt-4o"
+        self.config.fallback_models = [route]
+        with self.assertRaisesRegex(ValueError, "fallback model is not available"):
+            catalog.configured()
+        self.config.fallback_models = []
+        with mock.patch("my_agent.graph.Agent") as child:
+            result = json.loads(delegate_task(ToolContext(config=self.config, ask_user=None),
+                                              "inspect", model=route))
+        child.assert_not_called()
+        self.assertIn("not available", result["error"])
+
     def test_fuzzy_resolution_stays_within_available_models(self) -> None:
         catalog = ModelCatalog(self.config)
         exact, _ = catalog.resolve("nemotron-3.5")
