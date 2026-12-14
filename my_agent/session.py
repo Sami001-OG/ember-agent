@@ -308,6 +308,8 @@ class Session:
     _saved_messages: list[dict[str, Any]] | None = field(
         default=None, init=False, repr=False, compare=False)
     _saved_count: int = field(default=0, init=False, repr=False, compare=False)
+    # Invalidate a client's protocol cache on reload, external edits or clear.
+    _history_epoch: object = field(default_factory=object, init=False, repr=False, compare=False)
     _saved_todos: list[dict[str, str]] = field(default_factory=list, init=False,
                                                repr=False, compare=False)
 
@@ -505,6 +507,7 @@ class Session:
     @staticmethod
     def _remove_sidecars(path: Path) -> None:
         for candidate in (path.with_suffix(".jsonl"), path.with_suffix(".ui.json"),
+                          path.with_suffix(".continuations"),
                           path.with_suffix(".trace.jsonl"), path.with_suffix(".trace.jsonl.1")):
             try:
                 candidate.unlink(missing_ok=True)
@@ -636,6 +639,7 @@ class Session:
         except ValueError as exc:
             raise SessionConflictError("Session changed or was removed. Reopen the session.") from exc
         self.messages = current.messages
+        self._history_epoch = current._history_epoch
         self.log_seq = current.log_seq
         self._log_count = current._log_count
         self.title, self.todos, self.updated = current.title, current.todos, current.updated
@@ -787,10 +791,12 @@ class Session:
         with self._write_lock():
             self._assert_current()
             self.messages = []
+            self._history_epoch = object()
             self._save_locked()
             _index_fts(self)
             self._last_index = time.monotonic()
             self.ui_path.unlink(missing_ok=True)
+            self.path.with_suffix(".continuations").unlink(missing_ok=True)
 
     def rename(self, title: str) -> None:
         with self._write_lock():

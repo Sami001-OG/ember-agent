@@ -579,6 +579,8 @@ class LLM:
             custom is not None
             or (config.base_url and self.base_url != official_base)
         )
+        if self.provider == "anthropic" and not self.is_custom_endpoint and not self.api_key:
+            self.api_key = os.getenv("ANTHROPIC_API_KEY")
         from .efforts import levels_for
 
         self.effort_levels = levels_for(config, self.provider, self.model_name)
@@ -612,6 +614,8 @@ class LLM:
 
     # ------------------------------------------------------------------ #
     def close(self) -> None:
+        self._continuation_binding = None
+        self._resumed_loop = (None, None)
         records = getattr(self, "_continuations", None)
         if isinstance(records, dict):
             records.clear()
@@ -844,7 +848,8 @@ class LLM:
         flat = dict(usage or {})
         for source, target in (("prompt_tokens_details", "cached_tokens"),
                                 ("input_tokens_details", "cached_tokens"),
-                                ("completion_tokens_details", "reasoning_tokens")):
+                                ("completion_tokens_details", "reasoning_tokens"),
+                                ("output_tokens_details", "reasoning_tokens")):
             details = flat.pop(source, None)
             if (isinstance(details, dict) and details.get(target) is not None
                     and flat.get(target) is None):
@@ -881,9 +886,11 @@ class LLM:
             for candidates, thoughts in (("candidatesTokenCount", "thoughtsTokenCount"),
                                          ("candidates_token_count", "thoughts_token_count")):
                 if (value := count(candidates)) is not None:
-                    flat["completion_tokens"] = value + (count(thoughts) or 0)
-                    if thoughts in flat:
-                        flat.setdefault("reasoning_tokens", count(thoughts) or 0)
+                    reasoning = flat.get(thoughts)
+                    flat["completion_tokens"] = value
+                    if type(reasoning) is int and reasoning >= 0:
+                        flat["completion_tokens"] += reasoning
+                        flat.setdefault("reasoning_tokens", reasoning)
                     break
         for source, target in (("cache_read_input_tokens", "cached_tokens"),
                                ("cache_creation_input_tokens", "cache_write_tokens")):
@@ -981,7 +988,66 @@ class LLM:
             return "none"
         return sanitize_effort(requested, self.provider, self.model_name, levels)
 
-    # -- transient reasoning continuation ------------------------------- #
+    # -- provider reasoning continuation -------------------------------- #
+    def _session_binding(self, session) -> tuple:
+        return (session.path, session.id, session._history_epoch, self._continuation_scope(),
+                self.api_key, self.config.persist_continuations)
+
+    def restore_continuations(self, session) -> None:
+        """Bind to this chat before sending history, including after a tab or model switch."""
+        if self.api_mode != "anthropic" and self.provider not in {
+                "deepseek", "openrouter", "gemini", "google"}:
+            return
+        binding = self._session_binding(session)
+        changed = getattr(self, "_continuation_binding", None) != binding
+        if changed:
+            self._resumed_loop = (None, None)
+        # Agent.run gives a resumed request a new turn ID. If the prior
+        # transcript stops inside a tool loop, its signed tool calls still
+        # need their original blocks when the results are delivered.
+        if session.messages and session.messages[-1].get("role") == "user":
+            current = self._turn_id_of(session.messages[-1])
+            history = reversed(session.messages)
+            next(history)
+            previous = next((m for m in history if m.get("role") != "tool"), {})
+            pending = previous.get("role") == "assistant" and previous.get("tool_calls")
+            self._resumed_loop = (current, self._turn_id_of(previous) if pending else None)
+        if not changed:
+            return
+        self._continuation_binding = binding
+        records = self._continuation_records()
+        records.clear()
+        if not self.api_key or not self.config.persist_continuations:
+            return
+        from . import continuation_store
+        scope = self._continuation_scope()
+        try:
+            for item in continuation_store.load(session, scope, self.api_key):
+                records[(scope, item.kind, item.turn_id, item.fingerprint)] = item
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            logger.debug("Continuation data unavailable; using transcript only")
+
+    def save_continuations(self, session) -> None:
+        records = self._continuation_records()
+        if (not records or not self.config.persist_continuations or not self.api_key
+                or not session.messages
+                or getattr(self, "_continuation_binding", None) != self._session_binding(session)):
+            return
+        message = session.messages[-1]
+        turn = self._turn_id_of(message)
+        if not turn or message.get("role") != "assistant":
+            return
+        record = next(reversed(records.values()))
+        if (record.turn_id != turn or record.scope != self._continuation_scope()
+                or record.fingerprint != assistant_fingerprint(
+                    message.get("content"), message.get("tool_calls"))):
+            return
+        from . import continuation_store
+        try:
+            continuation_store.save(session, record, self.api_key)
+        except (OSError, ValueError, TypeError, RecursionError):
+            logger.debug("Could not save continuation; keeping it in memory")
+
     def _continuation_scope(self) -> tuple[str, str, str, str]:
         return (str(getattr(self, "provider", "") or ""),
                 str(getattr(self, "model_name", "") or ""),
@@ -1016,20 +1082,19 @@ class LLM:
         if current is None:
             return
         records = self._continuation_records()
+        resumed, previous = getattr(self, "_resumed_loop", (None, None))
         for key, record in list(records.items()):
             # DeepSeek records live for the chat (identity-matched, capped);
             # every other provider is scoped to its originating turn.
-            if record.kind != "deepseek" and record.turn_id is not None \
-                    and record.turn_id != current:
+            if (record.kind != "deepseek" and record.turn_id is not None
+                    and record.turn_id != current
+                    and not (resumed == current and previous == record.turn_id)):
                 del records[key]
 
     def _find_continuation(self, kind: str, fingerprint: str,
                            effective_turn: str | None) -> ContinuationRecord | None:
-        scope = self._continuation_scope()
-        for record in self._continuation_records().values():
-            if record.kind == kind and record.matches(scope, fingerprint, effective_turn):
-                return record
-        return None
+        key = (self._continuation_scope(), kind, effective_turn, fingerprint)
+        return self._continuation_records().get(key)
 
     def _capture_continuation(self, messages: list[dict[str, Any]],
                               tools_present: bool, result: ChatResponse) -> None:
@@ -1083,7 +1148,9 @@ class LLM:
                         "gemini", scope, turn, fingerprint,
                         thought_signatures=copy.deepcopy(signatures), tool_call_ids=ids))
         for record in created:
-            records[(record.scope, record.kind, record.turn_id, record.fingerprint)] = record
+            key = (record.scope, record.kind, record.turn_id, record.fingerprint)
+            records.pop(key, None)
+            records[key] = record
             while len(records) > 256:
                 records.pop(next(iter(records)))
 

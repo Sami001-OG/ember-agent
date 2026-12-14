@@ -901,11 +901,7 @@ class AgentApp(App[None]):
         return "$—" if cost is None else f"${cost:.4f}"
 
     def _effort_label(self) -> str:
-        if (getattr(self.config, "reasoning_effort_adaptive", False)
-                and getattr(self.config, "reasoning_effort_auto", True)):
-            return "adaptive"
-        return ("auto" if self.config.reasoning_effort_auto
-                else (self.config.reasoning_effort or "auto"))
+        return self.config.effort_mode
 
     def _sidebar_text(self) -> Text:
         text = Text(no_wrap=False)

@@ -20,7 +20,7 @@ from .theme import DIM, SUCCESS, WARNING, _one_line
 
 
 EXTRA_HELP = [
-    ("/effort [auto|adaptive|level]", "Reasoning effort; provider auto by default"),
+    ("/effort [auto|adaptive|level|usage|stats]", "Choose reasoning effort or compare token use"),
     ("/format [path]", "Run the project formatter on a file"),
     ("/mini", "Toggle compact mini mode (Ctrl+M)"),
     ("/search [text]", "Find text in the transcript (Ctrl+F cycles)"),
@@ -215,10 +215,36 @@ def cmd_think(app, value):
     app._notice(f"thinking {'shown' if shown else 'hidden'}", SUCCESS)
 
 
+def _effort_usage(app):
+    """Compare complete provider counts; never average in a missing measurement."""
+    groups = {}
+    for receipt in app.session.ui_turns()[-24:]:
+        mode, model = receipt.get("effort_mode"), receipt.get("model")
+        if not (isinstance(mode, str) and mode and isinstance(model, str) and model):
+            continue
+        groups.setdefault((model, mode), []).append(receipt.get("reasoning_tokens"))
+    if not groups:
+        app._notice("No effort records yet. Run a turn, then use /effort usage.", DIM)
+        return
+    rows = []
+    for (model, mode), counts in sorted(groups.items()):
+        known = [n for n in counts if type(n) is int and 0 <= n <= 2**63 - 1]
+        rows.append((model, mode, f"{len(known)}/{len(counts)}",
+                     f"{sum(known):,}" if known else "—",
+                     f"{sum(known) / len(known):,.1f}" if known else "—"))
+    app._add_table(["model", "mode", "reported", "tokens", "avg/turn"], rows,
+                   "reasoning tokens · recent turns")
+    app._notice("Compare similar tasks. — means unreported. Use /effort to choose "
+                "adaptive or a lower level where supported.", DIM)
+
+
 def cmd_effort(app, value):
     level = str(value or "").strip().lower()
     if not level:
         app._show_effort()
+        return
+    if level == "usage":
+        _effort_usage(app)
         return
     if level in {"stats", "calibration"}:
         try:
@@ -678,13 +704,9 @@ def cmd_config(app, value):
     cfg = app.config
     waits = cfg.model_timeouts()
     total = f"{waits['request']:g}s" if waits["request"] else "off"
-    effort = ("adaptive" if getattr(cfg, "reasoning_effort_adaptive", False)
-              and getattr(cfg, "reasoning_effort_auto", True)
-              else "auto" if getattr(cfg, "reasoning_effort_auto", True)
-              else (getattr(cfg, "reasoning_effort", "") or "auto"))
     app._add_table(["field", "value"], [
         ("model", cfg.model), ("mode", cfg.autonomy_mode),
-        ("reasoning effort", effort),
+        ("reasoning effort", cfg.effort_mode),
         ("toolsets", ", ".join(sorted(cfg.toolsets))),
         ("catalog", cfg.tool_catalog_mode),
         ("max steps", str(cfg.max_steps) if cfg.max_steps else "unlimited"),

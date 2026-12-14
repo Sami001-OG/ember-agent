@@ -461,6 +461,7 @@ class Agent:
         steer: Callable[[], list[str]] | None = None,
     ) -> str:
         timing = TurnTiming()
+        effort_mode = self.config.effort_mode
         before = dict(self.total_usage)
         self.ledger = None
         self.last_verification = "unverified"
@@ -496,6 +497,7 @@ class Agent:
         def result() -> dict[str, Any]:
             return {
                 **timing.finish(),
+                "effort_mode": effort_mode,
                 "model": getattr(self, "_active_model", self.config.model),
                 "outcome": self.outcome, "verification": self.last_verification,
                 "steps": self.steps, "show_verdict": show_verdict,
@@ -1397,6 +1399,8 @@ class Agent:
             self.session.append(assistant)
             self._pending_tool_calls = (list(response.tool_calls)
                                         if response.tool_calls else None)
+            if isinstance(self.llm, provider_llm.LLM):
+                self.llm.save_continuations(self.session)
 
             content = (response.content or "").strip()
             if budget_after and not response.tool_calls:
@@ -2399,6 +2403,8 @@ class Agent:
                 self.context.llm = self.llm
                 self.context.set_model(model)
                 self._emit(emit, "status", {"text": f"model → {model} (fallback)"})
+            if isinstance(self.llm, provider_llm.LLM):
+                self.llm.restore_continuations(self.session)
             try:
                 budget_scope = (
                     self.llm.retry_output_budget(retry_output_budget)
@@ -2871,8 +2877,13 @@ class Agent:
             todo_context = self.todos.context()
             if todo_context and not scan_injection(todo_context):
                 parts.append(todo_context)
+            # An exact copy of the current user request in the system role
+            # would invalidate the history prefix on every new turn.
+            fields = TASK_STATE_FIELDS
+            if stable_first and goal and self.task_state.get("objective") == goal:
+                fields = tuple(name for name in fields if name != "objective")
             state_context = self.task_state.context(
-                compact=self.config.compact_task_context)
+                fields=fields, compact=self.config.compact_task_context)
             if state_context and not scan_injection(state_context):
                 parts.append("Task state:\n" + state_context)
         skill_context = self.skills.context()

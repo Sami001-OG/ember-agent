@@ -596,6 +596,10 @@ class GapTests(unittest.TestCase):
                           provider.reasoning_effort_auto,
                           provider.reasoning_effort_adaptive),
                          ("", True, False))
+        explicit = self.config(reasoning_effort="AUTO", reasoning_effort_auto=False)
+        self.assertTrue(explicit.reasoning_effort_auto)
+        self.assertEqual(explicit.reasoning_effort, "")
+        self.assertEqual(explicit.effort_mode, "auto")
         adaptive = self.config(reasoning_effort="adaptive")
         self.assertEqual((adaptive.reasoning_effort,
                           adaptive.reasoning_effort_auto,
@@ -619,6 +623,7 @@ class GapTests(unittest.TestCase):
         selected = adaptive.for_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
         selected.reasoning_effort = "low"
         copied = selected.for_model("nim/nvidia/nemotron-3-ultra-550b-a55b")
+        self.assertEqual(copied.effort_mode, "adaptive")
         self.assertEqual((copied.reasoning_effort,
                           copied.reasoning_effort_auto,
                           copied.reasoning_effort_adaptive),

@@ -317,6 +317,7 @@ class EffortCatalogTests(unittest.TestCase):
 
     def test_tokenrouter_free_never_exposes_none(self) -> None:
         free = "deepseek/deepseek-v4.1-flash-1017-free"
+        self.assertEqual(levels_for(self.config, "tokenrouter", free), {"low", "high", "max"})
         self._write({free: ["none", "low"]})
         self.assertEqual(levels_for(self.config, "tokenrouter", free), {"low"})
         # The strip is specific to the TokenRouter route.

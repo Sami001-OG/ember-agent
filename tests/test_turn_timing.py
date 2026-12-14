@@ -45,6 +45,55 @@ class TurnTimingTests(unittest.TestCase):
         agent.llm = agent.context.llm = model
         return agent, model
 
+    def test_effort_usage_excludes_missing_counts_and_keeps_real_zero(self) -> None:
+        from my_agent.ui.commands_extra import cmd_effort
+        app = mock.Mock()
+        app.session.ui_turns.return_value = [
+            {"model": "one", "effort_mode": "auto", "reasoning_tokens": 18},
+            {"model": "one", "effort_mode": "auto", "reasoning_tokens": 0},
+            {"model": "one", "effort_mode": "auto", "reasoning_tokens": None},
+            {"model": "one", "effort_mode": "adaptive", "reasoning_tokens": 0},
+            {"model": "two", "effort_mode": "auto", "reasoning_tokens": False},
+            {"model": "older-session"},
+        ]
+        cmd_effort(app, "usage")
+        rows = app._add_table.call_args.args[1]
+        self.assertEqual(rows, [("one", "adaptive", "1/1", "0", "0.0"),
+                                ("one", "auto", "2/3", "18", "9.0"),
+                                ("two", "auto", "0/1", "—", "—")])
+        app._apply_effort.assert_not_called()
+
+    def test_provider_usage_keeps_unknown_reasoning_distinct_from_zero(self) -> None:
+        from my_agent.llm import LLM
+
+        for reported, expected in ((None, None), (False, None), (0, 0), (7, 7)):
+            usage = LLM._flatten_usage({"promptTokenCount": 25, "candidatesTokenCount": 8,
+                                       "thoughtsTokenCount": reported})
+            self.assertEqual(usage.get("reasoning_tokens"), expected)
+            self.assertEqual(usage["completion_tokens"], 8 + (expected or 0))
+        usage = LLM._flatten_usage({"input_tokens": 50, "output_tokens": 20,
+                                    "output_tokens_details": {"reasoning_tokens": 9}})
+        timing = TurnTiming()
+        timing.observe_usage(usage)
+        self.assertEqual(timing.finish()["reasoning_tokens"], 9)
+        self.assertEqual(usage["completion_tokens"], 20)
+        timing.observe_usage({"completion_tokens": 20, "reasoning_tokens": 9})
+        self.assertIsNone(timing.finish()["reasoning_tokens"])
+
+    def test_reasoning_counts_are_complete_or_unknown(self) -> None:
+        usage = {"prompt_tokens": 40, "completion_tokens": 6, "reasoning_tokens": 2}
+        for extra in ({}, {"reasoning_tokens": -1}, {"reasoning_tokens": 7}):
+            timing = TurnTiming()
+            timing.observe_usage(usage)
+            timing.observe_usage({"prompt_tokens": 40, "completion_tokens": 6, **extra})
+            self.assertIsNone(timing.finish()["reasoning_tokens"])
+        timing = TurnTiming()
+        timing.observe_usage(usage)
+        timing.observe_usage(usage)
+        self.assertEqual(timing.finish()["reasoning_tokens"], 4)
+        timing.observe_usage(usage, incomplete=True)
+        self.assertIsNone(timing.finish()["reasoning_tokens"])
+
     def test_cache_telemetry_distinguishes_partial_usage_from_measured_zero(self) -> None:
         timing = TurnTiming()
         timing.observe_usage({"prompt_tokens": 70, "completion_tokens": 10, "cached_tokens": 0})
