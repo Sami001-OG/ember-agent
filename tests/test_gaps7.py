@@ -252,8 +252,12 @@ class UsageAccountingTests(unittest.TestCase):
                 self.rows = list(rows)
 
         app = App()
+        app.agent.usage_by_model["openai/gpt-4o"]["cached_tokens"] = 0
         cmd_usage(app, "")
         by_model = {row[0]: row for row in app.rows}
+        self.assertEqual(by_model["openai/gpt-4o"][2:4], (0, 1000))
+        self.assertEqual(by_model[
+            "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free"][2:4], ("—", "—"))
         self.assertEqual(by_model[
             "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free"][-2],
             "$0.000000")

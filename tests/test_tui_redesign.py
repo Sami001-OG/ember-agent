@@ -6,13 +6,17 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from rich.cells import cell_len
 from rich.color import Color
 from rich.style import Style
 
 from my_agent.config import Config
 from my_agent.tui import AgentApp
-from my_agent.ui.branding import LANDING_HERO_WIDTH, LANDING_WIDTH
+from my_agent.ui.branding import (
+    COMPACT_HERO_WIDTH, FIRE_FRAMES, LANDING_HERO_WIDTH, LANDING_WIDTH, landing_hero,
+)
 from my_agent.ui.palette import CommandPaletteScreen, PickerScreen
 from my_agent.ui.verification import VerificationScreen
 from my_agent.ui.widgets import ActivityGroup, Composer, ThoughtRow, ToolCard, WaitRow
@@ -50,12 +54,13 @@ class RedesignTests(unittest.TestCase):
     def test_footer_shows_model_and_keeps_exact_route_available(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)
+            app._on_event("context", {"used": 1, "budget": 100000, "percent": 0.001})
             await pilot.pause()
             footer = app.query_one("#footer")
             parts = footer.render().plain.split(" · ")
             self.assertEqual(parts[0].removeprefix("○ "), app._short_model())
             self.assertEqual(parts[1], "auto")
-            self.assertTrue(parts[2].endswith("tokens"))
+            self.assertEqual(parts[2], "1 token")
             self.assertTrue(parts[3].endswith("%"))
             self.assertTrue(parts[4].startswith("$"))
             self.assertIn(app.config.model, footer.tooltip.plain)
@@ -175,6 +180,13 @@ class RedesignTests(unittest.TestCase):
             await pilot.press("ctrl+b")
             await pilot.pause()
             self.assertTrue(app.query_one("#sidebar").display)
+            await pilot.resize_terminal(110, 24)
+            await pilot.pause()
+            composer = app.query_one("#composer").region
+            panel = app.query_one("#sidebar").region
+            self.assertEqual(composer.x, panel.x - composer.right)
+            self.assertEqual(app.query_one("#prompt").region.x,
+                             app.query_one("#footer").content_region.x)
             await pilot.press("ctrl+b")
             await pilot.pause()
             self.assertFalse(app.query_one("#sidebar").display)
@@ -185,8 +197,9 @@ class RedesignTests(unittest.TestCase):
         async def scenario(app, pilot):
             for width, height, hero_size in ((240, 70, (LANDING_HERO_WIDTH, 6)),
                                              (80, 24, (LANDING_HERO_WIDTH, 6)),
-                                             (80, 20, (15, 3)),
-                                             (34, 24, (15, 3)),
+                                             (80, 20, (COMPACT_HERO_WIDTH, 3)),
+                                             (48, 18, (COMPACT_HERO_WIDTH, 3)),
+                                             (34, 24, (COMPACT_HERO_WIDTH, 3)),
                                              (34, 14, (15, 3)),
                                              (34, 11, (7, 1))):
                 await pilot.resize_terminal(width, height)
@@ -198,7 +211,10 @@ class RedesignTests(unittest.TestCase):
                 self.assertTrue(app.query_one("#prompt").has_focus)
                 self.assertLessEqual(box.width, LANDING_WIDTH)
                 self.assertEqual((hero.width, hero.height), hero_size)
-                self.assertEqual(box.y - hero.bottom, 1 if height < 18 else 4)
+                self.assertEqual(box.y - hero.bottom,
+                                 1 if height < 18 else 6 if height >= 32 else 4)
+                area = app.query_one("#input-area").region
+                self.assertLessEqual(abs(area.y - (height - area.bottom)), 1)
                 tagline = app.query_one("#landing-tagline")
                 self.assertEqual(tagline.display, height >= 18)
                 if width == 34 and height >= 18:
@@ -207,6 +223,96 @@ class RedesignTests(unittest.TestCase):
                 self.assertLessEqual(abs(hero.center[0] - box.center[0]), 1)
                 self.assertLessEqual(abs(box.center[0] - width // 2), 1)
                 self.assertLess(box.bottom, height)
+
+        self.run_app(scenario)
+
+    def test_flame_moves_but_wordmark_stays_fixed_for_the_entire_loop(self) -> None:
+        for dark in (True, False):
+            for width, height, mark_width in ((80, 24, 15), (34, 18, 7), (34, 14, 7)):
+                frames = [landing_hero(foreground="#888888", dark=dark, width=width,
+                                       height=height, frame=i).plain.splitlines()
+                          for i in range(len(FIRE_FRAMES) + 1)]
+                self.assertEqual(frames[0], frames[-1])
+                self.assertGreater(len({tuple(rows) for rows in frames}), 2)
+                letters = [row[mark_width:] for row in frames[0]]
+                for rows in frames:
+                    self.assertEqual([row[mark_width:] for row in rows], letters)
+                    self.assertEqual({cell_len(row) for row in rows}, {cell_len(frames[0][0])})
+
+    def test_landing_flame_tick_preserves_draft_and_pauses_behind_modal(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt", Composer)
+            prompt.value = "Draft"
+            await pilot.pause()
+            hero = app.query_one("#landing-hero")
+            positions = (hero.region, prompt.region)
+            with mock.patch.object(app, "_flame_frame", return_value=0) as frame:
+                app._tick()
+                initial = hero.render().plain
+                frame.return_value = 8
+                app._tick()
+                await pilot.pause()
+                self.assertNotEqual(initial, hero.render().plain)
+                self.assertEqual((hero.region, prompt.region), positions)
+                self.assertEqual(prompt.value, "Draft")
+                self.assertTrue(prompt.has_focus)
+                await pilot.press("ctrl+p")
+                await pilot.pause()
+                frame.return_value = 12
+                app._tick()
+                self.assertEqual(app._hero_frame, 8)
+                await pilot.press("escape")
+                await pilot.pause()
+            app.animation_level = "none"
+            app._tick()
+            self.assertEqual(hero.render().plain, initial)
+
+        self.run_app(scenario, size=(80, 24))
+
+    def test_landing_labels_fit_their_cells_at_size_boundaries(self) -> None:
+        async def scenario(app, pilot):
+            app.config.workdir = self.root / ("工作区" * 18)
+            app.config.model = "custom/" + "生成モデル" * 10
+            widths = []
+            for width in (30, 31, 34, 38, 48, 59, 60, 62, 80, 100, 144, 200):
+                await pilot.resize_terminal(width, 24)
+                await pilot.pause()
+                area = app.query_one("#input-area").region
+                widths.append(area.width)
+                self.assertLessEqual(abs(area.x - (width - area.right)), 1)
+                prompt = app.query_one("#prompt")
+                self.assertLessEqual(cell_len(prompt.placeholder), prompt.region.width)
+                for selector in ("#footer", "#landing-workspace", "#landing-detail"):
+                    widget = app.query_one(selector)
+                    self.assertLessEqual(cell_len(widget.render().plain), widget.content_region.width)
+                    self.assertLessEqual(widget.region.height, 1)
+                actions = app.query_one("#landing-actions")
+                if actions.display:
+                    for button in actions.query("Button"):
+                        self.assertIn(button.region, actions.region)
+                        self.assertLessEqual(cell_len(button.label.plain) + 2, button.region.width)
+            self.assertLess(widths[-4], widths[-3])
+            self.assertEqual(widths[-1], widths[-2])
+
+        self.run_app(scenario, size=(80, 24))
+
+    def test_wrapped_landing_notice_and_banner_leave_room_for_a_draft(self) -> None:
+        async def scenario(app, pilot):
+            app._plan = True
+            app.config.dangerously_skip_permissions = True
+            app._notice("Connection failed. " + "Check the provider configuration. " * 3)
+            prompt = app.query_one("#prompt", Composer)
+            draft = "one\ntwo\nthree\nfour\nfive\nsix"
+            prompt.value = draft
+            for width, height in ((24, 10), (34, 14), (38, 18), (60, 23), (80, 24)):
+                await pilot.resize_terminal(width, height)
+                await pilot.pause()
+                area = app.query_one("#input-area").region
+                self.assertLessEqual(app.query_one("#plan-banner").region.bottom, area.y)
+                self.assertLessEqual(area.bottom, height)
+                self.assertIn(prompt.region, area)
+                self.assertEqual(prompt.value, draft)
+                self.assertTrue(prompt.has_focus)
 
         self.run_app(scenario)
 
@@ -311,6 +417,55 @@ class RedesignTests(unittest.TestCase):
 
         self.run_app(scenario)
 
+    def test_slash_menu_adapts_in_place_without_losing_selection(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt", Composer)
+            prompt.value = "/"
+            await pilot.pause()
+            await pilot.press("up")
+            selected = app.query_one(".suggestion-row.selected")
+            command = app._suggestions[app._suggestion_index]
+            description = app.commands.get(command).description
+            self.assertIn(description, selected.render().plain)
+            for size in ((34, 14), (48, 18), (80, 24)):
+                await pilot.resize_terminal(*size)
+                await pilot.pause()
+                self.assertIs(selected, app.query_one(".suggestion-row.selected"))
+                self.assertIn(selected.region, app.query_one("#suggestions").region)
+                self.assertTrue(prompt.has_focus)
+                if size[0] < 60:
+                    self.assertEqual(selected.render().plain, command)
+                else:
+                    self.assertIn(description, selected.render().plain)
+
+        self.run_app(scenario, size=(100, 30))
+
+    def test_palette_keeps_selection_and_key_guide_visible(self) -> None:
+        async def scenario(app, pilot):
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            screen = app.screen
+            view = screen.query_one("#palette-list")
+            hint = screen.query_one("#palette-hint")
+            self.assertGreaterEqual(view.region.height, 4)
+            self.assertIn("Esc", hint.render().plain)
+            self.assertLessEqual(hint.region.bottom, screen.query_one("#palette").content_region.bottom)
+            first = screen.query_one(".palette-row.selected")
+            self.assertEqual(first.content_region.x, view.children[1].content_region.x)
+            await pilot.press("up")
+            await pilot.pause()
+            selected = screen.query_one(".palette-row.selected")
+            self.assertIn(selected.region, view.region)
+            await pilot.resize_terminal(100, 30)
+            await pilot.pause()
+            self.assertIn("Enter run", hint.render().plain)
+            self.assertIn(selected.region, view.region)
+            await pilot.resize_terminal(34, 14)
+            await pilot.pause()
+            self.assertIn(selected.region, view.region)
+
+        self.run_app(scenario, size=(34, 14))
+
     def test_inline_code_uses_the_neutral_palette(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)
@@ -319,6 +474,7 @@ class RedesignTests(unittest.TestCase):
             await pilot.pause()
             paragraph = app.query_one(".answer MarkdownParagraph")
             inline = paragraph.get_component_rich_style("code_inline")
+            self.assertTrue(inline.bold)
             self.assertEqual(
                 inline.bgcolor.triplet,
                 Color.parse(app.current_theme.variables["surface3"]).triplet)
@@ -332,7 +488,7 @@ class RedesignTests(unittest.TestCase):
         async def scenario(app, pilot):
             app._set_landing(False)
             app._on_event("progress", {"text": "I'll check the existing renderer."})
-            app._add_answer("# A clear headline\n\n## A section\n\nReadable body text.")
+            app._add_answer("# A clear headline\n\n## A section\n\n### Detail\n\n> A quote")
             await pilot.pause()
             heading = app.query_one(".answer MarkdownH1")
             section = app.query_one(".answer MarkdownH2")
@@ -345,6 +501,15 @@ class RedesignTests(unittest.TestCase):
             self.assertEqual(progress.styles.color.hex,
                              app.current_theme.variables["progress-ink"].upper())
             self.assertEqual(progress.region.x, heading.region.x)
+            app._command("/theme light")
+            await pilot.pause()
+            theme = app.current_theme
+            self.assertFalse(theme.dark)
+            detail = app.query_one(".answer MarkdownH3")
+            quote = app.query_one(".answer MarkdownBlockQuote")
+            self.assertEqual(detail.styles.color.hex, theme.variables["progress-ink"].upper())
+            self.assertEqual(quote.styles.color.hex, theme.variables["secondary-text"].upper())
+            self.assertEqual(quote.region.x, detail.region.x)
 
         self.run_app(scenario, size=(80, 24))
 
@@ -525,9 +690,11 @@ class RedesignTests(unittest.TestCase):
             self.assertEqual(stream.render().plain, "Partial answer▍")
             row = stream.parent
             app._on_event("final", {"text": "Partial answer complete."})
-            await pilot.pause()
-            await pilot.pause()
-            self.assertFalse(app.query(".stream"))
+            # Markdown mounts asynchronously after the next refresh. Frame
+            # counts vary with the terminal driver and CI load.
+            async with asyncio.timeout(5):
+                while app.query(".stream"):
+                    await pilot.pause()
             markdown = app.query_one("Markdown")
             self.assertIs(markdown.parent, row)
             self.assertEqual(markdown.source, "Partial answer complete.")
@@ -621,6 +788,8 @@ class RedesignTests(unittest.TestCase):
                 self.assertLessEqual(answer.width, 88)
                 self.assertEqual(answer.width, composer.width)
                 self.assertEqual(answer.x, composer.x)
+                for selector in (".user-text", ".answer-row", "#footer"):
+                    self.assertEqual(app.query_one(selector).content_region.x, prompt.region.x)
             app._on_event("final", {"text": "Streaming answer complete."})
 
         self.run_app(scenario, size=(80, 24))
@@ -637,8 +806,8 @@ class RedesignTests(unittest.TestCase):
                       for span in app.query_one("#landing-hero").render().spans]
             colors = {color.triplet for style in styles
                       for color in (style.color, style.bgcolor) if color is not None}
-            self.assertIn(Color.parse("#715398").triplet, colors)
-            self.assertNotIn(Color.parse("#8c62bd").triplet, colors)
+            self.assertIn(Color.parse("#AD3218").triplet, colors)
+            self.assertNotIn(Color.parse("#E9532C").triplet, colors)
             app._set_landing(False)
             app._add_user("A light-theme prompt")
             await pilot.pause()

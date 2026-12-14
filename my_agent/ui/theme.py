@@ -49,7 +49,7 @@ THEME = Theme(
         "prompt-fill": "#241E31",
         "user-fill": "#302339",
         "prompt-accent": "#FFBE95",
-        "secondary-text": "#C1B4CA",
+        "secondary-text": "#C9BFD3",
         "heading": "#FFD1AE",
         "progress-ink": "#EAD8F6",
         "info": INFO,
@@ -59,9 +59,9 @@ THEME = Theme(
 
 THEME_LIGHT = Theme(
     name="ember-light",
-    primary="#b8542f",
+    primary="#A44622",
     secondary="#3f6688",
-    accent="#b8542f",
+    accent="#A44622",
     foreground="#2f2a24",
     background="#f7f2ea",
     surface="#efe8dc",
@@ -73,7 +73,7 @@ THEME_LIGHT = Theme(
     variables={
         "border": "#d8c9b6",
         "border2": "#cbbba5",
-        "muted": "#706558",
+        "muted": "#695E53",
         "selection": "#e7dfd1",
         "surface2": "#fbf8f2",
         "surface3": "#f1eadf",
@@ -99,7 +99,7 @@ COMMANDS = [
 ]
 
 COMMAND_HELP = [
-    ("/help", "Show this help"),
+    ("/help [query|keys]", "Search commands or show keyboard shortcuts"),
     ("/status", "Model, session, steps and token usage"),
     ("/model [query]", "Switch model (fuzzy; favorite subcommand)"),
     ("/mode [auto|hybrid|approval]", "Change the permission mode"),

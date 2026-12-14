@@ -219,7 +219,8 @@ class ActivityGroup(Vertical):
             if count:
                 if text:
                     text.append(" · ")
-                text.append(f"{count} {singular if count == 1 else plural}")
+                text.append(str(count), style="bold")
+                text.append(f" {singular if count == 1 else plural}")
         self.summary.update(text)
         self.summary.tooltip = text.plain or None
 

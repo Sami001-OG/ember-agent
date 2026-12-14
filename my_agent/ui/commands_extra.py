@@ -20,7 +20,7 @@ from .theme import DIM, SUCCESS, WARNING, _one_line
 
 
 EXTRA_HELP = [
-    ("/effort", "Show current effort and open the level selector"),
+    ("/effort [auto|adaptive|level|usage|stats]", "Choose reasoning effort or compare token use"),
     ("/format [path]", "Run the project formatter on a file"),
     ("/mini", "Toggle compact mini mode (Ctrl+M)"),
     ("/search [text]", "Find text in the transcript (Ctrl+F cycles)"),
@@ -43,7 +43,7 @@ EXTRA_HELP = [
     ("/session", "Alias for /sessions"),
     ("/title [name]", "Rename the current session"),
     ("/save [json|jsonl|md|html] [file] [redact]", "Export the session"),
-    ("/think [show|hide|level]", "Thinking visibility / effort"),
+    ("/think [show|hide|on|off]", "Thinking visibility (effort: /effort)"),
     ("/verbose [on|off|full]", "Tool-display verbosity"),
     ("/trace [on|off]", "Toggle debug trace"),
     ("/fast [on|off|status]", "Toggle fast mode"),
@@ -199,41 +199,52 @@ def cmd_save(app, value):
 # Control directives
 # --------------------------------------------------------------------------- #
 def cmd_think(app, value):
-    level = value.lower()
+    """Thinking visibility only; reasoning effort lives under /effort."""
+    level = str(value or "").strip().lower()
     if level in {"hide", "off"}:
         app._show_thinking = False
     elif level in {"show", "on"}:
         app._show_thinking = True
+    elif level:
+        app._error("usage: /think [show|hide|on|off]; "
+                   "use /effort for reasoning effort")
+        return
     for row in app.query(".thought-row"):
         row.display = app._show_thinking
-    if level and level not in {"hide", "off", "show", "on"}:
-        from ..efforts import levels_for
-        from ..llm import effort_support, sanitize_effort
-        provider, _, model_name = str(app.config.model).partition("/")
-        if level == "auto":
-            app.config.reasoning_effort = ""
-            app.config.reasoning_effort_auto = True
-            app._notice("reasoning effort → auto", SUCCESS)
-            return
-        fetched = levels_for(app.config, provider, model_name)
-        supported = effort_support(provider, model_name, fetched)
-        if level not in supported:
-            app._error(f"effort '{level}' unsupported by {provider}/{model_name}; "
-                       "use auto | " + " | ".join(sorted(supported)))
-            return
-        app.reasoning_level = level
-        app.config.reasoning_effort = sanitize_effort(
-            level, provider, model_name, fetched)
-        app.config.reasoning_effort_auto = False
-        app._notice(f"reasoning effort → {level}", SUCCESS)
-    else:
-        app._notice(f"thinking {'shown' if app._show_thinking else 'hidden'}", SUCCESS)
+    shown = getattr(app, "_show_thinking", True)
+    app._notice(f"thinking {'shown' if shown else 'hidden'}", SUCCESS)
+
+
+def _effort_usage(app):
+    """Compare complete provider counts; never average in a missing measurement."""
+    groups = {}
+    for receipt in app.session.ui_turns()[-24:]:
+        mode, model = receipt.get("effort_mode"), receipt.get("model")
+        if not (isinstance(mode, str) and mode and isinstance(model, str) and model):
+            continue
+        groups.setdefault((model, mode), []).append(receipt.get("reasoning_tokens"))
+    if not groups:
+        app._notice("No effort records yet. Run a turn, then use /effort usage.", DIM)
+        return
+    rows = []
+    for (model, mode), counts in sorted(groups.items()):
+        known = [n for n in counts if type(n) is int and 0 <= n <= 2**63 - 1]
+        rows.append((model, mode, f"{len(known)}/{len(counts)}",
+                     f"{sum(known):,}" if known else "—",
+                     f"{sum(known) / len(known):,.1f}" if known else "—"))
+    app._add_table(["model", "mode", "reported", "tokens", "avg/turn"], rows,
+                   "reasoning tokens · recent turns")
+    app._notice("Compare similar tasks. — means unreported. Use /effort to choose "
+                "adaptive or a lower level where supported.", DIM)
 
 
 def cmd_effort(app, value):
     level = str(value or "").strip().lower()
     if not level:
         app._show_effort()
+        return
+    if level == "usage":
+        _effort_usage(app)
         return
     if level in {"stats", "calibration"}:
         try:
@@ -258,9 +269,14 @@ def cmd_effort(app, value):
     provider, _, model_name = str(app.config.model).partition("/")
     supported = effort_support(
         provider, model_name, levels_for(app.config, provider, model_name))
-    if level != "auto" and level not in supported:
+    # Adaptive classification needs levels to pick from, so it is only
+    # offered when the model advertises any; provider auto always works.
+    choices = ["auto"] + (["adaptive"] if supported else []) + sorted(supported)
+    offered = level == "auto" or (level == "adaptive" and supported) \
+        or level in supported
+    if not offered:
         app._error(f"effort '{level}' unsupported by {provider}/{model_name}; "
-                   "use auto | " + " | ".join(sorted(supported)))
+                   "use " + " | ".join(choices))
         return
     app._apply_effort(level)
 
@@ -690,6 +706,7 @@ def cmd_config(app, value):
     total = f"{waits['request']:g}s" if waits["request"] else "off"
     app._add_table(["field", "value"], [
         ("model", cfg.model), ("mode", cfg.autonomy_mode),
+        ("reasoning effort", cfg.effort_mode),
         ("toolsets", ", ".join(sorted(cfg.toolsets))),
         ("catalog", cfg.tool_catalog_mode),
         ("max steps", str(cfg.max_steps) if cfg.max_steps else "unlimited"),
@@ -737,13 +754,9 @@ def cmd_toolsets(app, value):
 
 
 def cmd_reload_skills(app, value):
-    from ..skills import SkillRegistry
+    from ..skills import registry_for
 
-    roots = list(app.config.skills_dirs) + [
-        app.config.workdir / "skills",
-        Path(__file__).resolve().parent.parent.parent / "skills",
-    ]
-    app.agent.skills = SkillRegistry(roots, user_root=app.config.workdir / "skills")
+    app.agent.skills = registry_for(app.config)
     app._notice("skills reloaded", SUCCESS)
 
 
