@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 
 from my_agent.config import Config
-from my_agent.graph import Agent
+from my_agent.graph import CACHE_BOUNDARY, Agent
 from my_agent.sanitize import TURN_CACHE_FACTS
 from my_agent.session import Session
 from tests.test_deterministic import ScriptedLLM, response
@@ -43,6 +43,45 @@ class CacheAlignmentTests(unittest.TestCase):
         llm.api_mode = transport
         agent.llm = agent.context.llm = llm
         return agent, llm
+
+    def _wire_agent(self, *answers, session=None, **settings):
+        options = {
+            "model": "openai/offline",
+            "base_url": "https://provider.invalid/v1",
+            "api_key": "fixture",
+            "cache_aligned_context": False,
+            "preload_workspace_map": True,
+            "stable_system_prefix": True,
+            "stable_policy_prefix": True,
+            "prompt_cache": True,
+            "fallback_models": [],
+        }
+        options.update(settings)
+        agent = Agent(replace(self.config, **options), session=session)
+        self.addCleanup(agent.close)
+        requests = []
+        replies = iter(answers or ("done",) * 8)
+
+        def send(request):
+            requests.append(json.loads(request.content))
+            answer = next(replies)
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": answer}}]})
+
+        agent.llm.client.close()
+        agent.llm.client = httpx.Client(transport=httpx.MockTransport(send))
+        return agent, requests
+
+    def _plant_map_files(self) -> None:
+        (self.root / "AGENTS.md").write_text(
+            "Use the project formatter.\n", encoding="utf-8")
+        (self.root / "member.txt").write_text(
+            "sample notes\n", encoding="utf-8")
+        (self.root / "mcp").mkdir(exist_ok=True)
+        (self.root / "mcp" / "runner.txt").write_text(
+            "sample runner\n", encoding="utf-8")
+        (self.root / "a.txt").write_text("alpha sample\n", encoding="utf-8")
+        (self.root / "b.txt").write_text("beta sample\n", encoding="utf-8")
 
     def test_portable_prefix_keeps_project_rules_and_relocates_only_path(self) -> None:
         for model in ("openai/offline", "anthropic/offline", "nim/offline",
@@ -149,6 +188,142 @@ class CacheAlignmentTests(unittest.TestCase):
         self.assertIn("[steer] Inspect app.py", llm.calls[1][-1]["content"])
         self.assertIn("[Ember snapshot", llm.calls[1][-1]["content"])
         self.assertNotIn("[Ember snapshot", str(agent.session.messages))
+
+    def test_guided_turns_with_workspace_map_keep_system_prefix(self) -> None:
+        self._plant_map_files()
+        agent, requests = self._wire_agent("first done", "second done")
+        agent.run("Inspect a.txt")
+        agent.run("Inspect b.txt")
+        self.assertEqual(len(requests), 2)
+        first_system = requests[0]["messages"][0]["content"]
+        second_system = requests[1]["messages"][0]["content"]
+        self.assertEqual(first_system, second_system)
+        for system in (first_system, second_system):
+            self.assertNotIn("Harness awareness", system)
+            self.assertNotIn("- objective:", system)
+            self.assertIn("verification: unverified", system)
+            self.assertIn("Available skills", system)
+            self.assertLess(system.index("Autonomy mode:"),
+                            system.index("Available skills"))
+            self.assertLess(system.index(CACHE_BOUNDARY),
+                            system.index("Available skills"))
+            self.assertLess(system.index("Available skills"),
+                            system.index("Task state:"))
+        # The map stays on the first user message, in stored history, and in
+        # the replayed prefix of the second request.
+        for content in (requests[0]["messages"][1]["content"],
+                        requests[1]["messages"][1]["content"],
+                        agent.session.messages[0]["content"]):
+            self.assertIn("Inspect a.txt", content)
+            self.assertIn(
+                "Current workspace files (read-only names, no contents):", content)
+            self.assertIn("AGENTS.md", content)
+        self.assertEqual(requests[0]["messages"], requests[1]["messages"][:2])
+        self.assertIn("Inspect b.txt", requests[1]["messages"][-1]["content"])
+
+    def test_explicit_harness_request_and_reference_expansion_intent(self) -> None:
+        self._plant_map_files()
+        (self.root / "notes.txt").write_text(
+            "ember harness your tools agents.md mcp sandbox\n", encoding="utf-8")
+        agent, requests = self._wire_agent("aware", "plain")
+        agent.run("Review member.txt and explain what you can do in this harness")
+        agent.run("Inspect a.txt")
+        self.assertIn("Harness awareness", requests[0]["messages"][0]["content"])
+        self.assertNotIn("Harness awareness", requests[1]["messages"][0]["content"])
+        self.assertIn("member.txt", requests[0]["messages"][1]["content"])
+
+        # Trigger words that only arrive via an expanded reference are not
+        # the authored request; they stay on the user message, not the system.
+        expanded, expanded_requests = self._wire_agent("done")
+        expanded.run("Inspect @notes.txt")
+        self.assertIn("@notes.txt", expanded_requests[0]["messages"][1]["content"])
+        self.assertIn("ember harness", expanded_requests[0]["messages"][1]["content"])
+        self.assertNotIn(
+            "Harness awareness", expanded_requests[0]["messages"][0]["content"])
+        self.assertNotIn(
+            "- objective:", expanded_requests[0]["messages"][0]["content"])
+
+    def test_long_mapped_goal_deduplicates_objective_over_two_turns(self) -> None:
+        self._plant_map_files()
+        long_goal = ("Inspect the generic sample text and report its headings "
+                     * 16) + "in a.txt"
+        self.assertGreater(len(long_goal), 500)
+        agent, requests = self._wire_agent("first done", "second done")
+        agent.run(long_goal)
+        agent.run("Inspect b.txt")
+        first_system = requests[0]["messages"][0]["content"]
+        self.assertEqual(first_system, requests[1]["messages"][0]["content"])
+        self.assertNotIn("- objective:", first_system)
+        self.assertNotIn("Harness awareness", first_system)
+        first_user = requests[0]["messages"][1]["content"]
+        self.assertIn(long_goal, first_user)
+        self.assertIn("Current workspace files", first_user)
+
+    def test_distinct_long_objective_is_not_stripped(self) -> None:
+        agent, _requests = self._wire_agent()
+        stored = ("Inspect the generic sample and report its opening section "
+                  * 20) + "alpha"
+        self.assertGreater(len(stored), 500)
+        agent.task_state.update("objective", stored)
+        agent.task_state.update("constraints", "Keep the sample format stable.")
+        different = stored[: -len("alpha")] + "omega"
+        system = agent._system_prompt(different)
+        self.assertIn("- objective:", system)
+        self.assertIn("Keep the sample format stable.", system)
+        # An exact repeat of the stored long objective is still deduplicated.
+        self.assertNotIn("- objective:", agent._system_prompt(stored))
+
+    def test_changed_requirements_and_skills_stay_current(self) -> None:
+        self._plant_map_files()
+        agent, requests = self._wire_agent("one", "two", "three", "four", "five", "six")
+        agent.run("Implement the sample function in a.txt")
+        first_system = requests[-1]["messages"][0]["content"]
+        self.assertNotIn("Requirements (acceptance criteria)", first_system)
+
+        (self.root / "SPEC.md").write_text(
+            "Implement `sample()`.\n", encoding="utf-8")
+        agent.run("Implement the sample function in b.txt")
+        second_system = requests[-1]["messages"][0]["content"]
+        self.assertIn("Requirements (acceptance criteria)", second_system)
+        self.assertIn("sample()", second_system)
+        # Requirements are volatile tail text: the stable prefix is unchanged.
+        self.assertEqual(first_system.split(CACHE_BOUNDARY, 1)[0],
+                         second_system.split(CACHE_BOUNDARY, 1)[0])
+        self.assertLess(second_system.index(CACHE_BOUNDARY),
+                        second_system.index("Available skills"))
+        self.assertLess(second_system.index("Available skills"),
+                        second_system.index("Requirements (acceptance criteria)"))
+
+        agent.skills.create("sample-helper", "Summarize a sample input.",
+                            "Read the sample and summarize it.")
+        agent.run("Implement the sample function in a.txt")
+        third_system = requests[-1]["messages"][0]["content"]
+        self.assertIn("sample-helper", third_system)
+        self.assertIn("Summarize a sample input.", third_system)
+        self.assertNotIn("sample-helper", second_system)
+        self.assertEqual(second_system.split("Available skills", 1)[0],
+                         third_system.split("Available skills", 1)[0])
+        self.assertLess(third_system.index("Available skills"),
+                        third_system.index("Requirements (acceptance criteria)"))
+
+    def test_cache_opt_out_keeps_legacy_system_layout(self) -> None:
+        self._plant_map_files()
+        agent, _requests = self._wire_agent(prompt_cache=False)
+        agent.task_state.update("objective", "Inspect b.txt")
+        agent.memory.add("Inspect the sample memory note", "fact")
+        mapped_goal = (
+            "Inspect b.txt\n\nCurrent workspace files "
+            "(read-only names, no contents):\n"
+            '["AGENTS.md", "member.txt", "mcp/runner.txt"]\n'
+            "Use these paths for initial reads.")
+        system = agent._system_prompt(mapped_goal)
+        self.assertIn(str(self.root), system)
+        self.assertIn("- objective:", system)
+        self.assertNotIn("Harness awareness", system)
+        self.assertLess(system.index("Relevant memory:"),
+                        system.index("Available skills"))
+        self.assertLess(system.index("Available skills"),
+                        system.rindex("Autonomy mode:"))
 
     def test_warm_compaction_reuses_wire_prefix_and_never_executes_tools(self) -> None:
         agent = Agent(replace(self.config, eager_compact=True, compact_after=8,
