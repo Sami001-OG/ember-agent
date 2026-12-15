@@ -52,7 +52,8 @@ from .ui.branding import FIRE_FRAMES, LANDING_WIDTH, landing_hero, run_flame
 from .custom_commands import load_custom_commands
 from .ui.commands import COMMAND_REGISTRY, HANDLERS
 from .ui.events import HANDLERS as EVENT_HANDLERS
-from .ui.widgets import (ActivityGroup, AnswerBlock, Composer, ProgressRow,
+from .ui.widgets import (ActivityBar, ActivityGroup, ActivityPanel,
+                         AnswerBlock, Composer, ProgressRow,
                          ThoughtRow, ToolCard, UserMessage, WaitRow,
                          activity_category)
 from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
@@ -657,6 +658,61 @@ class AgentApp(App[None]):
     AgentApp.landing #sidebar { display: none; }
     AgentApp.sidebar-off #sidebar { display: none; }
 
+    /* ------------------------------------------------------ activity bar */
+    #activity-panel {
+        display: none;
+        height: auto;
+        max-height: 14;
+        width: 1fr;
+        padding: 0 1;
+        border: round $border2;
+        background: $surface3;
+    }
+    AgentApp.activity-open #activity-panel { display: block; }
+    AgentApp.short #activity-panel { max-height: 8; }
+    #activity-title { height: 1; color: $foreground; text-style: bold; }
+    #activity-rows { height: auto; }
+    .activity-row {
+        height: 1;
+        color: $secondary-text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    .activity-row:hover { color: $foreground; }
+    .activity-row.selected {
+        background: $selection;
+        color: $prompt-accent;
+        text-style: bold;
+    }
+    #activity-detail {
+        height: auto;
+        max-height: 6;
+        color: $foreground;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    #activity-hint { height: 1; color: $muted; }
+    #activity-bar {
+        height: 1;
+        width: 1fr;
+        padding: 0 1;
+        background: $surface2;
+    }
+    .activity-tab {
+        width: auto;
+        min-width: 9;
+        height: 1;
+        margin-right: 1;
+        padding: 0 1;
+        color: $muted;
+        text-wrap: nowrap;
+    }
+    .activity-tab:hover { color: $foreground; }
+    .activity-tab:focus { color: $foreground; text-style: bold underline; }
+    .activity-tab.active { color: $foreground; text-style: bold; }
+    .activity-tab.open { background: $selection; color: $prompt-accent; }
+    AgentApp.narrow .activity-tab { min-width: 5; margin-right: 0; padding: 0; }
+
     """
 
     BINDINGS = [
@@ -679,6 +735,11 @@ class AgentApp(App[None]):
         Binding("ctrl+m", "toggle_mini", "Mini mode", show=False),
         Binding("f6", "toggle_mini", "Mini mode", show=False),
         Binding("ctrl+t", "toggle_thinking", "Thinking", show=False),
+        Binding("alt+1", "activity_tab('agents')", "Agents panel", show=False),
+        Binding("alt+2", "activity_tab('shell')", "Shell panel", show=False),
+        Binding("alt+3", "activity_tab('tasks')", "Tasks panel", show=False),
+        Binding("alt+4", "activity_tab('logs')", "Logs panel", show=False),
+        Binding("f9", "toggle_activity", "Activity panel", show=False),
         Binding("ctrl+c", "quit", "Quit", priority=True),
     ]
 
@@ -760,6 +821,14 @@ class AgentApp(App[None]):
         self._last_visible = time.monotonic()
         self._last_update_text = ""
         self._model_activity_text = ""
+        self._activity_tab = "agents"
+        self._activity_open = False
+        self._activity_selected = ""
+        self._activity_items: list[dict[str, Any]] = []
+        self._activity_signature: tuple | None = None
+        self._activity_log_count = 0
+        self._activity_log_at = 0.0
+        self._activity_detail_text = ""
 
     def _begin_async(self) -> int:
         """Mint a token for a background task; newer work invalidates older."""
@@ -802,6 +871,8 @@ class AgentApp(App[None]):
                             yield Button("Sessions", id="landing-sessions", action="app.session_picker",
                                          compact=True, tooltip="Resume a session · Ctrl+R")
                         yield Static("", id="landing-detail", markup=False)
+                        yield ActivityPanel()
+                        yield ActivityBar()
             yield Static("", id="sidebar", markup=False)
 
     def _apply_context(self, stats: dict) -> float | None:
@@ -1228,6 +1299,22 @@ class AgentApp(App[None]):
                 self._execute_slash(self._suggestions[self._suggestion_rows.index(widget)])
             event.stop()
             return
+        if identifier.startswith("activity-tab-"):
+            self.action_activity_tab(identifier[len("activity-tab-"):])
+            event.stop()
+            return
+        if identifier.startswith("activity-row-"):
+            row_index = getattr(widget, "row_index", None)
+            if row_index is None:
+                suffix = identifier[len("activity-row-"):]
+                row_index = int(suffix) if suffix.isdigit() else 0
+            self.action_activity_select(int(row_index))
+            try:
+                widget.focus()
+            except Exception:  # noqa: BLE001
+                pass
+            event.stop()
+            return
         if identifier.startswith("effort-tab-"):
             self._apply_effort(identifier[len("effort-tab-"):])
             event.stop()
@@ -1291,6 +1378,10 @@ class AgentApp(App[None]):
 
     def _tick(self) -> None:
         self._apply_layout()
+        try:
+            self._update_activity_bar()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("activity bar update failed", exc_info=exc)
         try:
             if (self._landing and self.screen is self.default_screen
                     and not self.has_class("minimal")
@@ -1356,6 +1447,318 @@ class AgentApp(App[None]):
             widget.update(run_flame(frame, dark=dark, label=label, compact=compact))
         widget.display = state is not None
         self._run_indicator_frame = state
+
+    # ------------------------------------------------------------------ #
+    # Activity bar / inspection panel
+    # ------------------------------------------------------------------ #
+    def _activity_manager(self):
+        return getattr(self.agent, "subagent_manager", None)
+
+    def _activity_hub(self):
+        return getattr(self.agent, "activity_hub", None)
+
+    def _shell_items(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        processes = getattr(self.agent, "processes", None)
+        if processes is not None:
+            try:
+                for entry in processes.list():
+                    seen.add(str(entry["id"]))
+                    running = bool(entry.get("running"))
+                    try:
+                        tail = scrub(processes.log(str(entry["id"]), 3000))
+                    except Exception:  # noqa: BLE001
+                        tail = ""
+                    detail = "\n".join([
+                        f"command: {entry.get('command', '')}",
+                        f"status: {'running' if running else 'done'} · "
+                        f"exit {entry.get('returncode')} · "
+                        f"{float(entry.get('elapsed') or 0):.1f}s · "
+                        f"pid {entry.get('pid')}",
+                        tail[-2000:] if tail else "(no output yet)",
+                    ])
+                    items.append({
+                        "id": str(entry["id"]), "kind": "shell",
+                        "cancellable": running,
+                        "label": (f"{'●' if running else '○'} "
+                                  f"{_one_line(entry.get('command'), 64)} · "
+                                  f"exit {entry.get('returncode')} · "
+                                  f"{float(entry.get('elapsed') or 0):.1f}s"),
+                        "detail": detail,
+                    })
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("shell listing failed", exc_info=exc)
+        hub = self._activity_hub()
+        if hub is not None:
+            for record in hub.list_shells():
+                if record["id"] in seen:
+                    continue
+                running = record["status"] == "running"
+                detail = "\n".join([
+                    f"command: {record.get('command', '')}",
+                    f"status: {record['status']} · exit {record.get('exit_code')} · "
+                    f"{float(record.get('elapsed') or 0):.1f}s",
+                    (str(record.get("stdout") or "")[-1500:] or "(no stdout)"),
+                    (str(record.get("stderr") or "")[-1000:] or "(no stderr)"),
+                ])
+                items.append({
+                    "id": record["id"], "kind": "shell", "cancellable": running,
+                    "label": (f"{'●' if running else '○'} "
+                              f"{_one_line(record.get('command'), 64)} · "
+                              f"{record['status']} · "
+                              f"{float(record.get('elapsed') or 0):.1f}s"),
+                    "detail": detail,
+                })
+        return items
+
+    def _activity_items_for(self, tab: str) -> list[dict[str, Any]]:
+        if tab == "agents":
+            manager = self._activity_manager()
+            rows = manager.list() if manager is not None else []
+            items = []
+            for row in rows:
+                lineage = f"depth {row.get('depth', 0)}"
+                raw_conversation = row.get("conversation") or []
+                if isinstance(raw_conversation, str):
+                    conversation_lines = raw_conversation.splitlines()[-12:]
+                else:
+                    conversation_lines = [f"  {line}" for line in raw_conversation[-12:]]
+                detail = "\n".join([
+                    f"goal: {row.get('goal', '')}",
+                    f"model: {row.get('model', '')} · {lineage} · "
+                    f"parent {row.get('parent_id') or '—'}",
+                    f"status: {row.get('status')} · outcome "
+                    f"{row.get('outcome') or '—'} · verification "
+                    f"{row.get('verification') or '—'} · "
+                    f"{float(row.get('elapsed') or 0):.1f}s · "
+                    f"{row.get('tokens', 0)} tokens · "
+                    f"cost {row.get('cost') if row.get('cost') is not None else 'unknown'}",
+                    f"tools: {', '.join(row.get('toolsets') or []) or '—'} · "
+                    f"workspace: {row.get('workspace')} "
+                    f"{row.get('workspace_path') or ''}".strip(),
+                    f"error: {row.get('error') or '—'}",
+                    f"answer: {str(row.get('answer') or '')[-800:]}",
+                    "conversation:",
+                    *conversation_lines,
+                ])
+                items.append({
+                    "id": str(row["id"]), "kind": "agent",
+                    "cancellable": row.get("status") in {"queued", "running", "cancelling"},
+                    "label": (f"{'●' if row.get('status') in {'queued', 'running'} else '○'} "
+                              f"{_one_line(row.get('goal'), 52)} · {row.get('status')} · "
+                              f"{float(row.get('elapsed') or 0):.1f}s · "
+                              f"{row.get('tokens', 0)} tok"),
+                    "detail": detail,
+                })
+            return items
+        if tab == "shell":
+            return self._shell_items()
+        if tab == "tasks":
+            manager = getattr(self.agent, "tasks", None)
+            rows = manager.list() if manager is not None else []
+            return [{
+                "id": str(row["id"]), "kind": "task",
+                "cancellable": row.get("status") in {"queued", "running", "cancelling"},
+                "label": (f"{'●' if row.get('status') == 'running' else '○'} "
+                          f"{_one_line(row.get('prompt'), 56)} · {row.get('status')} · "
+                          f"{float(row.get('elapsed') or 0):.1f}s"),
+                "detail": "\n".join([
+                    f"prompt: {row.get('prompt', '')}",
+                    f"status: {row.get('status')} · {float(row.get('elapsed') or 0):.1f}s",
+                    f"error: {row.get('error') or '—'}",
+                    f"result: {str(row.get('result') or '')[-800:]}",
+                ]),
+            } for row in rows]
+        # logs
+        from .diagnostics import current_log_path, log_path_for, read_recent_logs
+
+        path = current_log_path() or log_path_for(self.config)
+        lines = read_recent_logs(path, limit=80)
+        self._activity_log_count = len(lines)
+        if not lines:
+            return [{"id": "", "kind": "log", "cancellable": False,
+                     "label": f"no log lines yet · {path}",
+                     "detail": f"Diagnostics file: {path}"}]
+        return [{
+            "id": f"line-{index}", "kind": "log", "cancellable": False,
+            "label": _one_line(line, 110), "detail": line,
+        } for index, line in enumerate(lines)]
+
+    def _activity_counts(self) -> dict[str, int]:
+        counts = {"agents": 0, "shell": 0, "tasks": 0, "logs": self._activity_log_count}
+        manager = self._activity_manager()
+        if manager is not None:
+            counts["agents"] = int(manager.snapshot().get("running", 0))
+        shell_running: set[str] = set()
+        processes = getattr(self.agent, "processes", None)
+        if processes is not None:
+            try:
+                shell_running.update(str(p["id"]) for p in processes.list()
+                                     if p.get("running"))
+            except Exception:  # noqa: BLE001
+                pass
+        hub = self._activity_hub()
+        if hub is not None:
+            shell_running.update(s["id"] for s in hub.list_shells()
+                                 if s["status"] == "running")
+        counts["shell"] = len(shell_running)
+        tasks = getattr(self.agent, "tasks", None)
+        if tasks is not None:
+            try:
+                counts["tasks"] = sum(
+                    1 for row in tasks.list()
+                    if row.get("status") in {"queued", "running", "cancelling"})
+            except Exception:  # noqa: BLE001
+                pass
+        now = time.monotonic()
+        if now - self._activity_log_at >= 1.0:
+            self._activity_log_at = now
+            try:
+                from .diagnostics import current_log_path, log_path_for, read_recent_logs
+
+                path = current_log_path() or log_path_for(self.config)
+                self._activity_log_count = len(read_recent_logs(path, limit=80))
+                counts["logs"] = self._activity_log_count
+            except Exception:  # noqa: BLE001
+                pass
+        return counts
+
+    def _update_activity_bar(self) -> None:
+        try:
+            bar = self.query_one("#activity-bar", ActivityBar)
+        except Exception:  # noqa: BLE001
+            return
+        bar.set_counts(self._activity_counts(), self._activity_tab,
+                       self._activity_open)
+        if self._activity_open:
+            self._refresh_activity_panel()
+
+    def action_activity_tab(self, tab: str = "agents") -> None:
+        tab = tab if tab in {"agents", "shell", "tasks", "logs"} else "agents"
+        if self._activity_open and self._activity_tab == tab:
+            self.action_activity_close()
+            return
+        self._activity_tab = tab
+        self._activity_open = True
+        self._activity_selected = ""
+        self._activity_signature = None
+        self.set_class(True, "activity-open")
+        self._update_activity_bar()
+
+    def action_toggle_activity(self) -> None:
+        if self._activity_open:
+            self.action_activity_close()
+        else:
+            self.action_activity_tab(self._activity_tab)
+
+    def action_activity_close(self) -> None:
+        self._activity_open = False
+        self.set_class(False, "activity-open")
+        self._update_activity_bar()
+
+    def action_activity_cycle(self, delta: int) -> None:
+        tabs = ["agents", "shell", "tasks", "logs"]
+        index = tabs.index(self._activity_tab) if self._activity_tab in tabs else 0
+        self.action_activity_tab(tabs[(index + int(delta)) % len(tabs)])
+
+    def action_activity_move(self, delta: int) -> None:
+        if not self._activity_items:
+            return
+        ids = [item["id"] for item in self._activity_items]
+        index = ids.index(self._activity_selected) if self._activity_selected in ids else 0
+        index = max(0, min(len(ids) - 1, index + int(delta)))
+        self._activity_selected = ids[index]
+        self._activity_signature = None
+        self._refresh_activity_panel()
+
+    def action_activity_select(self, index: int) -> None:
+        if 0 <= int(index) < len(self._activity_items):
+            self._activity_selected = self._activity_items[int(index)]["id"]
+            self._activity_signature = None
+            self._refresh_activity_panel()
+
+    def _selected_activity_item(self) -> dict[str, Any] | None:
+        for item in self._activity_items:
+            if item["id"] == self._activity_selected:
+                return item
+        return self._activity_items[0] if self._activity_items else None
+
+    def action_cancel_activity(self) -> None:
+        item = self._selected_activity_item()
+        if item is None:
+            return
+        if not item.get("cancellable"):
+            self._notice("nothing cancellable selected", DIM)
+            return
+        target = item["id"]
+        if item["kind"] == "agent":
+            manager = self._activity_manager()
+            done = bool(manager and manager.cancel(target))
+            self._notice(f"agent {target} cancelling" if done else
+                         "agent already finished", WARNING if done else DIM)
+        elif item["kind"] == "shell":
+            processes = getattr(self.agent, "processes", None)
+            hub = self._activity_hub()
+            done = False
+            if processes is not None and processes.get(target) is not None:
+                processes.kill(target)
+                done = True
+            elif hub is not None and hub.cancel_shell(target):
+                done = True
+            self._notice(f"shell {target} stopped" if done else
+                         "shell already finished", WARNING if done else DIM)
+        elif item["kind"] == "task":
+            tasks = getattr(self.agent, "tasks", None)
+            done = bool(tasks and tasks.cancel(target))
+            self._notice(f"task {target} cancelling" if done else
+                         "task already finished", WARNING if done else DIM)
+        self._activity_signature = None
+        self._update_activity_bar()
+
+    def _refresh_activity_panel(self) -> None:
+        try:
+            panel = self.query_one("#activity-panel", ActivityPanel)
+            rows_box = self.query_one("#activity-rows")
+            detail_widget = self.query_one("#activity-detail", Static)
+            title_widget = self.query_one("#activity-title", Static)
+        except Exception:  # noqa: BLE001
+            return
+        items = self._activity_items_for(self._activity_tab)
+        self._activity_items = items
+        if self._activity_selected not in {item["id"] for item in items}:
+            self._activity_selected = items[0]["id"] if items else ""
+        signature = (self._activity_tab, self._activity_selected,
+                     tuple((item["id"], item["label"]) for item in items[:8]))
+        selected = self._selected_activity_item()
+        title = f"{self._activity_tab.capitalize()} · {len(items)}"
+        if title_widget.render().plain != title:
+            title_widget.update(title)
+        if signature != self._activity_signature:
+            self._activity_signature = signature
+            pool = getattr(panel, "row_widgets", [])
+            for index, row in enumerate(pool):
+                if index < len(items):
+                    item = items[index]
+                    if row.render().plain != item["label"]:
+                        row.update(item["label"])
+                    row.set_class(item["id"] == self._activity_selected, "selected")
+                    row.display = True
+                else:
+                    row.display = False
+        detail = (chr(10).join(str(selected.get("detail") or "").splitlines()[:14])
+                  if selected else "")
+        if detail != self._activity_detail_text:
+            self._activity_detail_text = detail
+            detail_widget.update(detail or "nothing here yet")
+        panel.tooltip = "↑↓ select · Del cancels selected · Esc closes"
+
+    def _on_subagent_event(self, data: dict[str, Any]) -> None:
+        summary = str(data.get("summary") or "")
+        if summary:
+            self._last_update_text = summary
+        self._activity_signature = None
+        self._update_activity_bar()
 
     # ------------------------------------------------------------------ #
     # Transcript primitives
@@ -3265,4 +3668,12 @@ def run_tui(model: str | None = None, resume: str | None = None) -> None:
         from rich.console import Console
         Console(stderr=True).print(f"[red]ember: {exc}[/red]")
         return
-    AgentApp(cfg, session=session).run()
+    # Background-thread prints/writes are diverted to the diagnostics log;
+    # this (renderer) thread keeps the real terminal streams.
+    from .diagnostics import StdioGuard
+
+    guard = StdioGuard(app_thread_id=threading.get_ident()).install()
+    try:
+        AgentApp(cfg, session=session).run()
+    finally:
+        guard.restore()

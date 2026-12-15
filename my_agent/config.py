@@ -186,6 +186,9 @@ class Config:
     workspace_lease: bool = os.getenv("WORKSPACE_LEASE", "1") not in {"0", "false", "no"}
     # Background agents wait this long for the workspace before reporting busy.
     workspace_lease_wait: float = _float("WORKSPACE_LEASE_WAIT", 0.0)
+    # Internal: subagents/background agents skip parent-process MCP wiring.
+    # A real field (not a pinned attribute) so replace()/overridden() keep it.
+    _no_mcp: bool = field(default=False, repr=False)
 
     approval_timeout: int = _int("APPROVAL_TIMEOUT", 300)
     goal_max_turns: int = _int("GOAL_MAX_TURNS", 20)
@@ -262,6 +265,19 @@ class Config:
     compact_after: int = _int("COMPACT_AFTER", 24)  # message trigger in eager mode
     stream: bool = os.getenv("STREAM", "1") not in {"0", "false", "no"}
     log_level: str = os.getenv("LOG_LEVEL", "INFO").upper()
+    # Diagnostics are written to a rotating, credential-redacted file (never
+    # the terminal). Empty log_file = <session_dir>/logs/ember.log.
+    log_file: str = os.getenv("EMBER_LOG_FILE", "")
+    log_max_bytes: int = _int("EMBER_LOG_MAX_BYTES", 2_000_000)
+    log_backups: int = _int("EMBER_LOG_BACKUPS", 3)
+    http_log_level: str = os.getenv("HTTP_LOG_LEVEL", "WARNING").upper()
+    activity_bar: bool = os.getenv("EMBER_ACTIVITY_BAR", "1") not in {"0", "false", "no"}
+    # Subagent orchestration: lineage-capped fan-out (0 budgets disable).
+    subagent_max_concurrency: int = _int("SUBAGENT_MAX_CONCURRENCY", 3)
+    subagent_max_depth: int = _int("SUBAGENT_MAX_DEPTH", 2)
+    subagent_timeout: int = _int("SUBAGENT_TIMEOUT", 600)
+    subagent_token_budget: int = _int("SUBAGENT_TOKEN_BUDGET", 0)
+    subagent_cost_budget: float = _float("SUBAGENT_COST_BUDGET", 0.0)
 
     # Context window management
     context_window: int = _int("CONTEXT_WINDOW", 0)  # 0 = infer from model
@@ -354,6 +370,20 @@ class Config:
             raise ValueError("CONTEXT_OVERFLOW must be compact or stop")
         if self.unknown_cost_policy not in {"continue", "stop"}:
             raise ValueError("UNKNOWN_COST_POLICY must be continue or stop")
+        if not 1 <= self.subagent_max_concurrency <= 16:
+            raise ValueError("SUBAGENT_MAX_CONCURRENCY must be between 1 and 16")
+        if not 0 <= self.subagent_max_depth <= 5:
+            raise ValueError("SUBAGENT_MAX_DEPTH must be between 0 and 5")
+        if self.subagent_timeout < 0 or self.subagent_token_budget < 0 \
+                or not isfinite(float(self.subagent_cost_budget)) \
+                or self.subagent_cost_budget < 0:
+            raise ValueError("SUBAGENT_TIMEOUT, SUBAGENT_TOKEN_BUDGET and "
+                             "SUBAGENT_COST_BUDGET must be finite and nonnegative")
+        if self.log_max_bytes < 10_000 or not 0 <= self.log_backups <= 10:
+            raise ValueError("EMBER_LOG_MAX_BYTES must be at least 10000 and "
+                             "EMBER_LOG_BACKUPS between 0 and 10")
+        if self.http_log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("HTTP_LOG_LEVEL must be a logging level name")
         for name, value in (
             ("MAX_TURN_TOKENS", self.max_turn_tokens),
             ("MAX_TURN_COST", self.max_turn_cost),
@@ -463,12 +493,14 @@ _STRICT_INTS = (
     "MAX_STEPS", "TASK_TIMEOUT", "MAX_TURN_TOKENS", "MAX_TOOL_CALLS",
     "MAX_TOOL_CALLS_PER_STEP", "SESSION_RETENTION_DAYS", "SESSION_MAX_COUNT",
     "WORKER_MAX", "WORKER_PENDING", "WORKER_TIMEOUT", "SHELL_TIMEOUT",
-    "VERIFY_TIMEOUT",
+    "VERIFY_TIMEOUT", "SUBAGENT_MAX_CONCURRENCY", "SUBAGENT_MAX_DEPTH",
+    "SUBAGENT_TIMEOUT", "SUBAGENT_TOKEN_BUDGET", "EMBER_LOG_MAX_BYTES",
+    "EMBER_LOG_BACKUPS",
 )
 _STRICT_FLOATS = (
     "MAX_TURN_COST", "MAX_SESSION_COST", "WORKSPACE_LEASE_WAIT",
     "LLM_CONNECT_TIMEOUT", "LLM_HEADER_TIMEOUT", "LLM_READ_TIMEOUT",
-    "LLM_REQUEST_TIMEOUT",
+    "LLM_REQUEST_TIMEOUT", "SUBAGENT_COST_BUDGET",
 )
 
 

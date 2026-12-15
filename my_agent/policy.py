@@ -213,7 +213,7 @@ class PolicyGate:
             return "webfetch", digest
         if tool.name == "web_search":
             return "websearch", str(args.get("query", ""))
-        if tool.name in {"subagent", "delegate_task"}:
+        if tool.name in {"subagent", "delegate_task", "delegate_tasks"}:
             digest = hashlib.sha256(json.dumps(args, sort_keys=True,
                                                default=str).encode()).hexdigest()[:12]
             return "subagent", digest
@@ -289,7 +289,7 @@ class PolicyGate:
             return "Read a file"
         if tool.name in {"webfetch", "web_fetch", "http_request", "web_search"}:
             return "Access the network"
-        if tool.name in {"subagent", "delegate_task"}:
+        if tool.name in {"subagent", "delegate_task", "delegate_tasks"}:
             return "Start a subagent"
         if tool.name.startswith(("mcp__", "mcp_")):
             return "Call an MCP tool"

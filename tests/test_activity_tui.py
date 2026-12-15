@@ -1,0 +1,254 @@
+"""Activity bar/panel: counters, keyboard+mouse, cancel, busy, resize."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from my_agent import diagnostics
+from my_agent.activity import AgentLineage
+from my_agent.config import Config
+from my_agent.subagents import SubagentRecord
+from my_agent.tasks import BackgroundTask
+from my_agent.tui import AgentApp
+
+
+class ActivityTuiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._handlers = list(logging.getLogger().handlers)
+        self._excepthook = sys.excepthook
+        self._thread_hook = threading.excepthook
+
+    def tearDown(self) -> None:
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if handler not in self._handlers:
+                root.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        sys.excepthook = self._excepthook
+        threading.excepthook = self._thread_hook
+        diagnostics._LOG_PATH = None
+        diagnostics._HANDLER = None
+        self.tmp.cleanup()
+
+    def config(self) -> Config:
+        return Config(
+            workdir=self.root, session_dir=self.root / ".sessions",
+            memory_file=self.root / "memory.json",
+            goals_file=self.root / "goals.json",
+            permissions_file=self.root / "permissions.json",
+            mcp_config=self.root / "mcp.json",
+            custom_models_file=self.root / "custom_models.json",
+            log_file=str(self.root / "logs" / "ember.log"),
+            autonomy_mode="auto", auto_compact=False, toolsets={"core"},
+            tracing=False, calibrate_effort=False, background_tasks=True)
+
+    def run_app(self, scenario, size=(120, 40)) -> None:
+        async def wrapper() -> None:
+            app = AgentApp(self.config())
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    @staticmethod
+    def _seed_agent(app, agent_id="agent-seed", goal="seeded delegation"):
+        record = SubagentRecord(
+            id=agent_id, parent_id="root", root_id="root", depth=1,
+            goal=goal, model=app.config.model, toolsets=["core"],
+            status="running")
+        app.agent.subagent_manager._records[agent_id] = record
+        return record
+
+    @staticmethod
+    def _seed_shell(app, shell_id="fg-seed"):
+        hub = app.agent.activity_hub
+        event = hub.new_shell_cancel(shell_id)
+        hub.publish("shell.started", app.agent.lineage, label="sleep 30",
+                    shell_id=shell_id, command="sleep 30")
+        return event
+
+    def test_bar_is_permanent_at_bottom_with_live_counters(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            self._seed_agent(app)
+            self._seed_shell(app)
+            app._update_activity_bar()
+            await pilot.pause()
+            bar = app.query_one("#activity-bar")
+            self.assertIn("Agents 1",
+                          app.query_one("#activity-tab-agents").render().plain)
+            self.assertIn("Shell 1", app.query_one("#activity-tab-shell").render().plain)
+            # Absolute bottom: the bar ends at the screen's last row.
+            region = bar.region
+            self.assertGreaterEqual(region.y + region.height, app.size.height - 1)
+            self.assertTrue(app.query_one("#prompt"))
+            self.assertFalse(app.query_one("#activity-panel").display)
+
+        self.run_app(scenario)
+
+    def test_alt_keys_open_tabs_while_busy_and_escape_closes(self) -> None:
+        async def scenario(app, pilot):
+            app._busy = True  # panel must stay reachable during generation
+            await pilot.press("alt+2")
+            await pilot.pause()
+            self.assertTrue(app._activity_open)
+            self.assertEqual(app._activity_tab, "shell")
+            self.assertTrue(app.has_class("activity-open"))
+            panel = app.query_one("#activity-panel")
+            self.assertTrue(panel.display)
+            panel.focus()
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(app._activity_open)
+            app._busy = False
+
+        self.run_app(scenario)
+
+    def test_mouse_clicks_open_tabs_and_select_rows(self) -> None:
+        async def scenario(app, pilot):
+            self._seed_shell(app)
+            await pilot.click("#activity-tab-shell")
+            await pilot.pause()
+            self.assertTrue(app._activity_open)
+            self.assertEqual(app._activity_tab, "shell")
+            await pilot.click("#activity-row-0")
+            await pilot.pause()
+            selected = app._selected_activity_item()
+            self.assertEqual(selected["id"], "fg-seed")
+
+        self.run_app(scenario)
+
+    def test_bar_keyboard_left_right_cycles_and_toggles(self) -> None:
+        async def scenario(app, pilot):
+            bar = app.query_one("#activity-bar")
+            bar.focus()
+            await pilot.pause()
+            await pilot.press("right")
+            await pilot.pause()
+            self.assertEqual(app._activity_tab, "shell")
+            self.assertTrue(app._activity_open)
+            await pilot.press("right", "right")
+            await pilot.pause()
+            self.assertEqual(app._activity_tab, "logs")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertFalse(app._activity_open)
+
+        self.run_app(scenario)
+
+    def test_delete_cancels_only_the_selected_worker(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app)
+            other = self._seed_agent(app, "agent-other", "keep running")
+            outcome: dict = {}
+
+            async def cancel_selected():
+                app.action_activity_tab("agents")
+                await pilot.pause()
+                app._activity_selected = record.id
+                app.action_cancel_activity()
+                outcome["record_cancelled"] = record.cancel_event.is_set()
+                outcome["other_untouched"] = not other.cancel_event.is_set()
+
+            await cancel_selected()
+            self.assertTrue(outcome["record_cancelled"])
+            self.assertTrue(outcome["other_untouched"])
+            # Shell cancellation is per-process, not via the turn cancel.
+            event = self._seed_shell(app)
+            app.action_activity_tab("shell")
+            await pilot.pause()
+            app._activity_selected = "fg-seed"
+            app.action_cancel_activity()
+            self.assertTrue(event.is_set())
+            self.assertFalse(app.cancelled.is_set())
+
+        self.run_app(scenario)
+
+    def test_tasks_tab_lists_and_cancels_background_tasks(self) -> None:
+        async def scenario(app, pilot):
+            task = BackgroundTask(id="task-seed", prompt="seeded background job",
+                                  status="running")
+            app.agent.tasks.tasks["task-seed"] = task
+            app.action_activity_tab("tasks")
+            await pilot.pause()
+            selected = app._selected_activity_item()
+            self.assertEqual(selected["id"], "task-seed")
+            self.assertIn("seeded background job", selected["detail"])
+            app.action_cancel_activity()
+            self.assertTrue(task.stop.is_set())
+
+        self.run_app(scenario)
+
+    def test_logs_tab_reads_the_diagnostics_file(self) -> None:
+        path = diagnostics.configure_diagnostics(self.config(), interactive=True)
+        logging.getLogger("my_agent.test").info("visible-in-panel-marker")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+
+        async def scenario(app, pilot):
+            app.action_activity_tab("logs")
+            await pilot.pause()
+            rows = app._activity_items_for("logs")
+            self.assertTrue(any("visible-in-panel-marker" in row["label"]
+                                or "visible-in-panel-marker" in row["detail"]
+                                for row in rows))
+            self.assertTrue(path.is_file())
+
+        self.run_app(scenario)
+
+    def test_subagent_event_updates_panel_without_transcript_pollution(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            before = len(app._history)
+            app._on_event("subagent_event", {
+                "kind": "tool_start", "agent_id": "a1", "parent_id": "root",
+                "depth": 1, "goal": "child goal",
+                "summary": "tool: terminal",
+                "data": {"name": "terminal"},
+            })
+            await pilot.pause()
+            self.assertEqual(app._last_update_text, "tool: terminal")
+            self.assertLessEqual(len(app._history), before + 1)
+
+        self.run_app(scenario)
+
+    def test_resize_keeps_bar_and_composer_usable(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            self._seed_agent(app)
+            for width, height in ((34, 14), (80, 24), (160, 50)):
+                await pilot.resize_terminal(width, height)
+                await pilot.pause()
+                self.assertTrue(app.query_one("#activity-bar"))
+                self.assertTrue(app.query_one("#prompt"))
+                self.assertIn("Agents", app.query_one(
+                    "#activity-tab-agents").render().plain)
+
+        self.run_app(scenario)
+
+    def test_agent_lineage_is_recorded_on_the_app_agent(self) -> None:
+        async def scenario(app, pilot):
+            lineage = app.agent.lineage
+            self.assertEqual(lineage.depth, 0)
+            child = lineage.child("child-1")
+            self.assertEqual((child.parent_id, child.depth), (lineage.agent_id, 1))
+            self.assertIsInstance(child, AgentLineage)
+
+        self.run_app(scenario)
+
+
+if __name__ == "__main__":
+    unittest.main()

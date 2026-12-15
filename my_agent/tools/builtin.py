@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -358,6 +359,43 @@ def _run_with_cancel(ctx: ToolContext, args: list[str] | str, cwd: Path,
     return run_foreground(args, cwd, timeout, shell=shell, env=env, cancelled=ctx.cancelled)
 
 
+def _shell_cancel(ctx: ToolContext, command: str, label: str = ""):
+    """Register a foreground shell on the activity hub.
+
+    Returns ``(shell_id, cancelled_callable)``. The callable combines the
+    turn-level cancel with a per-shell event the activity panel can set to
+    stop just this command without ending the turn. ``finish`` publishes
+    the terminal record.
+    """
+    hub = getattr(ctx, "activity_hub", None)
+    lineage = getattr(ctx, "lineage", None)
+    shell_id = f"fg-{uuid.uuid4().hex[:10]}"
+    if hub is None:
+        return shell_id, ctx.cancelled, lambda result: None, None
+    cancel_event = hub.new_shell_cancel(shell_id)
+    display = label or command
+    hub.publish("shell.started", lineage, label=display[:200],
+                shell_id=shell_id, command=scrub(display)[:500])
+
+    def cancelled() -> bool:
+        return bool(cancel_event.is_set() or (ctx.cancelled and ctx.cancelled()))
+
+    def on_output(stream: str, chunk: str) -> None:
+        hub.publish("shell.output", lineage, label=display[:200],
+                    shell_id=shell_id, **{stream: redact(chunk)[-2000:]})
+
+    def finish(result: dict[str, Any]) -> None:
+        status = ("cancelled" if result.get("cancelled")
+                  else "timeout" if result.get("timed_out") else "done")
+        hub.publish("shell.finished", lineage, label=display[:200],
+                    shell_id=shell_id, command=scrub(display)[:500],
+                    status=status, exit_code=result.get("exit_code"),
+                    stdout=redact(result.get("stdout") or "")[-4000:],
+                    stderr=redact(result.get("stderr") or "")[-4000:])
+
+    return shell_id, cancelled, finish, on_output
+
+
 def _shell_tokens(command: str) -> list[str]:
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars="&|;")
@@ -429,8 +467,11 @@ def terminal(ctx: ToolContext, command: str, timeout: int = 0, cwd: str = "") ->
             if sandbox == "required" and isolation != "bwrap":
                 return denied_result("Required bubblewrap isolation could not be verified",
                                      "execution_policy")
-        result = _run_with_cancel(ctx, argv, workdir, limit,
-                                  shell=isolation == "none", env=sandbox_env())
+        _sid, combined_cancel, finish_shell, on_output = _shell_cancel(ctx, command)
+        result = run_foreground(argv, workdir, limit,
+                                shell=isolation == "none", env=sandbox_env(),
+                                cancelled=combined_cancel, on_output=on_output)
+        finish_shell(result)
         if result.get("cancelled"):
             return json_result(command=command, error="Command cancelled", cancelled=True)
         if result.get("timed_out"):
@@ -618,11 +659,16 @@ def execute_code(ctx: ToolContext, code: str, language: str = "python") -> str:
                              denial_code(findings))
     try:
         workspace = Path(ctx.config.workdir).resolve()
-        result = _run_with_cancel(
-            ctx, [sys.executable, "-I", "-c", _PYTHON_LIMIT_WRAPPER, code,
-                  str(workspace)],
+        _sid, combined_cancel, finish_shell, on_output = _shell_cancel(
+            ctx, code, label="python: " + code.strip().splitlines()[0][:120]
+            if code.strip() else "python")
+        result = run_foreground(
+            [sys.executable, "-I", "-c", _PYTHON_LIMIT_WRAPPER, code,
+             str(workspace)],
             workspace, ctx.config.shell_timeout, env=safe_env(),
+            cancelled=combined_cancel, on_output=on_output,
         )
+        finish_shell(result)
         if result.get("cancelled"):
             return json_result(error="Code execution cancelled", cancelled=True)
         if result.get("timed_out"):

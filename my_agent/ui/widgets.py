@@ -327,6 +327,115 @@ class ToolCard(Vertical):
         self.toggle_expanded()
 
 
+ACTIVITY_TABS = ("agents", "shell", "tasks", "logs")
+ACTIVITY_TAB_LABELS = {"agents": "Agents", "shell": "Shell",
+                       "tasks": "Tasks", "logs": "Logs"}
+
+
+class ActivityTab(Static):
+    """One focusable tab in the permanent bottom activity bar."""
+
+    can_focus = True
+
+    def __init__(self, tab: str, label: str) -> None:
+        self.tab = tab
+        super().__init__(label, id=f"activity-tab-{tab}",
+                         classes="activity-tab", markup=False)
+
+
+class ActivityBar(Horizontal):
+    """Permanent bottom bar beneath the model/effort/context footer."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("left", "activity_prev", "Previous tab", show=False),
+        Binding("right", "activity_next", "Next tab", show=False),
+        Binding("enter", "activity_toggle", "Toggle panel", show=False),
+        Binding("space", "activity_toggle", "Toggle panel", show=False),
+    ]
+
+    def __init__(self) -> None:
+        self.tabs: dict[str, ActivityTab] = {}
+        children = []
+        for tab in ACTIVITY_TABS:
+            widget = ActivityTab(tab, ACTIVITY_TAB_LABELS[tab])
+            self.tabs[tab] = widget
+            children.append(widget)
+        super().__init__(*children, id="activity-bar")
+
+    def set_counts(self, counts: dict[str, int], active: str, is_open: bool) -> None:
+        for tab, widget in self.tabs.items():
+            label = ACTIVITY_TAB_LABELS[tab]
+            count = int(counts.get(tab, 0))
+            text = f"{label} {count}"
+            if widget.render().plain != text:
+                widget.update(text)
+            widget.set_class(tab == active, "active")
+            widget.set_class(bool(is_open and tab == active), "open")
+
+    def action_activity_prev(self) -> None:
+        self.app.action_activity_cycle(-1)
+
+    def action_activity_next(self) -> None:
+        self.app.action_activity_cycle(1)
+
+    def action_activity_toggle(self) -> None:
+        self.app.action_activity_tab(getattr(self.app, "_activity_tab", "agents"))
+
+
+class ActivityRow(Static):
+    """One selectable row inside the activity inspection panel."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("enter", "activity_select", "Select", show=False),
+        Binding("space", "activity_select", "Select", show=False),
+    ]
+
+    def __init__(self, label: str, row_id: str, index: int) -> None:
+        self.row_index = index
+        super().__init__(label, id=row_id, classes="activity-row", markup=False)
+
+    def action_activity_select(self) -> None:
+        self.app.action_activity_select(self.row_index)
+
+
+class ActivityPanel(Vertical):
+    """Collapsible inspection panel opened from the activity bar."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("escape", "activity_close", "Close panel", show=False, priority=True),
+        Binding("delete", "activity_cancel", "Cancel selected", show=False, priority=True),
+        Binding("up", "activity_move(-1)", "Previous item", show=False, priority=True),
+        Binding("down", "activity_move(1)", "Next item", show=False, priority=True),
+    ]
+
+    def __init__(self) -> None:
+        self.title = Static("", id="activity-title", markup=False)
+        # Fixed pool: rows are updated in place, never remounted (mounting
+        # replacements races Textual's async child removal).
+        self.row_widgets = [ActivityRow("", f"activity-row-{index}", index)
+                            for index in range(8)]
+        for row in self.row_widgets:
+            row.display = False
+        self.rows = Vertical(*self.row_widgets, id="activity-rows")
+        self.detail = Static("", id="activity-detail", markup=False)
+        self.hint = Static("↑↓ select · Del cancels · Esc closes",
+                           id="activity-hint", markup=False)
+        super().__init__(self.title, self.rows, self.detail, self.hint,
+                         id="activity-panel")
+
+    def action_activity_close(self) -> None:
+        self.app.action_activity_close()
+
+    def action_activity_cancel(self) -> None:
+        self.app.action_cancel_activity()
+
+    def action_activity_move(self, delta: int) -> None:
+        self.app.action_activity_move(delta)
+
+
 class Composer(TextArea):
     """Multiline prompt: Enter sends, Ctrl+J inserts a newline."""
 

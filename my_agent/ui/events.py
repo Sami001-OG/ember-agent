@@ -151,6 +151,11 @@ def event_error(app, data):
         app._clear_live()
         app._error(data.get("text", ""))
 
+def event_subagent(app, data):
+        # Hierarchical subagent lifecycle: counters/panel only, never raw
+        # child events in the parent transcript.
+        app._on_subagent_event(data)
+
 HANDLERS = {
     "delta": event_delta,
     "stream_reset": lambda app, data: app._stream_reset(),
@@ -168,4 +173,5 @@ HANDLERS = {
     "turn_result": lambda app, data: app._turn_result(data),
     "status": event_status,
     "error": event_error,
+    "subagent_event": event_subagent,
 }

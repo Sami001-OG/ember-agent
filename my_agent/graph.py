@@ -70,6 +70,8 @@ from .verify import detect_command as detect_verify_command
 from .verify import run as run_verify
 from .workers import Task as WorkerTask
 from .workers import WorkerPool
+from .activity import ActivityHub, AgentLineage
+from .subagents import SubagentManager
 
 Emit = Callable[[str, dict[str, Any]], None] | None
 AskUser = Callable[[str, list[str] | None], str] | None
@@ -77,7 +79,7 @@ AskUser = Callable[[str, list[str] | None], str] | None
 # Tools whose successful execution changes workspace files.
 EDIT_TOOLS = {"write_file", "patch", "execute_code", "apply_patch"}
 # Tools that can change the workspace without returning a file diff.
-MUTATING_TOOLS = {"delegate_task", "background", "undo", "use_skill", "worktree"}
+MUTATING_TOOLS = {"delegate_task", "delegate_tasks", "background", "undo", "use_skill", "worktree"}
 # Only these tools are safe to run concurrently in one batch. `read_only`
 # alone is not enough: it describes provider visibility, not side effects
 # (task_state writes state and clarify asks the user).
@@ -201,6 +203,9 @@ Never claim an action succeeded without evidence.
 - Track progress for multi-phase work; use the existing plan if present. Ask
   with `clarify` when a decision cannot be inferred. Use `memory` for durable
   facts the user asks you to remember.
+- Delegate with `delegate_task`/`delegate_tasks` only when subtasks are
+  genuinely independent and would benefit from an isolated context or
+  parallel execution; handle simple requests yourself without delegating.
 - Cover every SPEC requirement, including named functions and library
   constraints. Use visible tests as evidence and check specified edge cases.
   If a check fails, fix the cause before repeating it. If the check command
@@ -255,18 +260,32 @@ class Agent:
         todos: TodoList | None = None,
         processes: ProcessManager | None = None,
         policy: PolicyGate | None = None,
+        lineage: AgentLineage | None = None,
+        activity_hub: ActivityHub | None = None,
+        subagent_manager: SubagentManager | None = None,
     ) -> None:
         from .tools.intelligence import register_all
 
         register_all()
         register_mcp_tools()
         self.config = config
+        self.activity_hub = activity_hub or ActivityHub()
+        self.lineage = lineage or AgentLineage.root()
+        self.subagent_manager = subagent_manager or SubagentManager(
+            config, hub=self.activity_hub)
+        # Children share this agent's manager/hub (one bounded semaphore,
+        # per-agent lineage) rather than minting their own processes-wide state.
+        if subagent_manager is not None:
+            self.activity_hub = subagent_manager.hub
         self.session = session or Session.new(config.session_dir)
         self.memory = memory or Memory(config.memory_file)
         self.todos = todos or TodoList()
         if session is not None and getattr(session, "todos", None):
             self.todos.load(session.todos)
-        self.processes = processes or ProcessManager(config.workdir, config.max_output)
+        self.processes = processes or ProcessManager(
+            config.workdir, config.max_output,
+            on_event=lambda kind, data: self.activity_hub.publish(
+                kind, self.lineage, **data))
         self.skills = registry_for(config)
         self.policy = policy or PolicyGate(config)
         self.task_state = TaskState(config.session_dir / "task_state.sqlite",
@@ -629,6 +648,8 @@ class Agent:
             read_cache=read_cache,
 
             ask_user=ask_user, emit=emit, cancelled=cancelled,
+            lineage=self.lineage, activity_hub=self.activity_hub,
+            subagents=self.subagent_manager,
         )
         self.hooks.emit("session_start",
                         {"goal": goal[:500], "session": self.session.id}, ctx)
@@ -2527,8 +2548,17 @@ class Agent:
                         and self.config.credential_refresh_command
                         and self.config.sandbox != "required"):
                     try:
-                        subprocess.run(self.config.credential_refresh_command,
-                                       shell=True, timeout=60, check=False)
+                        # Captured (never inherited): a refresh script's output
+                        # must not splash onto an interactive terminal.
+                        refreshed = subprocess.run(
+                            self.config.credential_refresh_command,
+                            shell=True, timeout=60, check=False,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace")
+                        if refreshed.stdout or refreshed.stderr:
+                            logger.debug("credential refresh output: %s%s",
+                                         scrub(refreshed.stdout)[:500],
+                                         scrub(refreshed.stderr)[:500])
                         self._emit(emit, "status", {"text": "credentials refreshed"})
                     except Exception as refresh_exc:  # noqa: BLE001
                         self._emit(emit, "status", {
@@ -3188,10 +3218,30 @@ class Agent:
         quiet_config = replace(
             self.config, background_tasks=False,
             workspace_lease_wait=max(self.config.workspace_lease_wait, 300.0))
+        child = self.lineage.child()
         agent = Agent(quiet_config, session=Session.new(
-            self.config.session_dir, f"background: {prompt[:40]}"))
+            self.config.session_dir, f"background: {prompt[:40]}"),
+            lineage=child, activity_hub=self.activity_hub,
+            subagent_manager=self.subagent_manager)
+        self.activity_hub.publish("task.started", child, label=prompt[:200],
+                                  prompt=prompt[:500])
+
+        def emit(kind: str, data: dict[str, Any]) -> None:
+            # Background turns stream into the activity hub/panel only; they
+            # never write individual events into the parent transcript.
+            if kind in {"tool_start", "tool_result", "status", "progress",
+                        "error", "final", "turn_result"}:
+                self.activity_hub.publish(
+                    f"task.{kind}", child, label=str(data.get("text") or
+                    data.get("name") or "")[:200],
+                    name=data.get("name"), text=str(data.get("text") or "")[:500])
+
         try:
-            answer = agent.run(prompt, ask_user=None, emit=None, cancelled=cancelled)
+            answer = agent.run(prompt, ask_user=None, emit=emit, cancelled=cancelled)
+            self.activity_hub.publish(
+                "task.finished", child, label=prompt[:200],
+                status="done" if agent.outcome == "complete" else "failed",
+                outcome=getattr(agent, "outcome", ""), prompt=prompt[:500])
             if agent.outcome != "complete":
                 return (f"INCOMPLETE ({agent.outcome}, verification="
                         f"{agent.last_verification}): {answer}")

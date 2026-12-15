@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 
@@ -50,7 +49,11 @@ def main() -> None:
 
         cfg = load_config()
         _apply_retention(cfg)
-        logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO))
+        # Interactive sessions: diagnostics go to the rotating log file,
+        # never onto the TUI canvas.
+        from .diagnostics import configure_diagnostics
+
+        configure_diagnostics(cfg, interactive=True)
         run_tui()
         return
     from .config import load_config
@@ -58,8 +61,9 @@ def main() -> None:
 
     cfg = load_config()
     _apply_retention(cfg)
-    level = getattr(logging, cfg.log_level, logging.INFO)
-    logging.basicConfig(level=level)
+    from .diagnostics import configure_diagnostics
+
+    configure_diagnostics(cfg, interactive=False)
     first = args[0]
     if first in {"help", "--help", "-h"}:
         app(["--help"])

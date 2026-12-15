@@ -148,7 +148,8 @@ def terminate_group(process: subprocess.Popen, grace: float = 0.5) -> None:
 
 def run_foreground(args: list[str] | str, cwd: Path, timeout: int, *,
                    shell: bool = False, env: dict[str, str] | None = None,
-                   cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+                   cancelled: Callable[[], bool] | None = None,
+                   on_output: Callable[[str, str], None] | None = None) -> dict[str, Any]:
     """Run a process that can actually be interrupted by ctx.cancelled."""
     proc = subprocess.Popen(
         args, shell=shell, executable=command_shell() if shell else None,
@@ -159,7 +160,7 @@ def run_foreground(args: list[str] | str, cwd: Path, timeout: int, *,
     stdout: list[str] = []
     stderr: list[str] = []
 
-    def drain(stream, sink: list[str]) -> None:
+    def drain(stream, sink: list[str], label: str = "") -> None:
         try:
             size = 0
             for chunk in iter(lambda: stream.read(16384), ""):
@@ -167,6 +168,11 @@ def run_foreground(args: list[str] | str, cwd: Path, timeout: int, *,
                     chunk = chunk[:2_000_000 - size]
                     sink.append(chunk)
                     size += len(chunk)
+                    if on_output is not None:
+                        try:
+                            on_output(label, chunk)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("shell output callback failed", exc_info=exc)
         except (OSError, ValueError):
             pass
         finally:
@@ -175,9 +181,9 @@ def run_foreground(args: list[str] | str, cwd: Path, timeout: int, *,
             except OSError:
                 pass
 
-    readers = [threading.Thread(target=drain, args=(proc.stdout, stdout),
+    readers = [threading.Thread(target=drain, args=(proc.stdout, stdout, "stdout"),
                                 daemon=True),
-               threading.Thread(target=drain, args=(proc.stderr, stderr),
+               threading.Thread(target=drain, args=(proc.stderr, stderr, "stderr"),
                                 daemon=True)]
     for reader in readers:
         reader.start()
@@ -225,7 +231,9 @@ class ProcessManager:
     def __init__(self, workdir: Path, max_output: int = 20000,
                  max_log_bytes: int = 4_000_000,
                  log_tail_bytes: int = 1_000_000,
-                 max_buffer_bytes: int = 2_000_000) -> None:
+                 max_buffer_bytes: int = 2_000_000,
+                 on_event: Callable[[str, dict[str, Any]], None] | None = None) -> None:
+        self.on_event = on_event
         self.workdir = workdir
         self.max_output = max_output
         self.max_log_bytes = max(1024, int(max_log_bytes))
@@ -281,6 +289,13 @@ class ProcessManager:
         entry = ManagedProcess(id=pid, command=command, process=process,
                                log_path=log_path)
         self.processes[pid] = entry
+        if self.on_event is not None:
+            try:
+                self.on_event("shell.started", {
+                    "shell_id": pid, "command": command, "pid": process.pid,
+                    "background": True})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("process event callback failed", exc_info=exc)
         reader = threading.Thread(
             target=self._collect, args=(entry, process.stdout, handle),
             daemon=True, name=f"proc-out-{pid}")
@@ -348,12 +363,16 @@ class ProcessManager:
             self.processes.clear()
 
     def list(self) -> list[dict[str, object]]:
+        now = time.time()
         return [
             {
                 "id": p.id,
                 "command": p.command,
                 "running": p.running,
                 "returncode": p.process.returncode,
+                "pid": p.process.pid,
+                "started": p.started,
+                "elapsed": round(now - p.started, 3),
             }
             for p in tuple(self.processes.values())
         ]
@@ -412,6 +431,14 @@ class ProcessManager:
 
     def kill(self, session_id: str) -> str:
         p = self._require(session_id)
+        if self.on_event is not None:
+            try:
+                self.on_event("shell.finished", {
+                    "shell_id": session_id, "command": p.command,
+                    "status": "cancelled", "exit_code": p.process.poll(),
+                    "elapsed": round(time.time() - p.started, 3)})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("process event callback failed", exc_info=exc)
         p.terminate()
         if p.process.stdin is not None:
             try:

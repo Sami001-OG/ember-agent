@@ -65,6 +65,8 @@ EXTRA_HELP = [
     ("/moa <prompt>", "Mixture-of-agents prompt"),
     ("/agents", "Show active agents and tasks"),
     ("/subagents", "Alias for /agents"),
+    ("/activity [agents|shell|tasks|logs]", "Open the activity panel tab"),
+    ("/logs", "Open the diagnostics log viewer"),
     ("/btw <question>", "Side question without changing the transcript"),
     ("/steer <text>", "Inject guidance into the active turn"),
     ("/followup <text>", "Queue a follow-up prompt"),
@@ -588,6 +590,22 @@ def cmd_agents(app, value):
     app.action_agent_picker()
 
 
+def cmd_activity(app, value):
+    tab = (value or "agents").strip().lower()
+    if tab not in {"agents", "shell", "tasks", "logs"}:
+        app._error("usage: /activity [agents|shell|tasks|logs]")
+        return
+    app.action_activity_tab(tab)
+
+
+def cmd_logs(app, value):
+    from ..diagnostics import current_log_path, log_path_for
+
+    path = current_log_path() or log_path_for(app.config)
+    app.action_activity_tab("logs")
+    app._notice(f"diagnostics log: {path}", DIM)
+
+
 def cmd_jobs(app, value):
     stats = app.agent.worker_pool.snapshot()
     if app.agent.tasks is not None:
@@ -803,7 +821,8 @@ HANDLERS = {
     "/subgoal": cmd_subgoal, "/loop": cmd_loop, "/heartbeat": cmd_heartbeat,
     "/cron": cmd_cron, "/learn": cmd_learn, "/review": cmd_review,
     "/refine": cmd_refine, "/moa": cmd_moa, "/agents": cmd_agents,
-    "/subagents": cmd_agents, "/jobs": cmd_jobs, "/btw": cmd_btw,
+    "/subagents": cmd_agents, "/activity": cmd_activity,
+    "/logs": cmd_logs, "/jobs": cmd_jobs, "/btw": cmd_btw,
     "/steer": cmd_steer, "/followup": cmd_followup,
     "/format": cmd_format,
     "/mini": cmd_mini,

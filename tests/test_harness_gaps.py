@@ -1007,9 +1007,10 @@ class GapTests(unittest.TestCase):
         captured: dict[str, object] = {}
 
         class FakeAgent:
-            def __init__(self, config, session=None):
+            def __init__(self, config, session=None, **kwargs):
                 captured["toolsets"] = config.toolsets
                 captured["config"] = config
+                captured["lineage"] = kwargs.get("lineage")
 
             def run(self, *a, **k):
                 return "ok"

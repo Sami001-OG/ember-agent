@@ -32,6 +32,10 @@ class ToolContext:
     ask_user: Callable[[str, list[str] | None], str] | None = None
     emit: Callable[[str, dict[str, Any]], None] | None = None
     cancelled: Callable[[], bool] | None = None
+    # Hierarchical activity/lineage for subagents, shell and background work.
+    lineage: Any = None
+    activity_hub: Any = None
+    subagents: Any = None
 
 
 @dataclass

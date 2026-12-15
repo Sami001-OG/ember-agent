@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import threading
-
 from ..session import search_sessions
 from .common import json_result
 from .registry import Tool, ToolContext, register
@@ -68,60 +66,67 @@ def clarify(ctx: ToolContext, question: str, options: list[str] | None = None) -
         return json_result(error=str(exc))
 
 
-_delegation_depth = 0
-_delegation_lock = threading.Lock()
+def _manager_and_lineage(ctx: ToolContext):
+    """Resolve the shared manager and this caller's lineage.
+
+    Lineage (not a process-wide counter) decides whether delegation is
+    allowed: siblings at the same depth never block each other, while a
+    child that would exceed the configured maximum depth is refused.
+    """
+    from ..activity import AgentLineage
+    from ..subagents import SubagentManager
+
+    lineage = getattr(ctx, "lineage", None) or AgentLineage.root("root")
+    manager = getattr(ctx, "subagents", None)
+    if manager is None:
+        hub = getattr(ctx, "activity_hub", None)
+        manager = SubagentManager(ctx.config, hub=hub)
+    return manager, lineage
 
 
 def delegate_task(ctx: ToolContext, goal: str, model: str = "",
-                  toolsets: list[str] | None = None) -> str:
-    """Run a focused subagent with its own context; returns its final answer."""
-    global _delegation_depth
-    with _delegation_lock:
-        if _delegation_depth >= 1:
-            return json_result(error="Recursive delegation is not allowed")
-        _delegation_depth += 1
-    try:
-        from ..graph import Agent  # local import avoids a circular dependency
-        from ..session import Session
+                  toolsets: list[str] | None = None,
+                  timeout: int = 0, token_budget: int = 0,
+                  cost_budget: float = 0.0, workspace: str = "shared") -> str:
+    """Run one focused subagent; returns a structured result.
 
-        allowed = set(toolsets or ["core", "web"])
-        if "all" in allowed:
-            allowed = {"core", "web"}
-        allowed.discard("intel")  # no recursive delegation
-        allowed.discard("mcp")
-        base = ctx.config
-        if model:
-            from ..models import ModelCatalog
-            base = ModelCatalog(base).configured(model)
-        sub_config = base.overridden(
-            toolsets=allowed,
-            max_steps=10,
-        )
-        sub_config.background_tasks = False
-        # The parent turn already holds the workspace writer lease. Taking it
-        # again from the same process would always conflict and make
-        # delegation unusable under the default lease. The parent lease still
-        # excludes other clients for the subagent's whole run.
-        sub_config.workspace_lease = False
-        sub_config._no_mcp = True  # type: ignore[attr-defined]
-        agent = Agent(sub_config, session=Session.new(sub_config.session_dir, f"sub: {goal[:40]}"))
-        try:
-            answer = agent.run(goal, ask_user=None, emit=None)
-            outcome = getattr(agent, "outcome", "complete")
-            return json_result(
-                goal=goal, answer=answer, outcome=outcome,
-                verification=getattr(agent, "last_verification", "unverified"),
-                ok=outcome == "complete",
-            )
-        finally:
-            close = getattr(agent, "close", None)
-            if callable(close):
-                close()
+    The subagent runs with its own session/context window under a child
+    lineage. Its lifecycle and tool events stream to the parent activity
+    hub (and the TUI activity panel) instead of running silently.
+    """
+    try:
+        manager, lineage = _manager_and_lineage(ctx)
+        config_budget_tokens = int(getattr(ctx.config, "subagent_token_budget", 0) or 0)
+        config_budget_cost = float(getattr(ctx.config, "subagent_cost_budget", 0.0) or 0.0)
+        result = manager.run_one(
+            lineage, goal, model=model, toolsets=toolsets,
+            timeout=int(timeout or 0),
+            token_budget=int(token_budget or config_budget_tokens),
+            cost_budget=float(cost_budget or config_budget_cost),
+            workspace=workspace,
+            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled)
+        return json_result(**result)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=f"Delegation failed: {exc}")
-    finally:
-        with _delegation_lock:
-            _delegation_depth -= 1
+
+
+def delegate_tasks(ctx: ToolContext, tasks: list | None = None,
+                   concurrency: int = 0, timeout: int = 0) -> str:
+    """Fan out independent subtasks concurrently and aggregate results.
+
+    Each item is a goal string or an object with goal/model/toolsets/
+    timeout/token_budget/cost_budget/workspace. Results come back in
+    input order with per-task status plus aggregate usage.
+    """
+    try:
+        manager, lineage = _manager_and_lineage(ctx)
+        result = manager.fan_out(
+            lineage, list(tasks or []), concurrency=int(concurrency or 0),
+            timeout=int(timeout or 0),
+            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled)
+        return json_result(**result)
+    except Exception as exc:  # noqa: BLE001
+        return json_result(error=f"Fan-out failed: {exc}")
 
 
 def use_skill(ctx: ToolContext, action: str = "invoke", name: str = "",
@@ -208,11 +213,27 @@ def register_intel() -> None:
          "required": ["action"]}, use_skill, "low", "intel",
     ))
     register(Tool(
-        "delegate_task", "Delegate a focused subtask to an independent subagent.",
+        "delegate_task", "Delegate one focused subtask to an independent "
+        "subagent with its own context. Use only for independent work that "
+        "benefits from isolation; handle simple requests yourself. "
+        "workspace: shared|readonly|worktree. token_budget/cost_budget=0 "
+        "(config default) disables that cap.",
         {"type": "object", "properties": {
             "goal": {"type": "string"}, "model": {"type": "string"},
-            "toolsets": {"type": "array", "items": {"type": "string"}}},
+            "toolsets": {"type": "array", "items": {"type": "string"}},
+            "timeout": {"type": "integer"}, "token_budget": {"type": "integer"},
+            "cost_budget": {"type": "number"}, "workspace": {"type": "string"}},
          "required": ["goal"]}, delegate_task, "medium", "intel",
+    ))
+    register(Tool(
+        "delegate_tasks", "Fan out independent subtasks to concurrent "
+        "subagents and aggregate structured results in input order. Use "
+        "when several independent subtasks can proceed in parallel; do "
+        "not delegate simple or strictly sequential work.",
+        {"type": "object", "properties": {
+            "tasks": {"type": "array", "items": {"type": "object"}},
+            "concurrency": {"type": "integer"}, "timeout": {"type": "integer"}},
+         "required": ["tasks"]}, delegate_tasks, "medium", "intel",
     ))
 
 
