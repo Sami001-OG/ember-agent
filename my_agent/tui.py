@@ -1962,9 +1962,9 @@ class AgentApp(App[None]):
             return
         seconds = int(silence)
         if self._wait_row is None:
-            # Finish the previous group first so this heartbeat cannot appear
-            # after a tool that arrives later but belongs before it.
-            self._end_activity()
+            # The execution group stays alive across heartbeat episodes:
+            # one unified, expandable component per execution stretch
+            # instead of a new fragment after every long model wait.
             self._wait_row = WaitRow()
             self._add(self._wait_row)
             self._wait_second = -1
@@ -2001,11 +2001,17 @@ class AgentApp(App[None]):
         self._history.append(f"({snippet})")
 
     def _add_progress(self, text: str) -> None:
-        """Show a model-chosen progress note outside the activity toggle."""
+        """Show a model-chosen progress note outside the activity toggle.
+
+        Progress is conversation-level narration, so it stays visible at
+        transcript level -- but while a turn is running it must not split
+        the unified execution group into a fragment per milestone.
+        """
         snippet = _one_line(text, 280)
         if not snippet:
             return
-        self._end_activity()
+        if not self._busy:
+            self._end_activity()
         self._add(ProgressRow(snippet))
         self._history.append(f"✻ {snippet}")
 
@@ -2019,7 +2025,11 @@ class AgentApp(App[None]):
             self._history.append(f"· {text}")
             self._refresh()
             return
-        self._end_activity()
+        # Plain notices during a running turn (status, context, steering)
+        # are part of the same execution stretch: keep the unified group
+        # alive. Titled notices are verdicts and remain major boundaries.
+        if title or not self._busy:
+            self._end_activity()
         content = Text()
         if getattr(self, "timestamps", False):
             content.append(time.strftime("[%H:%M] "), style=theme.variables["muted"])
@@ -2252,7 +2262,12 @@ class AgentApp(App[None]):
             err = str(data.get("stderr") or "").strip()
             if out:
                 lines = [_one_line(line, 220) for line in out.splitlines() if line.strip()]
-                return lines[:3] + ([f"… {len(lines) - 3} more lines"] if len(lines) > 3 else []), False
+                summary = lines[:3] + ([f"… {len(lines) - 3} more lines"]
+                                       if len(lines) > 3 else [])
+                code = data.get("exit_code")
+                if isinstance(code, int):
+                    summary.append(f"exit {code}")
+                return summary, False
             if err:
                 return [_one_line(line, 220) for line in err.splitlines()[:2]], True
             code = data.get("exit_code", 0)
@@ -2262,9 +2277,39 @@ class AgentApp(App[None]):
             return [_plural(total, "line") if isinstance(total, int)
                     else f"{total} lines"], False
         if name == "write_file":
+            if isinstance(data.get("added"), int) and isinstance(data.get("removed"), int):
+                return [f"+{data['added']} −{data['removed']}"], False
             return [f"wrote {data.get('bytes', '?')} bytes"], False
         if name == "patch":
+            if isinstance(data.get("added"), int) and isinstance(data.get("removed"), int):
+                return [f"+{data['added']} −{data['removed']}"], False
             return [f"changed {data.get('changed', '?')} chars"], False
+        if name == "apply_patch" and isinstance(data.get("applied"), list):
+            lines = []
+            for item in data["applied"][:4]:
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("path") or "file").replace("\\", "/").rsplit("/", 1)[-1]
+                if isinstance(item.get("added"), int):
+                    lines.append(f"{label} +{item['added']} −{item.get('removed', 0)}")
+                else:
+                    lines.append(f"{label} {item.get('action', 'changed')}")
+            return lines or [_plural(len(data["applied"]), "file")], False
+        if name == "delegate_tasks":
+            summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+            done = int(summary.get("done") or 0)
+            total = int(summary.get("total") or len(data.get("results") or []))
+            failed = int(summary.get("failed") or 0) + int(summary.get("cancelled") or 0) \
+                + int(summary.get("timeout") or 0)
+            line = f"Delegated {total} tasks · {done} done"
+            if failed:
+                line += f" · {failed} not completed"
+            lines = [line]
+            for item in (data.get("results") or [])[:3]:
+                if isinstance(item, dict):
+                    lines.append(_one_line(item.get("answer") or item.get("error")
+                                           or item.get("status"), 160))
+            return lines, failed > 0
         if name == "web_search":
             results = data.get("results") or []
             lines = [_plural(len(results), "result")]

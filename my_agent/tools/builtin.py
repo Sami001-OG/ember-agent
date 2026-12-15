@@ -131,15 +131,30 @@ def _write_workspace(target: Path, data: bytes) -> None:
     atomic_write_bytes(target, data, mode=mode)
 
 
+def _diffstat(old_text: str, new_text: str) -> tuple[int, int]:
+    """(added, removed) line counts for a text change, via SequenceMatcher."""
+    added = removed = 0
+    matcher = difflib.SequenceMatcher(
+        None, old_text.splitlines(), new_text.splitlines())
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "insert"}:
+            added += j2 - j1
+        if tag in {"replace", "delete"}:
+            removed += i2 - i1
+    return added, removed
+
+
 def write_file(ctx: ToolContext, path: str, content: str) -> str:
     try:
         target = safe_path(ctx.config.workdir, path)
         if is_control(target) or is_sensitive(target):
             return json_result(error="Refusing to write a protected path")
+        existing_text: str | None = "" if not target.is_file() else None
         if target.is_file():
             try:
                 with open(target, "r", encoding="utf-8", newline="") as handle:
                     existing = handle.read()
+                existing_text = existing
                 if existing == content:
                     return json_result(
                         path=str(target), bytes=len(content.encode()),
@@ -152,6 +167,9 @@ def write_file(ctx: ToolContext, path: str, content: str) -> str:
             invalidate_bytecode(target)
         report = {"path": str(target), "bytes": len(content.encode()),
                   "changed": True}
+        if existing_text is not None:
+            added, removed = _diffstat(existing_text, content)
+            report["added"], report["removed"] = added, removed
         if target.suffix == ".py":
             try:
                 compile(content, str(target), "exec")
@@ -230,8 +248,10 @@ def patch(ctx: ToolContext, path: str, old: str = "", new: str = "",
             return json_result(path=str(target), changed=False, mode=mode,
                                note="content unchanged")
         _write_workspace(target, result.encode("utf-8"))
+        added, removed = _diffstat(text, result)
         return json_result(path=str(target), changed=True, mode=mode,
-                           delta=len(result) - len(text))
+                           delta=len(result) - len(text),
+                           added=added, removed=removed)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=str(exc))
 
@@ -768,8 +788,15 @@ def apply_patch(ctx: ToolContext, patch_text: str) -> str:
                     if target.exists() else ""
             except OSError:
                 digest = ""
+            if operation == "add":
+                stat_old, stat_new = "", new
+            elif operation == "delete":
+                stat_old, stat_new = backups.get(target) or "", ""
+            else:
+                stat_old, stat_new = old, new
+            added, removed = _diffstat(stat_old, stat_new)
             changes.append({"action": operation, "path": str(target),
-                            "sha": digest})
+                            "sha": digest, "added": added, "removed": removed})
     except Exception as exc:  # noqa: BLE001
         for target, original in backups.items():
             try:

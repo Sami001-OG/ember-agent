@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -16,7 +18,10 @@ from my_agent.config import Config
 from my_agent.subagents import SubagentRecord
 from my_agent.tasks import BackgroundTask
 from my_agent.tui import AgentApp
+from my_agent.tools.builtin import apply_patch, patch, write_file
+from my_agent.tools.registry import ToolContext
 from my_agent.ui.subagent_view import SubagentScreen
+from my_agent.ui.widgets import ActivityGroup, ProgressRow
 
 
 class ActivityTuiTests(unittest.TestCase):
@@ -423,6 +428,72 @@ class ActivityTuiTests(unittest.TestCase):
             await pilot.press("up")  # parent is the main agent: back out
             await pilot.pause()
             self.assertNotIsInstance(app.screen, SubagentScreen)
+
+        self.run_app(scenario)
+
+    def test_execution_stays_one_unified_group_across_progress_and_waits(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._busy = True
+            app._add_user("build the chess engine")
+            app._on_event("tool_start", {
+                "id": "r1", "name": "read_file", "args": {"path": "a.py"}})
+            app._on_event("tool_result", {
+                "id": "r1", "name": "read_file", "result": '{"total_lines": 3}'})
+            # A long model wait (heartbeat row) must not fragment the group.
+            app._last_visible = time.monotonic() - 30
+            app._update_wait()
+            await pilot.pause()
+            self.assertIsNotNone(app._activity)
+            app._on_event("progress", {"text": "halfway through the engine"})
+            app._on_event("status", {"text": "Working on move generation"})
+            app._on_event("tool_start", {
+                "id": "r2", "name": "read_file", "args": {"path": "b.py"}})
+            app._on_event("tool_result", {
+                "id": "r2", "name": "read_file", "result": '{"total_lines": 5}'})
+            await pilot.pause()
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 1)
+            self.assertIn("2 reads", groups[0].summary.render().plain)
+            rows = list(app.query(ProgressRow))
+            self.assertEqual(len(rows), 1)
+            children = list(app._view().children)
+            self.assertLess(children.index(groups[0]), children.index(rows[0]))
+            app._busy = False
+
+        self.run_app(scenario)
+
+    def test_diffstat_and_card_summaries(self) -> None:
+        ctx = ToolContext(config=self.config())
+        created = json.loads(write_file(ctx, "mod.py", "one\ntwo\n"))
+        self.assertEqual((created["added"], created["removed"]), (2, 0))
+        updated = json.loads(write_file(ctx, "mod.py", "one\nthree\nfour\n"))
+        self.assertEqual((updated["added"], updated["removed"]), (2, 1))
+        patched = json.loads(patch(ctx, "mod.py", old="three", new="3"))
+        self.assertEqual((patched["added"], patched["removed"]), (1, 1))
+        applied = json.loads(apply_patch(
+            ctx, "*** Begin Patch\n*** Add File: extra.txt\n+alpha\n+beta\n"
+                 "*** End Patch"))
+        self.assertEqual(applied["applied"][0]["added"], 2)
+        self.assertEqual(applied["applied"][0]["removed"], 0)
+
+        async def scenario(app, pilot):
+            lines, _ = app._result_lines(
+                "patch", '{"added": 128, "removed": 24}')
+            self.assertEqual(lines, ["+128 −24"])
+            lines, _ = app._result_lines(
+                "terminal", '{"stdout": "ok\\n", "stderr": "", "exit_code": 0}')
+            self.assertEqual(lines[-1], "exit 0")
+            lines, failed = app._result_lines("delegate_tasks", json.dumps({
+                "summary": {"total": 3, "done": 2, "failed": 1},
+                "results": [{"answer": "a"}, {"answer": "b"},
+                            {"error": "boom"}]}))
+            self.assertIn("Delegated 3 tasks · 2 done", lines[0])
+            self.assertTrue(failed)
+            lines, _ = app._result_lines("apply_patch", json.dumps({
+                "applied": [{"path": "/x/orchestration.py", "action": "update",
+                             "added": 128, "removed": 24}]}))
+            self.assertEqual(lines, ["orchestration.py +128 −24"])
 
         self.run_app(scenario)
 
