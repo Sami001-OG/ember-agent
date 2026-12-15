@@ -11,19 +11,19 @@ from textual.theme import Theme
 # Palette
 # --------------------------------------------------------------------------- #
 
-ACCENT = "#B794F4"      # lavender
-TEXT = "#F5F5F5"        # soft white
-DIM = "#A1A1AA"         # muted gray
-FAINT = "#968BA6"       # faint text, gutters
+ACCENT = "#E97136"      # warm amber (plan vermilion)
+TEXT = "#F5EFE6"        # warm soft white
+DIM = "#A89C8F"         # warm muted gray
+FAINT = "#8F8474"       # faint warm text, gutters
 SUCCESS = "#91C99A"     # soft green
 WARNING = "#D9B36C"
 ERROR = "#E57373"
 BLUE = "#929292"
-BORDER = "#30283D"
-SELECTION = "#211A2D"
-SURFACE_ALT = "#07060B"
-SURFACE_RAISED = "#0D0A13"
-BORDER_SOFT = "#241C30"
+BORDER = "#2E2620"
+SELECTION = "#2A211A"
+SURFACE_ALT = "#070605"
+SURFACE_RAISED = "#120E0A"
+BORDER_SOFT = "#241C16"
 INFO = "#8FB8D9"
 
 THEME = Theme(
@@ -31,9 +31,9 @@ THEME = Theme(
     primary=ACCENT,
     secondary=BLUE,
     accent=ACCENT,
-    foreground="#F7F0FA",
-    background="#15121B",
-    surface="#15121B",
+    foreground="#F7F1E8",
+    background="#14100C",
+    surface="#14100C",
     panel=SELECTION,
     success=SUCCESS,
     warning=WARNING,
@@ -44,16 +44,16 @@ THEME = Theme(
         "border2": BORDER_SOFT,
         "muted": FAINT,
         "selection": SELECTION,
-        "surface2": "#201927",
-        "surface3": "#26202E",
-        "prompt-fill": "#241E31",
-        "user-fill": "#302339",
+        "surface2": "#1E1812",
+        "surface3": "#261E16",
+        "prompt-fill": "#1E1811",
+        "user-fill": "#2A2119",
         "prompt-accent": "#FFBE95",
-        "secondary-text": "#C9BFD3",
+        "secondary-text": "#CFC4B4",
         "heading": "#FFD1AE",
-        "progress-ink": "#EAD8F6",
+        "progress-ink": "#EDE3D3",
         "info": INFO,
-        "accent2": "#8E6BB8",
+        "accent2": "#B07A45",
     },
 )
 
@@ -79,10 +79,10 @@ THEME_LIGHT = Theme(
         "surface3": "#f1eadf",
         "prompt-fill": "#fffaf2",
         "user-fill": "#eee4f5",
-        "prompt-accent": "#7951a4",
+        "prompt-accent": "#A44622",
         "secondary-text": "#635950",
         "heading": "#963D27",
-        "progress-ink": "#4D3463",
+        "progress-ink": "#6B4A2F",
         "info": "#466b86",
         "accent2": "#8a5638",
     },

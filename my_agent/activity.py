@@ -110,13 +110,16 @@ class ActivityEvent:
 class ActivityHub:
     """Bounded, lock-guarded event bus plus derived shell state."""
 
-    def __init__(self, max_events: int = 4000) -> None:
+    def __init__(self, max_events: int = 4000, retention: int = 200) -> None:
         self._lock = threading.Lock()
         self._events: deque[ActivityEvent] = deque(maxlen=max(100, int(max_events)))
         self._seq = 0
         self._subscribers: dict[int, Callable[[ActivityEvent], None]] = {}
         self._shells: dict[str, dict[str, Any]] = {}
         self._shell_cancels: dict[str, threading.Event] = {}
+        self._shell_seq: dict[tuple[str, str], int] = {}
+        self._changes: list[dict[str, Any]] = []
+        self.retention = max(10, int(retention))
 
     # -- events -------------------------------------------------------- #
     def publish(self, kind: str, lineage: AgentLineage | None = None,
@@ -171,7 +174,28 @@ class ActivityHub:
             return True
         return event is not None
 
+    def release_shell_cancel(self, shell_id: str) -> None:
+        """Drop a finished shell's cancellation handle (retention hygiene)."""
+        with self._lock:
+            self._shell_cancels.pop(shell_id, None)
+            self._shell_seq = {key: value for key, value in self._shell_seq.items()
+                               if key[0] != shell_id}
+
+    def list_changes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(row) for row in self._changes]
+
     def _track_shell(self, event: ActivityEvent) -> None:
+        if event.kind == "change.recorded":
+            self._changes.append({
+                "path": str(event.data.get("path") or ""),
+                "action": str(event.data.get("action") or "changed"),
+                "added": event.data.get("added") or 0,
+                "removed": event.data.get("removed") or 0,
+                "agent_id": event.agent_id, "at": event.monotonic,
+            })
+            del self._changes[:-self.retention]
+            return
         if not event.kind.startswith("shell"):
             return
         shell_id = str(event.data.get("shell_id") or "")
@@ -188,19 +212,38 @@ class ActivityHub:
         if event.kind == "shell.output":
             for stream in ("stdout", "stderr"):
                 chunk = str(data.get(stream) or "")
-                if chunk:
-                    record[stream] = (record[stream] + "\n" + chunk)[-30_000:]
+                if not chunk:
+                    continue
+                seq = data.get("seq")
+                if isinstance(seq, int):
+                    key = (shell_id, stream)
+                    if seq <= self._shell_seq.get(key, 0):
+                        continue  # duplicate/redelivered chunk
+                    self._shell_seq[key] = seq
+                record[stream] = (record[stream] + chunk)[-60_000:] \
+                    if record[stream] else chunk[-60_000:]
         if event.kind == "shell.finished":
             record["status"] = str(data.get("status") or "done")
             record["exit_code"] = data.get("exit_code")
             record["elapsed"] = float(data.get("elapsed") or 0.0)
             for stream in ("stdout", "stderr"):
+                # Output events already accumulated the stream; the final
+                # tail is only a fallback for records that saw no output
+                # events (appending it again would duplicate text).
                 tail = str(data.get(stream) or "")
-                if tail:
-                    record[stream] = (record[stream] + "\n" + tail)[-30_000:] \
-                        if record[stream] else tail[-30_000:]
+                if tail and not record[stream]:
+                    record[stream] = tail[-60_000:]
+            self._shell_cancels.pop(shell_id, None)
+            self._prune_shells()
         elif event.kind == "shell.started":
             record["status"] = "running"
+
+    def _prune_shells(self) -> None:
+        finished = [r for r in self._shells.values() if r["status"] != "running"]
+        finished.sort(key=lambda r: float(r["started"]))
+        for record in finished[:max(0, len(finished) - self.retention)]:
+            self._shells.pop(record["id"], None)
+            self._shell_cancels.pop(record["id"], None)
 
     def list_shells(self) -> list[dict[str, Any]]:
         with self._lock:

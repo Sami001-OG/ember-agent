@@ -221,6 +221,9 @@ class ActivityTuiTests(unittest.TestCase):
             self.assertTrue(app._activity_open)
             await pilot.press("right", "right")
             await pilot.pause()
+            self.assertEqual(app._activity_tab, "changes")
+            await pilot.press("right")
+            await pilot.pause()
             self.assertEqual(app._activity_tab, "logs")
             await pilot.press("enter")
             await pilot.pause()
@@ -494,6 +497,92 @@ class ActivityTuiTests(unittest.TestCase):
                 "applied": [{"path": "/x/orchestration.py", "action": "update",
                              "added": 128, "removed": 24}]}))
             self.assertEqual(lines, ["orchestration.py +128 −24"])
+
+        self.run_app(scenario)
+
+    def test_replay_grouping_matches_live_grouping(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._in_replay = True  # what _replay_session sets
+            app._add_user("build")
+            app._on_event("tool_start", {
+                "id": "r1", "name": "read_file", "args": {"path": "a.py"}})
+            app._on_event("tool_result", {
+                "id": "r1", "name": "read_file", "result": '{"total_lines": 1}'})
+            app._add_progress("replayed milestone")
+            app._on_event("tool_start", {
+                "id": "r2", "name": "read_file", "args": {"path": "b.py"}})
+            app._on_event("tool_result", {
+                "id": "r2", "name": "read_file", "result": '{"total_lines": 2}'})
+            await pilot.pause()
+            self.assertEqual(len(list(app.query(ActivityGroup))), 1)
+            app._in_replay = False
+
+        self.run_app(scenario)
+
+    def test_panel_window_follows_selection_beyond_eight_rows(self) -> None:
+        async def scenario(app, pilot):
+            for index in range(12):
+                self._seed_agent(app, f"agent-{index:02d}", f"goal {index}")
+            app.action_activity_tab("agents")
+            await pilot.pause()
+            items = app._activity_items_for("agents")
+            target = items[10]
+            app._activity_selected = target["id"]
+            app._activity_signature = None
+            app._refresh_activity_panel()
+            await pilot.pause()
+            panel = app.query_one("#activity-panel")
+            visible = [row.render().plain for row in panel.row_widgets if row.display]
+            self.assertTrue(any("goal 1" in label or target["label"].split("·")[0].strip() in label
+                                for label in visible))
+            self.assertIn(target["label"][:20], "\n".join(visible))
+            self.assertIn("goal", app._selected_activity_item()["detail"])
+
+        self.run_app(scenario)
+
+    def test_changes_tab_activates_bar_until_viewed(self) -> None:
+        async def scenario(app, pilot):
+            hub = app.agent.activity_hub
+            hub.publish("change.recorded", app.agent.lineage,
+                        path="/x/mod.py", action="write", added=3, removed=1)
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertTrue(app.query_one("#activity-bar").display)
+            self.assertGreaterEqual(app._activity_counts()["changes"], 1)
+            app.action_activity_tab("changes")
+            await pilot.pause()
+            selected = app._selected_activity_item()
+            self.assertIn("mod.py", selected["detail"])
+            app.action_activity_close()
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
+
+        self.run_app(scenario)
+
+    def test_subagent_view_survives_event_buffer_trim(self) -> None:
+        async def scenario(app, pilot):
+            import time as _time
+
+            record = self._seed_agent(app, goal="long running child")
+            for index in range(1004):
+                record.note_event({"kind": "model_activity", "text": str(index)})
+            record.note_event({"kind": "final", "at": _time.monotonic(),
+                               "text": "tail answer"})
+            app.action_open_subagent(record.id)
+            await pilot.pause()
+            self.assertIn("tail answer", self._screen_text(app))
+            record.note_event({"kind": "final", "at": _time.monotonic(),
+                               "text": "later answer"})
+            await asyncio.sleep(0.5)
+            await pilot.pause()
+            self.assertIn("later answer", self._screen_text(app))
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SubagentScreen)
 
         self.run_app(scenario)
 

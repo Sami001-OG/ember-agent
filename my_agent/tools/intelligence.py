@@ -111,7 +111,10 @@ def delegate_task(ctx: ToolContext, goal: str, model: str = "",
 
 
 def delegate_tasks(ctx: ToolContext, tasks: list | None = None,
-                   concurrency: int = 0, timeout: int = 0) -> str:
+                   concurrency: int = 0, timeout: int = 0,
+                   token_budget: int = 0, cost_budget: float = 0.0,
+                   aggregate_token_budget: int = 0,
+                   aggregate_cost_budget: float = 0.0) -> str:
     """Fan out independent subtasks concurrently and aggregate results.
 
     Each item is a goal string or an object with goal/model/toolsets/
@@ -122,7 +125,10 @@ def delegate_tasks(ctx: ToolContext, tasks: list | None = None,
         manager, lineage = _manager_and_lineage(ctx)
         result = manager.fan_out(
             lineage, list(tasks or []), concurrency=int(concurrency or 0),
-            timeout=int(timeout or 0),
+            timeout=int(timeout or 0), token_budget=int(token_budget or 0),
+            cost_budget=float(cost_budget or 0.0),
+            aggregate_token_budget=int(aggregate_token_budget or 0),
+            aggregate_cost_budget=float(aggregate_cost_budget or 0.0),
             parent_emit=ctx.emit, parent_cancelled=ctx.cancelled)
         return json_result(**result)
     except Exception as exc:  # noqa: BLE001
@@ -232,7 +238,10 @@ def register_intel() -> None:
         "not delegate simple or strictly sequential work.",
         {"type": "object", "properties": {
             "tasks": {"type": "array", "items": {"type": "object"}},
-            "concurrency": {"type": "integer"}, "timeout": {"type": "integer"}},
+            "concurrency": {"type": "integer"}, "timeout": {"type": "integer"},
+            "token_budget": {"type": "integer"}, "cost_budget": {"type": "number"},
+            "aggregate_token_budget": {"type": "integer"},
+            "aggregate_cost_budget": {"type": "number"}},
          "required": ["tasks"]}, delegate_tasks, "medium", "intel",
     ))
 

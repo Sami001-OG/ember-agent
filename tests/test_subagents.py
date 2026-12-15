@@ -12,7 +12,7 @@ from pathlib import Path
 from my_agent.activity import ActivityHub, AgentLineage
 from my_agent.config import Config
 from my_agent.subagents import SubagentManager
-from my_agent.tools.builtin import terminal
+from my_agent.tools.builtin import terminal, write_file
 from my_agent.tools.intelligence import delegate_task, delegate_tasks
 from my_agent.tools.registry import ToolContext
 
@@ -50,6 +50,12 @@ class FakeAgent:
                 emit("tool_result", {"name": "read_file", "result": "{}"})
             if "barrier" in goal and FakeAgent.barrier is not None:
                 FakeAgent.barrier.wait(timeout=10)
+            if "usage-live" in goal:
+                self.total_usage = {"prompt_tokens": 500, "completion_tokens": 50}
+                while not (cancelled and cancelled()):
+                    time.sleep(0.01)
+                self.outcome = "cancelled"
+                return "interrupted"
             if "sleepy" in goal or "wait-cancel" in goal:
                 while not (cancelled and cancelled()):
                     time.sleep(0.01)
@@ -312,6 +318,165 @@ class SubagentManagerTests(unittest.TestCase):
         worker.join(timeout=15)
         self.assertFalse(worker.is_alive())
         self.assertIn("cancelled", result_box["out"])
+
+    def test_nested_delegation_under_saturated_concurrency(self) -> None:
+        # Both slots held by parents blocked on their own children: without
+        # permit donation the children starve until timeout.
+        class NestedFake:
+            def __init__(self, config, session=None, lineage=None, hub=None,
+                         manager=None):
+                self.config, self.lineage, self.manager = config, lineage, manager
+                self.outcome, self.last_verification = "complete", "passed"
+                self.total_usage: dict[str, float] = {}
+
+            def run(self, goal, ask_user=None, emit=None, cancelled=None):
+                if goal.startswith("parent"):
+                    child = self.manager.run_one(
+                        self.lineage, "child job", timeout=20,
+                        parent_cancelled=cancelled)
+                    self.total_usage = {"prompt_tokens": 10,
+                                        "completion_tokens": 5}
+                    return f"child:{child['status']}:{child['answer']}"
+                time.sleep(0.05)
+                self.total_usage = {"prompt_tokens": 20, "completion_tokens": 5}
+                return "kid done"
+
+            def close(self):
+                pass
+
+        nested = SubagentManager(self.config, hub=self.hub,
+                                 agent_factory=NestedFake,
+                                 max_concurrency=2, max_depth=3)
+        started = time.monotonic()
+        result = nested.fan_out(self.root_lineage, ["parent a", "parent b"],
+                                concurrency=2, timeout=20)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result["summary"]["done"], 2)
+        self.assertTrue(all("kid done" in r["answer"] for r in result["results"]))
+
+    def test_fanout_inherits_config_budgets_and_call_timeout(self) -> None:
+        self.config.subagent_token_budget = 250
+        result = self.manager.fan_out(
+            self.root_lineage, ["token-hog job"], timeout=30)
+        item = result["results"][0]
+        self.assertEqual(item["status"], "cancelled")
+        self.assertEqual(item["usage"].get("prompt_tokens", 0) >= 300, True)
+        self.assertEqual(self.manager.get(item["id"]).token_budget, 250)
+        timed = self.manager.fan_out(
+            self.root_lineage, ["sleepy job"], timeout=0.3)
+        self.assertEqual(timed["results"][0]["status"], "timeout")
+
+    def test_aggregate_budget_cancels_whole_batch(self) -> None:
+        started = time.monotonic()
+        result = self.manager.fan_out(
+            self.root_lineage, ["token-hog one", "token-hog two"],
+            concurrency=2, timeout=30, aggregate_token_budget=300)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result["summary"]["cancelled"], 2)
+
+    def test_live_usage_visible_while_running(self) -> None:
+        results: dict[str, dict] = {}
+        thread = threading.Thread(target=lambda: results.update(
+            self.manager.run_one(self.root_lineage, "usage-live job", timeout=20)))
+        thread.start()
+        self.assertTrue(self._wait_for(lambda: any(
+            r["goal"] == "usage-live job" and r.get("usage", {}).get("prompt_tokens") == 500
+            for r in self.manager.list())))
+        running = next(r for r in self.manager.list()
+                       if r["goal"] == "usage-live job")
+        self.assertEqual(running["tokens"], 550)
+        self.assertTrue(self.manager.cancel(running["id"]))
+        thread.join(timeout=10)
+        self.assertEqual(results["status"], "cancelled")
+        self.assertEqual(self.manager.snapshot()["tokens_total"] >= 550, True)
+
+    def test_completed_records_are_retention_bounded(self) -> None:
+        manager = SubagentManager(self.config, hub=self.hub,
+                                  agent_factory=FakeAgent, retention=10)
+        for index in range(13):
+            manager.run_one(self.root_lineage, f"quick {index}")
+        self.assertLessEqual(len(manager.list()), 10)
+
+    def test_event_sequences_survive_buffer_trim(self) -> None:
+        from my_agent.subagents import SubagentRecord
+
+        record = SubagentRecord(id="seq-test", parent_id="root", root_id="root",
+                                depth=1, goal="g", model="m", toolsets=[])
+        for index in range(1005):
+            record.note_event({"kind": "status", "text": str(index)})
+        snapshot = record.events_snapshot()
+        self.assertEqual(len(snapshot), 1000)
+        self.assertEqual(snapshot[0]["seq"], 6)
+        self.assertEqual(snapshot[-1]["seq"], 1005)
+
+    def test_concurrent_writers_never_tear_a_file(self) -> None:
+        ctx = ToolContext(config=self.config)
+        barrier = threading.Barrier(2)
+        contents = ["A" * 50_000, "B" * 50_000]
+
+        def write(index):
+            barrier.wait(timeout=10)
+            write_file(ctx, "shared.txt", contents[index])
+
+        threads = [threading.Thread(target=write, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        final = (self.root / "shared.txt").read_text()
+        self.assertIn(final, contents)
+
+    def test_shell_nonzero_exit_is_failed_not_done(self) -> None:
+        ctx = ToolContext(config=self.config, lineage=self.root_lineage,
+                          activity_hub=self.hub, cancelled=lambda: False,
+                          subagents=self.manager)
+        out = json.loads(terminal(ctx, "false"))
+        self.assertEqual(out.get("exit_code"), 1)
+        record = self.hub.list_shells()[0]
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["exit_code"], 1)
+
+    def test_shell_registration_failure_settles_record(self) -> None:
+        from unittest import mock
+
+        ctx = ToolContext(config=self.config, lineage=self.root_lineage,
+                          activity_hub=self.hub, cancelled=lambda: False,
+                          subagents=self.manager)
+        with mock.patch("my_agent.tools.builtin.run_foreground",
+                        side_effect=OSError("cannot spawn")):
+            out = json.loads(terminal(ctx, "echo hi"))
+        self.assertIn("error", out)
+        record = self.hub.list_shells()[0]
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn(record["id"], self.hub._shell_cancels)
+
+    def test_shell_output_is_incremental_and_deduplicated(self) -> None:
+        import sys as _sys
+
+        from my_agent.tools.processes import run_foreground
+
+        arrivals: list[tuple[float, str, str]] = []
+        started = time.monotonic()
+        result = run_foreground(
+            [_sys.executable, "-c",
+             "import time; print('first', flush=True); time.sleep(2); print('second', flush=True)"],
+            self.root, 10,
+            on_output=lambda stream, chunk: arrivals.append(
+                (time.monotonic() - started, stream, chunk)))
+        self.assertEqual(result["exit_code"], 0)
+        self.assertTrue(arrivals)
+        self.assertLess(arrivals[0][0], 1.5)
+        self.assertIn("first", "".join(c for _, _, c in arrivals))
+        # Hub-side sequence dedup: redelivery must not duplicate text.
+        hub = ActivityHub()
+        hub.new_shell_cancel("s1")
+        hub.publish("shell.started", self.root_lineage, shell_id="s1", command="x")
+        for seq, chunk in ((1, "abc"), (1, "abc"), (2, "def")):
+            hub.publish("shell.output", self.root_lineage, shell_id="s1",
+                        seq=seq, stdout=chunk)
+        hub.publish("shell.finished", self.root_lineage, shell_id="s1", seq=9,
+                    status="done", exit_code=0, stdout="abcdef")
+        self.assertEqual(hub.list_shells()[0]["stdout"], "abcdef")
 
     def test_delegate_tools_use_lineage_from_context(self) -> None:
         ctx = ToolContext(config=self.config, lineage=self.root_lineage,

@@ -121,6 +121,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual({label for label, _ in sink}, {"stdout", "stderr"})
         self.assertTrue(any("background junk" in line for _, line in sink))
 
+    def test_log_cursor_survives_rotation_and_truncation(self) -> None:
+        log = self.root / "ember.log"
+        log.write_text("a\nb\nc\n")
+        cursor = diagnostics.log_cursor(log)
+        with log.open("a") as stream:
+            stream.write("d\ne\n")
+        count, _ = diagnostics.count_new_log_lines(log, cursor)
+        self.assertEqual(count, 2)
+        # Rotation: old file renamed away, fresh file created.
+        log.rename(self.root / "ember.log.1")
+        log.write_text("x\n")
+        with log.open("a") as stream:
+            stream.write("y\n")
+        count, cursor = diagnostics.count_new_log_lines(log, cursor)
+        self.assertEqual(count, 2)
+        # Truncation: size shrinks below the recorded offset.
+        log.write_text("only\n")
+        count, _ = diagnostics.count_new_log_lines(log, cursor)
+        self.assertEqual(count, 1)
+
     def test_read_recent_logs_missing_file_is_empty(self) -> None:
         self.assertEqual(
             diagnostics.read_recent_logs(self.root / "nope.log"), [])

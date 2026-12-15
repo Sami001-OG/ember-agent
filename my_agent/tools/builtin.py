@@ -116,19 +116,48 @@ def read_file(ctx: ToolContext, path: str, offset: int = 0, limit: int = 0) -> s
         return json_result(error=str(exc))
 
 
+import threading as _threading
+
+_WRITE_LOCKS: dict[str, _threading.Lock] = {}
+_WRITE_LOCKS_GUARD = _threading.Lock()
+
+
+def _path_write_lock(target: Path) -> _threading.Lock:
+    """Per-file lock serializing workspace writes within this process.
+
+    Sibling subagents share one workspace by default; without coordination
+    two writers can interleave/tear each other's files. The lock is held
+    only for the atomic replace itself -- stale-read patch conflicts still
+    surface as patch errors instead of silent corruption.
+    """
+    key = str(target.resolve())
+    with _WRITE_LOCKS_GUARD:
+        return _WRITE_LOCKS.setdefault(key, _threading.Lock())
+
+
+def _record_change(ctx: ToolContext, path: str, added: int, removed: int,
+                   action: str) -> None:
+    hub = getattr(ctx, "activity_hub", None)
+    if hub is not None:
+        hub.publish("change.recorded", getattr(ctx, "lineage", None),
+                    label=str(path)[:200], path=str(path)[:1000],
+                    action=action, added=int(added), removed=int(removed))
+
+
 def _write_workspace(target: Path, data: bytes) -> None:
     """Atomically replace a regular workspace file without widening its mode."""
     import stat
 
-    mode: int | None = None
-    if target.exists():
-        info = target.stat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"not a regular file: {target.name}")
-        mode = stat.S_IMODE(info.st_mode)
-        if not mode & stat.S_IWUSR:
-            raise PermissionError(f"file is read-only: {target.name}")
-    atomic_write_bytes(target, data, mode=mode)
+    with _path_write_lock(target):
+        mode: int | None = None
+        if target.exists():
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"not a regular file: {target.name}")
+            mode = stat.S_IMODE(info.st_mode)
+            if not mode & stat.S_IWUSR:
+                raise PermissionError(f"file is read-only: {target.name}")
+        atomic_write_bytes(target, data, mode=mode)
 
 
 def _diffstat(old_text: str, new_text: str) -> tuple[int, int]:
@@ -170,6 +199,7 @@ def write_file(ctx: ToolContext, path: str, content: str) -> str:
         if existing_text is not None:
             added, removed = _diffstat(existing_text, content)
             report["added"], report["removed"] = added, removed
+            _record_change(ctx, str(target), added, removed, "write")
         if target.suffix == ".py":
             try:
                 compile(content, str(target), "exec")
@@ -249,6 +279,7 @@ def patch(ctx: ToolContext, path: str, old: str = "", new: str = "",
                                note="content unchanged")
         _write_workspace(target, result.encode("utf-8"))
         added, removed = _diffstat(text, result)
+        _record_change(ctx, str(target), added, removed, mode)
         return json_result(path=str(target), changed=True, mode=mode,
                            delta=len(result) - len(text),
                            added=added, removed=removed)
@@ -394,24 +425,50 @@ def _shell_cancel(ctx: ToolContext, command: str, label: str = ""):
         return shell_id, ctx.cancelled, lambda result: None, None
     cancel_event = hub.new_shell_cancel(shell_id)
     display = label or command
+    started_at = time.monotonic()
     hub.publish("shell.started", lineage, label=display[:200],
                 shell_id=shell_id, command=scrub(display)[:500])
+    sequences: dict[str, int] = {"stdout": 0, "stderr": 0}
+    seq_lock = _threading.Lock()
+    finished = _threading.Event()
 
     def cancelled() -> bool:
         return bool(cancel_event.is_set() or (ctx.cancelled and ctx.cancelled()))
 
     def on_output(stream: str, chunk: str) -> None:
-        hub.publish("shell.output", lineage, label=display[:200],
-                    shell_id=shell_id, **{stream: redact(chunk)[-2000:]})
+        # Sequence-numbered slices: the hub drops redeliveries, and slicing
+        # keeps every piece inside the hub's per-value cleanliness cap
+        # without losing the tail of large chunks.
+        clean = redact(chunk)
+        for offset in range(0, len(clean), 2000):
+            with seq_lock:
+                sequences[stream] = sequences.get(stream, 0) + 1
+                seq = sequences[stream]
+            hub.publish("shell.output", lineage, label=display[:200],
+                        shell_id=shell_id, seq=seq,
+                        **{stream: clean[offset:offset + 2000]})
 
     def finish(result: dict[str, Any]) -> None:
-        status = ("cancelled" if result.get("cancelled")
-                  else "timeout" if result.get("timed_out") else "done")
+        if finished.is_set():
+            return
+        finished.set()
+        if result.get("error"):
+            status = "failed"
+        elif result.get("cancelled"):
+            status = "cancelled"
+        elif result.get("timed_out"):
+            status = "timeout"
+        elif result.get("exit_code") not in (0, None):
+            status = "failed"
+        else:
+            status = "done"
         hub.publish("shell.finished", lineage, label=display[:200],
                     shell_id=shell_id, command=scrub(display)[:500],
                     status=status, exit_code=result.get("exit_code"),
+                    elapsed=round(time.monotonic() - started_at, 3),
                     stdout=redact(result.get("stdout") or "")[-4000:],
                     stderr=redact(result.get("stderr") or "")[-4000:])
+        hub.release_shell_cancel(shell_id)
 
     return shell_id, cancelled, finish, on_output
 
@@ -449,6 +506,7 @@ def terminal(ctx: ToolContext, command: str, timeout: int = 0, cwd: str = "") ->
     limit = policy.decide(command, timeout) if policy else (
         timeout or ctx.config.shell_timeout)
     started = time.monotonic()
+    finish_shell = None
     try:
         blocked = hardline(command)
         if blocked:
@@ -520,6 +578,11 @@ def terminal(ctx: ToolContext, command: str, timeout: int = 0, cwd: str = "") ->
                            stdout=output,
                            stderr=errors)
     except Exception as exc:  # noqa: BLE001
+        if finish_shell is not None:
+            # The shell record was registered before the failure: settle it
+            # as failed instead of leaving it "running" forever.
+            finish_shell({"error": str(exc), "exit_code": -1,
+                          "stdout": "", "stderr": ""})
         from .common import error_class
         kind = error_class(exc)
         hint = ""
@@ -677,6 +740,7 @@ def execute_code(ctx: ToolContext, code: str, language: str = "python") -> str:
 
         return denied_result(f"Refusing code with unsafe pattern: {', '.join(findings)}",
                              denial_code(findings))
+    finish_shell = None
     try:
         workspace = Path(ctx.config.workdir).resolve()
         _sid, combined_cancel, finish_shell, on_output = _shell_cancel(
@@ -698,6 +762,9 @@ def execute_code(ctx: ToolContext, code: str, language: str = "python") -> str:
                            stdout=truncate(scrub(result["stdout"]), ctx.config.max_output),
                            stderr=truncate(scrub(result["stderr"]), ctx.config.max_output // 2))
     except Exception as exc:  # noqa: BLE001
+        if finish_shell is not None:
+            finish_shell({"error": str(exc), "exit_code": -1,
+                          "stdout": "", "stderr": ""})
         return json_result(error=str(exc))
 
 
@@ -808,6 +875,10 @@ def apply_patch(ctx: ToolContext, patch_text: str) -> str:
             except OSError:
                 pass
         return json_result(error=str(exc), applied=[], rolled_back=True)
+    for item in changes:
+        _record_change(ctx, str(item.get("path") or ""),
+                       int(item.get("added") or 0), int(item.get("removed") or 0),
+                       str(item.get("action") or "patch"))
     return json_result(applied=changes, files=len(changes))
 
 

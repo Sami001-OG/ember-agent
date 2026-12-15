@@ -269,7 +269,8 @@ class Agent:
         register_all()
         register_mcp_tools()
         self.config = config
-        self.activity_hub = activity_hub or ActivityHub()
+        self.activity_hub = activity_hub or ActivityHub(
+            retention=int(getattr(config, "activity_retention", 200) or 200))
         self.lineage = lineage or AgentLineage.root()
         self.subagent_manager = subagent_manager or SubagentManager(
             config, hub=self.activity_hub)

@@ -161,9 +161,22 @@ def run_foreground(args: list[str] | str, cwd: Path, timeout: int, *,
     stderr: list[str] = []
 
     def drain(stream, sink: list[str], label: str = "") -> None:
+        # read1 on the underlying buffered binary stream returns whatever
+        # one raw read yields instead of blocking to fill 16KiB (text-mode
+        # read(16384) waits for a full buffer/EOF) -- small incremental
+        # output from long-running commands reaches on_output immediately.
+        import codecs
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        raw_stream = getattr(stream, "buffer", stream)
+        read_once = getattr(raw_stream, "read1", None) or getattr(stream, "read1", stream.read)
         try:
             size = 0
-            for chunk in iter(lambda: stream.read(16384), ""):
+            while True:
+                piece = read_once(16384)
+                if not piece:
+                    break
+                chunk = decoder.decode(piece) if isinstance(piece, (bytes, bytearray)) else piece
                 if size < 2_000_000:
                     chunk = chunk[:2_000_000 - size]
                     sink.append(chunk)

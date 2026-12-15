@@ -500,16 +500,16 @@ class CommandHandlerCoverageTests(unittest.TestCase):
 
 
 class ThemeTests(unittest.TestCase):
-    def test_aubergine_and_lavender_tokens_are_consistent(self) -> None:
+    def test_warm_amber_tokens_are_consistent(self) -> None:
         from my_agent.tui import AgentApp
         from my_agent.ui.theme import BORDER, SELECTION, THEME
 
-        self.assertEqual(THEME.background, "#15121B")
-        self.assertEqual(THEME.primary, "#B794F4")
-        self.assertEqual(THEME.foreground, "#F7F0FA")
+        self.assertEqual(THEME.background, "#14100C")
+        self.assertEqual(THEME.primary, "#E97136")
+        self.assertEqual(THEME.foreground, "#F7F1E8")
         self.assertEqual(THEME.variables["heading"], "#FFD1AE")
-        self.assertEqual(BORDER, "#30283D")
-        self.assertEqual(SELECTION, "#211A2D")
+        self.assertEqual(BORDER, "#2E2620")
+        self.assertEqual(SELECTION, "#2A211A")
         css = AgentApp.CSS
         self.assertIn("$border", css)
         self.assertIn("$selection", css)

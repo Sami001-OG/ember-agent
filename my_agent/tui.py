@@ -685,12 +685,14 @@ class AgentApp(App[None]):
         color: $prompt-accent;
         text-style: bold;
     }
-    #activity-detail {
+    #activity-detail-box {
         height: auto;
         max-height: 6;
+        scrollbar-size-vertical: 1;
+    }
+    #activity-detail {
+        height: auto;
         color: $foreground;
-        text-wrap: nowrap;
-        overflow: hidden;
     }
     #activity-hint { height: 1; color: $muted; }
     #activity-bar {
@@ -739,7 +741,8 @@ class AgentApp(App[None]):
         Binding("alt+1", "activity_tab('agents')", "Agents panel", show=False),
         Binding("alt+2", "activity_tab('shell')", "Shell panel", show=False),
         Binding("alt+3", "activity_tab('tasks')", "Tasks panel", show=False),
-        Binding("alt+4", "activity_tab('logs')", "Logs panel", show=False),
+        Binding("alt+4", "activity_tab('changes')", "Changes panel", show=False),
+        Binding("alt+5", "activity_tab('logs')", "Logs panel", show=False),
         Binding("f9", "toggle_activity", "Activity panel", show=False),
         Binding("ctrl+c", "quit", "Quit", priority=True),
     ]
@@ -776,6 +779,7 @@ class AgentApp(App[None]):
         self._reasoning_text = ""
         self._reasoning_streamed = False
         self._reasoning_timer = None
+        self._reasoning_flush_pending = False
         self._history: list[str] = BoundedList(1000, max_chars=2_000_000)
         self._prompt_history: list[str] = BoundedList(200, max_chars=100_000)
         self._prompt_index = 0
@@ -826,10 +830,14 @@ class AgentApp(App[None]):
         self._activity_open = False
         self._activity_selected = ""
         self._activity_user_selected = False
+        self._activity_bar_pinned = False
+        self._in_replay = False
+        self._activity_window = 0
+        self._activity_changes_seen = 0
         self._activity_items: list[dict[str, Any]] = []
         self._activity_signature: tuple | None = None
         self._activity_log_count = 0
-        self._activity_log_baseline: int | None = None
+        self._activity_log_baseline: tuple[int, int] | None = None
         self._activity_log_at = 0.0
         self._activity_detail_text = ""
 
@@ -1583,16 +1591,36 @@ class AgentApp(App[None]):
                     f"result: {str(row.get('result') or '')[-800:]}",
                 ]),
             } for row in rows]
+        if tab == "changes":
+            hub = self._activity_hub()
+            rows = list(reversed(hub.list_changes())) if hub is not None else []
+            self._activity_changes_seen = len(rows)
+            items = []
+            for row in rows:
+                items.append({
+                    "id": f"{row.get('path')}:{row.get('at')}", "kind": "change",
+                    "cancellable": False,
+                    "label": (f"{_one_line(str(row.get('path') or '').replace(chr(92), '/').rsplit('/', 1)[-1], 40)} "
+                              f"+{row.get('added', 0)} −{row.get('removed', 0)} · "
+                              f"{row.get('action', 'changed')}"),
+                    "detail": "\n".join([
+                        f"path: {row.get('path', '')}",
+                        f"action: {row.get('action', '')} · "
+                        f"+{row.get('added', 0)} −{row.get('removed', 0)}",
+                    ]),
+                })
+            return items or [{"id": "", "kind": "change", "cancellable": False,
+                              "label": "no file changes recorded yet",
+                              "detail": "Edits made by tools in this session appear here."}]
         # logs
-        from .diagnostics import current_log_path, log_path_for, read_recent_logs
+        from .diagnostics import current_log_path, log_cursor, log_path_for, read_recent_logs
 
         path = current_log_path() or log_path_for(self.config)
         lines = read_recent_logs(path, limit=80)
         # Viewing the logs marks them seen: the Logs counter (and therefore
-        # bar visibility) only counts lines written after this point.
-        from .diagnostics import count_log_lines
-
-        self._activity_log_baseline = count_log_lines(path)
+        # bar visibility) only counts lines written after this point. The
+        # cursor is (inode, offset), so rotation cannot strand the count.
+        self._activity_log_baseline = log_cursor(path)
         self._activity_log_count = 0
         if not lines:
             return [{"id": "", "kind": "log", "cancellable": False,
@@ -1604,7 +1632,8 @@ class AgentApp(App[None]):
         } for index, line in enumerate(lines)]
 
     def _activity_counts(self) -> dict[str, int]:
-        counts = {"agents": 0, "shell": 0, "tasks": 0, "logs": self._activity_log_count}
+        counts = {"agents": 0, "shell": 0, "tasks": 0, "changes": 0,
+                  "logs": self._activity_log_count}
         manager = self._activity_manager()
         if manager is not None:
             counts["agents"] = int(manager.snapshot().get("running", 0))
@@ -1620,6 +1649,8 @@ class AgentApp(App[None]):
         if hub is not None:
             shell_running.update(s["id"] for s in hub.list_shells()
                                  if s["status"] == "running")
+            counts["changes"] = max(
+                0, len(hub.list_changes()) - int(getattr(self, "_activity_changes_seen", 0)))
         counts["shell"] = len(shell_running)
         tasks = getattr(self.agent, "tasks", None)
         if tasks is not None:
@@ -1633,16 +1664,19 @@ class AgentApp(App[None]):
         if now - self._activity_log_at >= 1.0:
             self._activity_log_at = now
             try:
-                from .diagnostics import count_log_lines, current_log_path, log_path_for
+                from .diagnostics import count_new_log_lines, current_log_path, log_cursor, log_path_for
 
                 path = current_log_path() or log_path_for(self.config)
-                total = count_log_lines(path)
                 if self._activity_log_baseline is None:
                     # History from previous sessions does not make Logs
                     # "active"; only lines written during this session do.
-                    self._activity_log_baseline = total
-                self._activity_log_count = max(
-                    0, total - self._activity_log_baseline)
+                    self._activity_log_baseline = log_cursor(path)
+                    self._activity_log_count = 0
+                else:
+                    # Baseline stays fixed until the Logs tab is viewed;
+                    # the returned cursor is intentionally not adopted here.
+                    self._activity_log_count, _cursor = count_new_log_lines(
+                        path, self._activity_log_baseline)
                 counts["logs"] = self._activity_log_count
             except Exception:  # noqa: BLE001
                 pass
@@ -1659,12 +1693,25 @@ class AgentApp(App[None]):
         # shell or background task, unseen log lines, or the panel itself
         # being open. At idle it takes no screen space at all.
         enabled = getattr(self.config, "activity_bar", True)
-        bar.display = bool(enabled and (self._activity_open or any(counts.values())))
+        bar.display = bool(enabled and (
+            self._activity_open or getattr(self, "_activity_bar_pinned", False)
+            or any(counts.values())))
         if self._activity_open:
             self._refresh_activity_panel()
 
+    def _pin_activity_bar(self) -> None:
+        """Reveal the bar because it is about to receive keyboard focus."""
+        if not getattr(self, "_activity_bar_pinned", False):
+            self._activity_bar_pinned = True
+            self._update_activity_bar()
+
+    def _unpin_activity_bar(self) -> None:
+        if getattr(self, "_activity_bar_pinned", False):
+            self._activity_bar_pinned = False
+            self._update_activity_bar()
+
     def action_activity_tab(self, tab: str = "agents") -> None:
-        tab = tab if tab in {"agents", "shell", "tasks", "logs"} else "agents"
+        tab = tab if tab in {"agents", "shell", "tasks", "changes", "logs"} else "agents"
         if self._activity_open and self._activity_tab == tab:
             self.action_activity_close()
             return
@@ -1672,6 +1719,7 @@ class AgentApp(App[None]):
         self._activity_open = True
         self._activity_selected = ""
         self._activity_user_selected = False
+        self._activity_window = 0
         self._activity_signature = None
         self.set_class(True, "activity-open")
         self._update_activity_bar()
@@ -1688,7 +1736,7 @@ class AgentApp(App[None]):
         self._update_activity_bar()
 
     def action_activity_cycle(self, delta: int) -> None:
-        tabs = ["agents", "shell", "tasks", "logs"]
+        tabs = ["agents", "shell", "tasks", "changes", "logs"]
         index = tabs.index(self._activity_tab) if self._activity_tab in tabs else 0
         self.action_activity_tab(tabs[(index + int(delta)) % len(tabs)])
 
@@ -1782,8 +1830,23 @@ class AgentApp(App[None]):
         self._activity_items = items
         if self._activity_selected not in {item["id"] for item in items}:
             self._activity_selected = items[0]["id"] if items else ""
-        signature = (self._activity_tab, self._activity_selected,
-                     tuple((item["id"], item["label"]) for item in items[:8]))
+        # Windowed rendering: the fixed widget pool shows the slice around
+        # the selection, so lists longer than the pool stay navigable and
+        # the selected row is always visible.
+        selected_index = next(
+            (i for i, item in enumerate(items)
+             if item["id"] == self._activity_selected), 0)
+        window = int(getattr(self, "_activity_window", 0) or 0)
+        page = 8
+        if selected_index < window:
+            window = selected_index
+        elif selected_index >= window + page:
+            window = selected_index - page + 1
+        window = max(0, min(window, max(0, len(items) - page)))
+        self._activity_window = window
+        visible = items[window:window + page]
+        signature = (self._activity_tab, self._activity_selected, window,
+                     tuple((item["id"], item["label"]) for item in visible))
         selected = self._selected_activity_item()
         title = f"{self._activity_tab.capitalize()} · {len(items)}"
         if title_widget.render().plain != title:
@@ -1792,16 +1855,16 @@ class AgentApp(App[None]):
             self._activity_signature = signature
             pool = getattr(panel, "row_widgets", [])
             for index, row in enumerate(pool):
-                if index < len(items):
-                    item = items[index]
+                if index < len(visible):
+                    item = visible[index]
+                    row.row_index = window + index
                     if row.render().plain != item["label"]:
                         row.update(item["label"])
                     row.set_class(item["id"] == self._activity_selected, "selected")
                     row.display = True
                 else:
                     row.display = False
-        detail = (chr(10).join(str(selected.get("detail") or "").splitlines()[:14])
-                  if selected else "")
+        detail = (str(selected.get("detail") or "") if selected else "")
         if detail != self._activity_detail_text:
             self._activity_detail_text = detail
             detail_widget.update(detail or "nothing here yet")
@@ -1868,6 +1931,7 @@ class AgentApp(App[None]):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("swallowed exception", exc_info=exc)
             self._reasoning_timer = None
+            self._reasoning_flush_pending = False
 
     def _stream_reasoning(self, text: str) -> None:
         """Put provider thinking in the normal, collapsible thought row."""
@@ -1880,10 +1944,16 @@ class AgentApp(App[None]):
         if self._reasoning_row is None:
             self._reasoning_row = ThoughtRow(self._reasoning_text)
             self._add_activity(self._reasoning_row, "thought")
-        if self._reasoning_timer is None:
-            self._reasoning_timer = self.set_timer(0.08, self._flush_reasoning)
+        if not self._reasoning_flush_pending:
+            # Flush on the next refresh cycle, not a timed delay: a timer
+            # raced pilot/test pauses on loaded platforms (Windows CI saw
+            # only the first chunk). call_after_refresh coalesces bursts
+            # the same way without the nondeterministic lag.
+            self._reasoning_flush_pending = True
+            self.call_after_refresh(self._flush_reasoning)
 
     def _flush_reasoning(self) -> None:
+        self._reasoning_flush_pending = False
         self._reasoning_timer = None
         if self._reasoning_row is not None:
             self._reasoning_row.set_text(self._reasoning_text)
@@ -1899,6 +1969,7 @@ class AgentApp(App[None]):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("swallowed exception", exc_info=exc)
             self._reasoning_timer = None
+            self._reasoning_flush_pending = False
 
     def _finish_reasoning(self, text: str) -> bool:
         if self._reasoning_timer is not None:
@@ -1907,6 +1978,7 @@ class AgentApp(App[None]):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("swallowed exception", exc_info=exc)
             self._reasoning_timer = None
+            self._reasoning_flush_pending = False
         if self._reasoning_row is not None or self._reasoning_streamed:
             final = text.strip() or self._reasoning_text
             if self._reasoning_row is not None:
@@ -2010,7 +2082,7 @@ class AgentApp(App[None]):
         snippet = _one_line(text, 280)
         if not snippet:
             return
-        if not self._busy:
+        if not (self._busy or getattr(self, "_in_replay", False)):
             self._end_activity()
         self._add(ProgressRow(snippet))
         self._history.append(f"✻ {snippet}")
@@ -2027,8 +2099,9 @@ class AgentApp(App[None]):
             return
         # Plain notices during a running turn (status, context, steering)
         # are part of the same execution stretch: keep the unified group
-        # alive. Titled notices are verdicts and remain major boundaries.
-        if title or not self._busy:
+        # alive. Replay counts as running for grouping (deterministic
+        # live/replay parity). Titled notices are verdicts (boundaries).
+        if title or not (self._busy or getattr(self, "_in_replay", False)):
             self._end_activity()
         content = Text()
         if getattr(self, "timestamps", False):
@@ -2675,6 +2748,7 @@ class AgentApp(App[None]):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("swallowed exception", exc_info=exc)
             self._reasoning_timer = None
+            self._reasoning_flush_pending = False
         self._turn_checks.clear()
         self.cancelled.clear()
         self._last_visible = time.monotonic()
@@ -3657,6 +3731,11 @@ class AgentApp(App[None]):
         self._refresh()
 
     def _replay_session(self) -> None:
+        # Grouping during replay must match live rendering: progress and
+        # plain notices keep the execution group alive exactly as they do
+        # while busy, instead of fragmenting on every replayed milestone.
+        _previous_replay = getattr(self, "_in_replay", False)
+        self._in_replay = True
         messages = self.session.messages[-40:]
         if len(self.session.messages) > len(messages):
             self._notice(f"showing the last {len(messages)} messages", FAINT)
@@ -3758,6 +3837,7 @@ class AgentApp(App[None]):
                 self._turn_result({**legacy, "show_verdict": True})
         if not self.session.messages:
             self._show_welcome()
+        self._in_replay = _previous_replay
 
 
 def run_tui(model: str | None = None, resume: str | None = None) -> None:

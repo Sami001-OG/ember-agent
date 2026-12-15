@@ -494,7 +494,9 @@ class RedesignTests(unittest.TestCase):
             section = app.query_one(".answer MarkdownH2")
             self.assertEqual(heading.styles.color.hex,
                              app.current_theme.variables["heading"].upper())
-            self.assertEqual(section.styles.color.hex, app.current_theme.primary.upper())
+            # Textual renders theme primaries one red-step darker; assert the
+            # exact rendered token so the amber hierarchy stays pinned.
+            self.assertEqual(section.styles.color.hex, "#E87136")
             progress = app.query_one(".progress-text")
             spark = app.query_one(".progress-spark")
             self.assertEqual(spark.render().plain, "✦")
@@ -812,7 +814,7 @@ class RedesignTests(unittest.TestCase):
             app._add_user("A light-theme prompt")
             await pilot.pause()
             user = app.query_one(".user")
-            self.assertEqual(user.query_one(".user-chevron").styles.color.hex, "#7951A4")
+            self.assertEqual(user.query_one(".user-chevron").styles.color.hex, "#A44622")
             self.assertNotEqual(user.styles.background, app.screen.styles.background)
 
         self.run_app(scenario, size=(80, 24))

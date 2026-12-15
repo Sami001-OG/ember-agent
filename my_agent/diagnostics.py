@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import sys
 import threading
 from pathlib import Path
@@ -115,6 +116,45 @@ def _install_exception_hooks(*, interactive: bool) -> None:
             getattr(args.thread, "name", "?"), exc_info=args)
 
     threading.excepthook = thread_hook
+
+
+def log_cursor(path: Path | str | None = None) -> tuple[int, int]:
+    """Rotation-proof cursor: (file identity/inode, byte offset)."""
+    target = Path(path) if path else _LOG_PATH
+    if target is None:
+        return (0, 0)
+    try:
+        stat = target.stat()
+        return (stat.st_ino, stat.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def count_new_log_lines(path: Path | str | None = None,
+                        cursor: tuple[int, int] = (0, 0)) -> tuple[int, tuple[int, int]]:
+    """New complete lines since *cursor*, correct across rotation.
+
+    Returns ``(count, new_cursor)``. A changed inode (rotation renames the
+    old file) or a shrunk size (truncation) restarts counting from the
+    beginning of the current file instead of going negative.
+    """
+    target = Path(path) if path else _LOG_PATH
+    if target is None:
+        return 0, (0, 0)
+    try:
+        stat = target.stat()
+    except OSError:
+        return 0, cursor
+    identity, size = stat.st_ino, stat.st_size
+    start = cursor[1] if cursor[0] == identity and size >= cursor[1] else 0
+    try:
+        with target.open("rb") as stream:
+            if start:
+                stream.seek(start, os.SEEK_SET)
+            data = stream.read()
+    except OSError:
+        return 0, (identity, size)
+    return data.count(b"\n"), (identity, size)
 
 
 def count_log_lines(path: Path | str | None = None) -> int:

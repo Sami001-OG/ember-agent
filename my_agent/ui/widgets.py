@@ -10,9 +10,10 @@ logger = logging.getLogger(__name__)
 import time
 from collections import Counter
 from collections.abc import Callable
+from typing import Any
 
 from rich.text import Text
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.binding import Binding
 from textual.widgets import Markdown, Static, TextArea
 
@@ -327,9 +328,9 @@ class ToolCard(Vertical):
         self.toggle_expanded()
 
 
-ACTIVITY_TABS = ("agents", "shell", "tasks", "logs")
+ACTIVITY_TABS = ("agents", "shell", "tasks", "changes", "logs")
 ACTIVITY_TAB_LABELS = {"agents": "Agents", "shell": "Shell",
-                       "tasks": "Tasks", "logs": "Logs"}
+                       "tasks": "Tasks", "changes": "Changes", "logs": "Logs"}
 
 
 class ActivityTab(Static):
@@ -362,6 +363,22 @@ class ActivityBar(Horizontal):
             self.tabs[tab] = widget
             children.append(widget)
         super().__init__(*children, id="activity-bar")
+
+    def focus(self, *args: Any, **kwargs: Any):
+        # Focusing the bar reveals it first: at idle the bar is hidden, and
+        # Textual refuses focus on a display:none widget, which used to make
+        # keyboard navigation unreachable until some activity appeared.
+        app = self.app
+        pin = getattr(app, "_pin_activity_bar", None)
+        if callable(pin):
+            pin()
+        return super().focus(*args, **kwargs)
+
+    def on_blur(self, event: Any) -> None:
+        app = self.app
+        unpin = getattr(app, "_unpin_activity_bar", None)
+        if callable(unpin):
+            unpin()
 
     def set_counts(self, counts: dict[str, int], active: str, is_open: bool) -> None:
         for tab, widget in self.tabs.items():
@@ -422,9 +439,13 @@ class ActivityPanel(Vertical):
             row.display = False
         self.rows = Vertical(*self.row_widgets, id="activity-rows")
         self.detail = Static("", id="activity-detail", markup=False)
+        # Details get their own scrollable viewport: full text is retained,
+        # the panel height stays bounded, and the mouse wheel scrolls it
+        # independently of the row list.
+        self.detail_box = VerticalScroll(self.detail, id="activity-detail-box")
         self.hint = Static("↑↓ select · Enter opens subagent · Del cancels · Esc closes",
                            id="activity-hint", markup=False)
-        super().__init__(self.title, self.rows, self.detail, self.hint,
+        super().__init__(self.title, self.rows, self.detail_box, self.hint,
                          id="activity-panel")
 
     def action_activity_close(self) -> None:

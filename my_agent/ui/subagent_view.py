@@ -71,6 +71,7 @@ class SubagentScreen(ModalScreen[None]):
         super().__init__()
         self.agent_id = agent_id
         self._rendered = 0
+        self._last_seq = 0
         self._tools: dict[str, dict[str, Any]] = {}
         self._live: Static | None = None
         self._live_row: AnswerBlock | None = None
@@ -184,6 +185,7 @@ class SubagentScreen(ModalScreen[None]):
 
     def _reset_transcript(self) -> None:
         self._rendered = 0
+        self._last_seq = 0
         self._tools = {}
         self._live = None
         self._live_row = None
@@ -244,16 +246,24 @@ class SubagentScreen(ModalScreen[None]):
             self._head_text = head
             head_widget.update(head)
         events = record.events_snapshot()
-        if len(events) < self._rendered:
+        # Sequence-based cursor: the retained buffer is capped (old events
+        # drop off), so buffer length stops growing while events keep
+        # arriving. Track the last rendered seq instead; if the buffer
+        # trimmed past unseen events, rebuild from what survives.
+        if events and self._last_seq and \
+                int(events[0].get("seq") or 0) > self._last_seq + 1:
             self._reset_transcript()
-        if self._rendered >= len(events):
+        fresh = [event for event in events
+                 if int(event.get("seq") or 0) > self._last_seq]
+        if not fresh:
             return
         was_bottom = view.scroll_y >= view.max_scroll_y - 1
-        for event in events[self._rendered:]:
+        for event in fresh:
             try:
                 self._render_event(event)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("subagent view render failed", exc_info=exc)
+            self._last_seq = max(self._last_seq, int(event.get("seq") or 0))
         self._rendered = len(events)
         if was_bottom:
             self.call_after_refresh(lambda: view.scroll_end(animate=False))

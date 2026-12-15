@@ -278,6 +278,7 @@ class Config:
     subagent_timeout: int = _int("SUBAGENT_TIMEOUT", 600)
     subagent_token_budget: int = _int("SUBAGENT_TOKEN_BUDGET", 0)
     subagent_cost_budget: float = _float("SUBAGENT_COST_BUDGET", 0.0)
+    activity_retention: int = _int("ACTIVITY_RETENTION", 200)
 
     # Context window management
     context_window: int = _int("CONTEXT_WINDOW", 0)  # 0 = infer from model
@@ -379,6 +380,8 @@ class Config:
                 or self.subagent_cost_budget < 0:
             raise ValueError("SUBAGENT_TIMEOUT, SUBAGENT_TOKEN_BUDGET and "
                              "SUBAGENT_COST_BUDGET must be finite and nonnegative")
+        if self.activity_retention < 10:
+            raise ValueError("ACTIVITY_RETENTION must be at least 10")
         if self.log_max_bytes < 10_000 or not 0 <= self.log_backups <= 10:
             raise ValueError("EMBER_LOG_MAX_BYTES must be at least 10000 and "
                              "EMBER_LOG_BACKUPS between 0 and 10")
@@ -495,7 +498,7 @@ _STRICT_INTS = (
     "WORKER_MAX", "WORKER_PENDING", "WORKER_TIMEOUT", "SHELL_TIMEOUT",
     "VERIFY_TIMEOUT", "SUBAGENT_MAX_CONCURRENCY", "SUBAGENT_MAX_DEPTH",
     "SUBAGENT_TIMEOUT", "SUBAGENT_TOKEN_BUDGET", "EMBER_LOG_MAX_BYTES",
-    "EMBER_LOG_BACKUPS",
+    "EMBER_LOG_BACKUPS", "ACTIVITY_RETENTION",
 )
 _STRICT_FLOATS = (
     "MAX_TURN_COST", "MAX_SESSION_COST", "WORKSPACE_LEASE_WAIT",
