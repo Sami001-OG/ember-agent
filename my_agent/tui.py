@@ -829,6 +829,7 @@ class AgentApp(App[None]):
         self._activity_items: list[dict[str, Any]] = []
         self._activity_signature: tuple | None = None
         self._activity_log_count = 0
+        self._activity_log_baseline: int | None = None
         self._activity_log_at = 0.0
         self._activity_detail_text = ""
 
@@ -1587,7 +1588,12 @@ class AgentApp(App[None]):
 
         path = current_log_path() or log_path_for(self.config)
         lines = read_recent_logs(path, limit=80)
-        self._activity_log_count = len(lines)
+        # Viewing the logs marks them seen: the Logs counter (and therefore
+        # bar visibility) only counts lines written after this point.
+        from .diagnostics import count_log_lines
+
+        self._activity_log_baseline = count_log_lines(path)
+        self._activity_log_count = 0
         if not lines:
             return [{"id": "", "kind": "log", "cancellable": False,
                      "label": f"no log lines yet · {path}",
@@ -1627,10 +1633,16 @@ class AgentApp(App[None]):
         if now - self._activity_log_at >= 1.0:
             self._activity_log_at = now
             try:
-                from .diagnostics import current_log_path, log_path_for, read_recent_logs
+                from .diagnostics import count_log_lines, current_log_path, log_path_for
 
                 path = current_log_path() or log_path_for(self.config)
-                self._activity_log_count = len(read_recent_logs(path, limit=80))
+                total = count_log_lines(path)
+                if self._activity_log_baseline is None:
+                    # History from previous sessions does not make Logs
+                    # "active"; only lines written during this session do.
+                    self._activity_log_baseline = total
+                self._activity_log_count = max(
+                    0, total - self._activity_log_baseline)
                 counts["logs"] = self._activity_log_count
             except Exception:  # noqa: BLE001
                 pass
@@ -1641,8 +1653,13 @@ class AgentApp(App[None]):
             bar = self.query_one("#activity-bar", ActivityBar)
         except Exception:  # noqa: BLE001
             return
-        bar.set_counts(self._activity_counts(), self._activity_tab,
-                       self._activity_open)
+        counts = self._activity_counts()
+        bar.set_counts(counts, self._activity_tab, self._activity_open)
+        # The bar exists only while something is active: a running agent,
+        # shell or background task, unseen log lines, or the panel itself
+        # being open. At idle it takes no screen space at all.
+        enabled = getattr(self.config, "activity_bar", True)
+        bar.display = bool(enabled and (self._activity_open or any(counts.values())))
         if self._activity_open:
             self._refresh_activity_panel()
 

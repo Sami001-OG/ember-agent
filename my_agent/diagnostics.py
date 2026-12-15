@@ -117,6 +117,21 @@ def _install_exception_hooks(*, interactive: bool) -> None:
     threading.excepthook = thread_hook
 
 
+def count_log_lines(path: Path | str | None = None) -> int:
+    """Total lines in the current log file (for new-activity detection)."""
+    target = Path(path) if path else _LOG_PATH
+    if target is None:
+        return 0
+    try:
+        size = target.stat().st_size
+        with target.open("rb") as stream:
+            if size > 8_388_608:
+                stream.seek(size - 8_388_608)
+            return stream.read().count(b"\n")
+    except (OSError, ValueError):
+        return 0
+
+
 def read_recent_logs(path: Path | str | None = None, *, limit: int = 80,
                      max_chars: int = 30_000) -> list[str]:
     """Return the newest redacted log lines (bounded) for the log viewer."""

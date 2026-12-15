@@ -90,9 +90,13 @@ class ActivityTuiTests(unittest.TestCase):
                     shell_id=shell_id, command="sleep 30")
         return event
 
-    def test_bar_is_permanent_at_bottom_with_live_counters(self) -> None:
+    def test_bar_hidden_until_activity_then_visible_with_counters(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)
+            app._update_activity_bar()
+            await pilot.pause()
+            # Nothing active: the bar takes no screen space at all.
+            self.assertFalse(app.query_one("#activity-bar").display)
             self._seed_agent(app)
             self._seed_shell(app)
             app._update_activity_bar()
@@ -105,7 +109,66 @@ class ActivityTuiTests(unittest.TestCase):
             region = bar.region
             self.assertGreaterEqual(region.y + region.height, app.size.height - 1)
             self.assertTrue(app.query_one("#prompt"))
+            self.assertTrue(app.query_one("#activity-bar").display)
             self.assertFalse(app.query_one("#activity-panel").display)
+
+        self.run_app(scenario)
+
+    def test_bar_hides_again_when_nothing_is_active(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app)
+            record.status = "done"  # completed alone is not "active"
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
+            # Opening the panel (e.g. /activity agents to inspect the
+            # completed agent) reveals the bar while it is open.
+            app.action_activity_tab("agents")
+            await pilot.pause()
+            self.assertTrue(app.query_one("#activity-bar").display)
+            app.action_activity_close()
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
+
+        self.run_app(scenario)
+
+    def test_new_log_lines_activate_the_bar_until_viewed(self) -> None:
+        async def scenario(app, pilot):
+            diagnostics.configure_diagnostics(app.config, interactive=True)
+            app._activity_log_baseline = None
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
+            logging.getLogger("my_agent.test").info("fresh activity line")
+            for handler in logging.getLogger().handlers:
+                handler.flush()
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertTrue(app.query_one("#activity-bar").display)
+            self.assertGreaterEqual(app._activity_counts()["logs"], 1)
+            # Viewing the logs marks them seen; with nothing else active
+            # the bar hides again.
+            app.action_activity_tab("logs")
+            await pilot.pause()
+            app.action_activity_close()
+            app._activity_log_at = 0.0
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
+
+        self.run_app(scenario)
+
+    def test_activity_bar_config_switch_hides_bar(self) -> None:
+        async def scenario(app, pilot):
+            app.config.activity_bar = False
+            self._seed_agent(app)
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(app.query_one("#activity-bar").display)
 
         self.run_app(scenario)
 
