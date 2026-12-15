@@ -19,8 +19,18 @@ DOC_NAMES = ("SPEC.md", "TASK.md", "REQUIREMENTS.md")
 _IMPERATIVE = re.compile(
     r"^\s*(?:\d+[.)]|[-*])\s+|^\s*(?:implement|create|define|add|build|fix)\b",
     re.IGNORECASE)
-_FUNCTION_LINE = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+.*?([A-Za-z_]\w*)\s*\(")
-_INLINE_FUNCTION = re.compile(r"\b([A-Za-z_]\w*)\s*\([^)]*\)")
+_CALL_NAME = re.compile(r"(?<![\w.])([A-Za-z_]\w*)(\s*)\(")
+_CALL_KEYWORDS = {"if", "elif", "while", "for", "return", "with", "assert",
+                  "lambda", "and", "or", "not", "in", "is", "else"}
+_USAGE_WORDS = {"call", "calls", "calling", "use", "uses", "using",
+                "invoke", "invokes", "return", "returns", "returning", "via"}
+# Only consulted for spaced ``name (args)`` candidates, which are otherwise
+# treated as parenthetical prose.
+_SPACED_CUES = {"implement", "create", "define", "add", "build", "write",
+                "fix", "provide", "expose", "include", "support", "def",
+                "function", "functions", "helper", "helpers", "method",
+                "methods", "routine", "callable", "procedure", "called",
+                "named", "required"}
 _USE = re.compile(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b")
 _IGNORE = {"print", "str", "int", "list", "dict", "sum", "len", "range",
            "set", "tuple", "float", "open", "Path", "json", "assertEqual",
@@ -149,6 +159,169 @@ def python_test_snapshot(workdir: Path) -> dict[str, str] | None:
                            for name in manifest) else None
 
 
+def _split_top_level(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    escaped = False
+    start = 0
+    for index, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _call_args(line: str, paren: int) -> tuple[str, int]:
+    """Return the text inside the call at *paren* and the index just past it."""
+    depth = 0
+    quote = ""
+    escaped = False
+    for index in range(paren, len(line)):
+        char = line[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return line[paren + 1:index], index + 1
+    return line[paren + 1:], len(line)
+
+
+def _args_are_prose(args: str) -> bool:
+    """True when a parenthetical reads as prose, not parameters or literals."""
+    for raw in _split_top_level(args):
+        part = raw.strip()
+        if re.fullmatch(r"\*{0,2}[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)+", part):
+            return True
+        if re.match(r"\d+(?:\.\d+)?\s+[A-Za-z_]", part):
+            return True
+    return False
+
+
+def _args_are_signature(args: str) -> bool:
+    """True for parameter/literal argument lists (caller excludes prose)."""
+    for raw in _split_top_level(args):
+        part = raw.strip()
+        if not part or part in {"*", "/"}:
+            continue
+        if re.fullmatch(r"\*{0,2}[A-Za-z_]\w*", part):
+            continue
+        if re.match(r"\*{0,2}[A-Za-z_]\w*\s*[:=]", part):
+            continue
+        if part[0] in "'\"[{-" or part[0].isdigit():
+            continue
+        return False
+    return True
+
+
+def _deliverable_names(line: str) -> list[str]:
+    """Call-shaped names on *line*, minus lightweight incidental exclusions.
+
+    Unqualified ``name(...)`` is kept by default: heads, deliverable verbs,
+    ``The `group(values)` function must …``, ``must expose `finish()```,
+    and ``Required functions are `fetch(k)` and …`` are all genuine.
+    Excluded only: qualified calls (regex lookbehind), calls nested in a
+    previous call's arguments, prose arguments, assignment formulas
+    (``discount = round_half_up(...)``), obvious example/usage phrases
+    (``for example``, ``calls foo(...)``), binary-operator operands, and
+    spaced parentheticals without a signature cue. Context is a bounded
+    80-char window since the previous candidate, so scanning is linear.
+    """
+    line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line)  # Consume list marker.
+    names: list[str] = []
+    previous_end = 0
+    kept_end: int | None = None
+    for match in _CALL_NAME.finditer(line):
+        name = match.group(1)
+        gap = match.group(2)
+        start = match.start(1)
+        if start < previous_end:
+            continue  # Nested in the previous call: skip without rescanning.
+        args, end = _call_args(line, match.end() - 1)
+        before = previous_end
+        previous_end = end
+        if (name in _IGNORE or name.lower() in _CALL_KEYWORDS
+                or _args_are_prose(args)):
+            continue
+        window = line[max(before, start - 80):start]
+        # Protect ``e.g.`` so its dots do not reset the sentence tail.
+        protected = re.sub(r"\be\.g\.", "eg", window, flags=re.IGNORECASE)
+        sentence_tail = re.split(r"[.!?;:]\s+", protected)[-1]
+        words = re.findall(r"[A-Za-z_][\w-]*", window.lower())
+        immediate = words[-1] if words else ""
+        list_gap = (
+            kept_end is not None and 0 <= start - kept_end <= 24
+            and bool(re.fullmatch(
+                r"[\s,;+`'\"\[\](){}]*(?:and|or|plus)?[\s,;+`'\"\[\](){}]*",
+                line[kept_end:start].lower())))
+        if immediate in _USAGE_WORDS:
+            continue
+        if re.search(r"\b(?:for example|such as|eg)\b",
+                     sentence_tail.lower()):
+            continue
+        if not list_gap and re.search(r"(?<![=!<>])=(?!=)|:=",
+                                      sentence_tail):
+            continue
+        preceding = window.rstrip(" \t`'\"")[-1:]
+        if (preceding and preceding in "*+/%(" and not list_gap
+                and immediate not in _SPACED_CUES):
+            continue
+        if name == "O" and (
+                re.fullmatch(r"\d+(?:\.\d+)?", args.strip())
+                or immediate == "in"
+                or line[end:end + 8].lower().lstrip().startswith("time")):
+            continue  # Complexity notation, e.g. ``in O(1) time``.
+        if gap:
+            # ``name (prose)`` is a parenthetical unless the spaced form is
+            # clearly a signature: at a bullet/sentence head (``compute (x)``),
+            # after a deliverable cue (``Implement add (a, b)``), continuing
+            # a kept list, or followed by ``function``.
+            if not _args_are_signature(args):
+                continue
+            explicit_cue = (
+                list_gap
+                or any(word in _SPACED_CUES for word in words[-4:])
+                or re.match(r"[\s`'\"]*(?:function|helper|method)\b",
+                            line[end:end + 16].lower()))
+            # Dubious: a title-cased noun at a bullet head with prose after
+            # it (``Items (red, blue) must …``), absent an explicit cue.
+            # Lowercase headed signatures (``compute (x)``) are kept.
+            if (name[:1].isupper() and not explicit_cue
+                    and re.match(r"[\s`'\"]*[A-Za-z_]",
+                                 line[end:end + 8])):
+                continue
+            if not (explicit_cue
+                    or not re.search(r"[A-Za-z_]", sentence_tail)):
+                continue
+        names.append(name)
+        kept_end = end
+    return names
+
+
 def parse_requirements(workdir: Path, goal: str = "") -> Ledger:
     if not looks_like_implementation(goal):
         return Ledger()
@@ -163,14 +336,12 @@ def parse_requirements(workdir: Path, goal: str = "") -> Ledger:
             continue
         imperative = bool(_IMPERATIVE.search(line))
         names: list[str] = []
-        named = _FUNCTION_LINE.match(line) if imperative else None
-        if named:
-            names.append(named.group(1))
         if imperative or _PROSE_REQUIREMENT.search(line):
             # One sentence can name several deliverables: "add(a) and sub(b)".
             # Prose specifications such as "read_file(root, name) must ..."
-            # still name the deliverable.
-            names.extend(_INLINE_FUNCTION.findall(line))
+            # still name the deliverable; incidental parentheticals,
+            # qualified calls, and assignment formulas do not.
+            names.extend(_deliverable_names(line))
         for name in names:
             if name in _IGNORE or name in seen:
                 continue

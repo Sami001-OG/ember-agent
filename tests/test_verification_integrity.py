@@ -17,7 +17,7 @@ from unittest import mock
 
 from my_agent.config import Config
 from my_agent.context import ContextManager
-from my_agent.graph import Agent
+from my_agent.graph import Agent, _requests_project_checks
 from my_agent.llm import LLM
 from my_agent.loops import LoopGuard
 from my_agent.policy import Decision
@@ -400,6 +400,149 @@ class VerificationGatingTests(unittest.TestCase):
         self.assertEqual(agent.run("Implement the SPEC."), "Implemented required.")
         self.assertTrue(scripted.tool_schemas[1])
         self.assertEqual(agent.last_verification, "passed")
+
+    def test_explicit_check_request_detection(self) -> None:
+        cases = [
+            ("Implement the SPEC and run the project checks.", True),
+            ("Run the configured verify command and fix failures.", True),
+            ("Make the tests pass.", True),
+            ("Implement the SPEC.", False),
+            ("Read-only: explain SPEC.md.", False),
+            ("Do not run tests or project checks.", False),
+            ("Describe SPEC.md without running tests.", False),
+        ]
+        for goal, expected in cases:
+            with self.subTest(goal=goal):
+                self.assertEqual(_requests_project_checks(goal), expected)
+
+    def test_unverified_noop_is_not_completed_when_checks_requested(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text(
+            "def required(): return 0\n", encoding="utf-8")  # broken starter: name only
+        agent, scripted = self.agent_with(
+            [response("No edits made.") for _ in range(3)])
+        with mock.patch("my_agent.graph.run_verify") as run_verify:
+            final = agent.run("Implement the SPEC and run the project checks.")
+        self.assertTrue(agent.ledger.requirements)
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertEqual(agent.last_verification, "unverified")
+        self.assertIn("checks were not run", final)
+        self.assertEqual(len(scripted.calls), 3)  # first answer plus two reminders
+        self.assertTrue(any(
+            "Use the verify tool" in str(message.get("content"))
+            for message in scripted.calls[-1]))
+        run_verify.assert_not_called()  # clean workspace: no automatic shell execution
+
+    def test_verified_noop_still_completes(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 1\n", encoding="utf-8")
+        passed = SimpleNamespace(
+            command="true", passed=True, status="passed", infrastructure=False,
+            exit_code=0, verified_at=0.0, output="passed")
+        agent, scripted = self.agent_with([
+            response(calls=[call("verify")]),
+            response("Already implemented; checks pass."),
+        ])
+        with mock.patch("my_agent.tools.builtin.run_verify",
+                        return_value=passed) as run_verify:
+            final = agent.run("Implement the SPEC and run the project checks.")
+        self.assertEqual(final, "Already implemented; checks pass.")
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(agent.last_verification, "passed")
+        self.assertEqual(run_verify.call_count, 1)
+        self.assertEqual(len(scripted.calls), 2)
+
+    def test_noop_with_checks_prohibited_is_not_reminded(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 0\n", encoding="utf-8")
+        agent, scripted = self.agent_with([response("No edits made.")])
+        goal = ("Read-only implementation review of SPEC.md: do not edit anything "
+                "and do not run tests or project checks.")
+        with mock.patch("my_agent.graph.run_verify") as run_verify:
+            final = agent.run(goal)
+        self.assertTrue(agent.ledger.requirements)  # guard would apply but for prohibition
+        self.assertEqual(final, "No edits made.")
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(len(scripted.calls), 1)
+        run_verify.assert_not_called()
+
+    def test_steering_prohibition_cancels_unverified_noop_reminder(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 0\n", encoding="utf-8")
+        agent, scripted = self.agent_with(
+            [response("No edits made.") for _ in range(2)])
+        notes = ["Do not run tests or project checks."]
+
+        def steer():
+            return [notes.pop()] if len(scripted.calls) == 1 and notes else []
+
+        with mock.patch("my_agent.graph.run_verify") as run_verify:
+            final = agent.run("Implement the SPEC and run the project checks.", steer=steer)
+        self.assertEqual(final, "No edits made.")
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(len(scripted.calls), 2)
+        run_verify.assert_not_called()
+
+    def test_steering_promotion_arms_unverified_noop_guard(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 0\n", encoding="utf-8")
+        agent, scripted = self.agent_with(
+            [response("No edits made.") for _ in range(3)])
+        notes = ["Implement the SPEC and run the project checks."]
+
+        def steer():
+            return [notes.pop()] if notes else []
+
+        with mock.patch("my_agent.graph.run_verify") as run_verify:
+            final = agent.run("Hi.", steer=steer)
+        self.assertTrue(agent.ledger.requirements)
+        self.assertIn("checks were not run", final)
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertEqual(agent.last_verification, "unverified")
+        self.assertEqual(len(scripted.calls), 3)
+        run_verify.assert_not_called()
+
+    def test_denied_verify_blocks_noop_without_rechecking_permission(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 0\n", encoding="utf-8")
+        agent, scripted = self.agent_with([
+            response("No edits made."),
+            response(calls=[call("verify")]),
+            response("No edits made."),
+        ])
+        denied = Decision(False, {}, "permission denied")
+        with mock.patch.object(agent.policy, "check", return_value=denied) as check, \
+                mock.patch.object(agent, "_verify_allowed",
+                                  wraps=agent._verify_allowed) as allowed, \
+                mock.patch("my_agent.graph.run_verify") as run_verify:
+            final = agent.run("Implement the SPEC and run the project checks.")
+        self.assertEqual(agent.outcome, "blocked")
+        self.assertEqual(agent.last_verification, "blocked")
+        self.assertIn("could not run", final)
+        self.assertIn("Denied and not performed: verify", final)
+        self.assertEqual(len(scripted.calls), 3)
+        allowed.assert_not_called()  # guard must not pre-ask permission just to remind
+        check.assert_called_once()  # only the real verify tool request is gated
+        run_verify.assert_not_called()
+
+    def test_blocked_verify_is_not_reminded(self) -> None:
+        (self.root / "SPEC.md").write_text("Implement `required()`.\n", encoding="utf-8")
+        (self.root / "app.py").write_text("def required(): return 0\n", encoding="utf-8")
+        blocked = SimpleNamespace(
+            command="true", passed=False, status="blocked", infrastructure=True,
+            exit_code=1, verified_at=0.0, output="verification blocked")
+        agent, scripted = self.agent_with([
+            response(calls=[call("verify")]),
+            response("No edits made."),
+        ])
+        with mock.patch("my_agent.tools.builtin.run_verify",
+                        return_value=blocked) as run_verify:
+            final = agent.run("Implement the SPEC and run the project checks.")
+        self.assertEqual(agent.outcome, "blocked")
+        self.assertEqual(agent.last_verification, "blocked")
+        self.assertIn("could not run", final)
+        self.assertEqual(run_verify.call_count, 1)
+        self.assertEqual(len(scripted.calls), 2)
 
 
 class LoopGuardTests(unittest.TestCase):
