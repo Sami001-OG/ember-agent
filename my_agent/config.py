@@ -127,6 +127,25 @@ class Config:
     stable_workspace_context: bool = field(
         default_factory=lambda: os.getenv("STABLE_WORKSPACE_CONTEXT", "1") == "1")
     prompt_cache_key: str = os.getenv("PROMPT_CACHE_KEY", "")
+    llm_transport: str = field(
+        default_factory=lambda: os.getenv("LLM_TRANSPORT", "auto").strip().lower())
+    responses_cache_mode: str = field(
+        default_factory=lambda: os.getenv(
+            "RESPONSES_CACHE_MODE", "implicit").strip().lower())
+    responses_cache_ttl: str = field(
+        default_factory=lambda: os.getenv(
+            "RESPONSES_CACHE_TTL", "30m").strip().lower())
+    responses_cache_retention: str = field(
+        default_factory=lambda: os.getenv(
+            "RESPONSES_CACHE_RETENTION", "").strip().lower())
+    responses_previous_response: bool = field(default_factory=lambda: os.getenv(
+        "RESPONSES_PREVIOUS_RESPONSE", "0").strip().lower() in {"1", "true", "yes", "on"})
+    responses_diagnostics: bool = field(default_factory=lambda: os.getenv(
+        "RESPONSES_DIAGNOSTICS", "1").strip().lower() not in {"0", "false", "no", "off"})
+    cache_warming: bool = field(default_factory=lambda: os.getenv(
+        "CACHE_WARMING", "0").strip().lower() in {"1", "true", "yes", "on"})
+    cache_aware_compaction: bool = field(default_factory=lambda: os.getenv(
+        "CACHE_AWARE_COMPACTION", "0").strip().lower() in {"1", "true", "yes", "on"})
     compact_prompt_metadata: bool = field(
         default_factory=lambda: os.getenv("COMPACT_PROMPT_METADATA", "0") == "1")
     compact_report_metadata: bool = field(
@@ -314,6 +333,23 @@ class Config:
             raise ValueError("FINAL_TOOL_CACHE must be auto, always, or never")
         if self.anthropic_cache_ttl not in {"5m", "1h"}:
             raise ValueError("ANTHROPIC_CACHE_TTL must be 5m or 1h")
+        self.llm_transport = str(self.llm_transport or "").strip().lower()
+        if self.llm_transport not in {"auto", "chat", "responses"}:
+            raise ValueError("LLM_TRANSPORT must be auto, chat, or responses")
+        self.responses_cache_mode = str(
+            self.responses_cache_mode or "").strip().lower()
+        if self.responses_cache_mode not in {"implicit", "explicit", "off"}:
+            raise ValueError(
+                "RESPONSES_CACHE_MODE must be implicit, explicit, or off")
+        self.responses_cache_ttl = str(
+            self.responses_cache_ttl or "").strip().lower()
+        if self.responses_cache_ttl not in {"30m", "12h"}:
+            raise ValueError("RESPONSES_CACHE_TTL must be 30m or 12h")
+        self.responses_cache_retention = str(
+            self.responses_cache_retention or "").strip().lower()
+        if self.responses_cache_retention not in {"", "in_memory", "24h"}:
+            raise ValueError(
+                "RESPONSES_CACHE_RETENTION must be empty, in_memory, or 24h")
         if self.context_overflow not in {"compact", "stop"}:
             raise ValueError("CONTEXT_OVERFLOW must be compact or stop")
         if self.unknown_cost_policy not in {"continue", "stop"}:

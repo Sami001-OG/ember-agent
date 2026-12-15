@@ -30,6 +30,12 @@ class RequestProfileTests(unittest.TestCase):
             if llm.api_mode == "anthropic":
                 return httpx.Response(200, json={
                     "content": [{"type": "text", "text": "ok"}]})
+            if llm.api_mode == "responses":
+                return httpx.Response(200, json={
+                    "id": "resp-test", "status": "completed",
+                    "output": [{"type": "message", "content": [
+                        {"type": "output_text", "text": "ok"}]}],
+                    "usage": usage})
             return httpx.Response(200, json={
                 "choices": [{"message": {"content": "ok"}}], "usage": usage})
 
@@ -210,7 +216,13 @@ class RequestProfileTests(unittest.TestCase):
                 final = json.loads(bodies[-1])
                 self.assertEqual("tools" in final, retains_tools)
                 if retains_tools:
-                    self.assertEqual(final["tools"], tools)
+                    if llm.api_mode == "responses":
+                        self.assertEqual(final["tools"], [{
+                            "type": "function", "name": "read_file",
+                            "description": "Read",
+                            "parameters": {"type": "object"}}])
+                    else:
+                        self.assertEqual(final["tools"], tools)
                     self.assertEqual(final["tool_choice"], "none")
                     self.assertTrue(llm.last_request_profile["tool_choice_changed"])
                     self.assertFalse(llm.last_request_profile["tools_changed"])
@@ -229,9 +241,15 @@ class RequestProfileTests(unittest.TestCase):
                 llm.ask(first + more, tools)
                 before, after = map(json.loads, bodies)
                 self.assertEqual(before["tools"], after["tools"])
-                self.assertEqual(before["messages"], after["messages"][:-2])
+                if llm.api_mode == "responses":
+                    self.assertEqual(before["input"], after["input"][:-2])
+                    self.assertTrue(
+                        after["prompt_cache_key"].startswith("ember-"))
+                else:
+                    self.assertEqual(before["messages"],
+                                     after["messages"][:-2])
+                    self.assertNotIn("prompt_cache_key", after)
                 self.assertEqual(before.get("system"), after.get("system"))
-                self.assertNotIn("prompt_cache_key", after)
                 if llm.api_mode == "openai":
                     self.assertNotIn("cache_control", json.dumps(after))
 

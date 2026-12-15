@@ -40,6 +40,8 @@ from .continuation import (
     assistant_fingerprint, extract_thought_signature, merge_thought_signature,
     strip_thought_signature,
 )
+from . import cache_profiler, pricing, responses_adapter
+from .cache_capabilities import capability_for, should_warm_cache
 from .model_defaults import NIM_LIGHTNING, NIM_ULTRA
 from .request_deadline import DeadlineTransport, RequestDeadlineExceeded
 
@@ -579,6 +581,22 @@ class LLM:
             custom is not None
             or (config.base_url and self.base_url != official_base)
         )
+        self.cache_capability = capability_for(
+            self.provider, self.model_name, self.base_url,
+            self.is_custom_endpoint,
+            requested_transport=getattr(config, "llm_transport", "auto"))
+        if custom is not None and custom.kind == "anthropic":
+            self.api_mode = "anthropic"
+            if self.cache_capability.transport != "anthropic":
+                self.cache_capability = capability_for(
+                    self.provider, self.model_name, self.base_url,
+                    self.is_custom_endpoint, requested_transport="anthropic")
+        elif self.cache_capability.transport == "anthropic":
+            self.api_mode = "anthropic"
+        elif self.cache_capability.transport == "responses":
+            self.api_mode = "responses"
+        else:
+            self.api_mode = "openai"
         if self.provider == "anthropic" and not self.is_custom_endpoint and not self.api_key:
             self.api_key = os.getenv("ANTHROPIC_API_KEY")
         from .efforts import levels_for
@@ -609,11 +627,20 @@ class LLM:
         self._effort_override: str | None = None
         self._continuations: dict[tuple[Any, ...], ContinuationRecord] = {}
         self._auxiliary_depth = 0
-        self.last_request_profile: dict[str, int | bool] | None = None
+        self.last_request_profile: dict[str, Any] | None = None
+        self._responses_payload_meta: dict[str, Any] | None = None
+        self.last_cache_diagnostics: dict[str, Any] | None = None
+        self._frozen_response_tools: list[dict[str, Any]] | None = None
+        self._responses_state: dict[str, Any] | None = None
+        self._profile_previous_body: bytes | None = None
+        self._last_response_id: str | None = None
         _clients.append(self.client)
 
     # ------------------------------------------------------------------ #
     def close(self) -> None:
+        self._responses_state = None
+        self._last_response_id = None
+        self._profile_previous_body = None
         self._continuation_binding = None
         self._resumed_loop = (None, None)
         records = getattr(self, "_continuations", None)
@@ -637,6 +664,8 @@ class LLM:
     ) -> ChatResponse:
         if self.api_mode == "anthropic":
             return self._anthropic(messages, tools or [], on_delta)
+        if self.api_mode == "responses":
+            return self._responses(messages, tools or [], on_delta)
         response = self._openai_compatible(messages, tools or [], on_delta)
         if self.usage_model.startswith("openrouter/") and "cost" in response.usage:
             response.usage["provider_cost_usd"] = response.usage["cost"]
@@ -662,7 +691,7 @@ class LLM:
             self._auxiliary_depth = max(0, getattr(self, "_auxiliary_depth", 1) - 1)
 
     def uses_tested_tokenrouter_cache_route(self) -> bool:
-        return (self.api_mode == "openai"
+        return (self.api_mode in {"openai", "responses"}
                 and self.usage_model == f"tokenrouter/{TOKENROUTER_CACHE_TESTED_MODEL}"
                 and self.base_url == OPENAI_COMPATIBLE["tokenrouter"][0])
 
@@ -676,9 +705,12 @@ class LLM:
         if not self.config.prompt_cache or mode == "never":
             return False
         if mode == "always":
-            return self.api_mode == "openai" or self._official_messages()
+            return self.api_mode in {"openai", "responses"} or self._official_messages()
         if self.config.tool_catalog_mode != "deferred" or self.config.fallback_models:
             return False
+        if self.api_mode == "responses":
+            return bool(getattr(
+                getattr(self, "cache_capability", None), "tool_choice_none", False))
         if self.uses_tested_tokenrouter_cache_route():
             return self.config.tokenrouter_final_tool_cache
         return (self._official_messages()
@@ -694,6 +726,13 @@ class LLM:
         retain = retain_tools or self.retain_final_tools()
         if retain and self._official_messages():
             return self._anthropic(messages, tools, on_delta, disable_tools=True)
+        if self.api_mode == "responses":
+            if retain and bool(getattr(
+                    getattr(self, "cache_capability", None),
+                    "tool_choice_none", False)):
+                return self._responses(
+                    messages, tools, on_delta, tool_choice="none")
+            return self._responses(messages, [], on_delta)
         if retain and self.api_mode == "openai":
             response = self._openai_compatible(messages, tools, on_delta, tool_choice="none")
             if self.usage_model.startswith("openrouter/") and "cost" in response.usage:
@@ -803,6 +842,18 @@ class LLM:
         # Run at the last local point before transmission. Retry payloads for
         # this call are identical and should not replace the first comparison.
         if request.method != "POST" or self.last_request_profile is not None:
+            return
+        if getattr(self, "api_mode", None) == "responses":
+            try:
+                current = bytes(request.content or b"")
+                profile = cache_profiler.profile_bodies(
+                    getattr(self, "_profile_previous_body", None), current,
+                    api_mode="responses", current_usage=None)
+                self._profile_previous_body = (
+                    current if len(current) <= 8 * 1024 * 1024 else None)
+                self.last_request_profile = profile
+            except (ValueError, TypeError, AttributeError, RecursionError, OSError):
+                logger.debug("Request cache profile unavailable")
             return
         from .request_cache import RequestCacheObserver
 
@@ -1353,6 +1404,447 @@ class LLM:
         result = self._run_attempts(send, on_delta)
         self._capture_continuation(messages, bool(tools), result)
         return result
+
+    def _responses_payload(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        *, tool_choice: str = "auto", prewarm: bool = False,
+    ) -> dict[str, Any]:
+        cap = getattr(self, "cache_capability", None)
+        if cap is None:
+            cap = capability_for(
+                getattr(self, "provider", "openai"),
+                getattr(self, "model_name", ""),
+                getattr(self, "base_url", ""),
+                bool(getattr(self, "is_custom_endpoint", False)),
+                requested_transport=getattr(self.config, "llm_transport", "auto"))
+            self.cache_capability = cap
+        ttl_options = tuple(getattr(cap, "ttl_options", ()) or ())
+        config_ttl = str(getattr(
+            self.config, "responses_cache_ttl", "30m") or "30m").strip().lower()
+        valid_ttl = config_ttl if config_ttl in ttl_options else (
+            ttl_options[0] if ttl_options else "30m")
+        prompt_cache = bool(getattr(self.config, "prompt_cache", True))
+        mode = str(getattr(
+            self.config, "responses_cache_mode", "implicit")
+            or "implicit").strip().lower()
+        explicit = bool(prompt_cache and mode == "explicit"
+                        and getattr(cap, "explicit_breakpoints", False))
+        converted = responses_adapter.convert_messages(
+            messages, explicit_breakpoints=explicit,
+            min_cacheable_tokens=getattr(cap, "min_cacheable_tokens", None),
+            ttl=valid_ttl,
+            tool_output_breakpoint_style=(
+                "item" if getattr(self, "provider", "") == "tokenrouter"
+                else "content"))
+        candidate = responses_adapter.freeze_responses_tools(tools)
+        if candidate:
+            stored = getattr(self, "_frozen_response_tools", None)
+            if stored is None:
+                stored = copy.deepcopy(candidate)
+                self._frozen_response_tools = copy.deepcopy(stored)
+            frozen = copy.deepcopy(stored)
+        else:
+            frozen = []
+        tools_json = responses_adapter.canonical_json(frozen)
+        chain_enabled = bool(
+            getattr(self.config, "responses_previous_response", False)
+            and getattr(cap, "previous_response_id", False))
+        input_items = converted
+        previous_response_id: str | None = None
+        used_previous = False
+        state = getattr(self, "_responses_state", None)
+        if chain_enabled and isinstance(state, dict) and state.get("response_id"):
+            virtual = state.get("virtual_items")
+            virtual = virtual if isinstance(virtual, list) else []
+            if (str(state.get("model") or "") == str(self.model_name)
+                    and state.get("tools_json") == tools_json
+                    and len(virtual) <= len(converted)
+                    and all(
+                        responses_adapter.canonical_json(old)
+                        == responses_adapter.canonical_json(new)
+                        for old, new in zip(virtual, converted))):
+                input_items = copy.deepcopy(converted[len(virtual):])
+                previous_response_id = str(state["response_id"])
+                used_previous = True
+        self._responses_payload_meta = {
+            "converted": copy.deepcopy(converted),
+            "frozen": copy.deepcopy(frozen),
+            "tools_json": tools_json,
+            "model": self.model_name,
+            "used_previous": used_previous,
+            "previous_response_id": previous_response_id,
+        } if chain_enabled else None
+        options: dict[str, Any] | None = None
+        if prompt_cache and mode != "off":
+            if mode == "explicit" and getattr(cap, "explicit_breakpoints", False):
+                options = {"mode": "explicit", "ttl": valid_ttl}
+            elif ttl_options:
+                options = {"mode": "implicit", "ttl": valid_ttl}
+            # Routes without claimed TTL options use provider-default implicit
+            # caching; prompt_cache_options is a 5.6+ control surface.
+        if prewarm and options is not None:
+            options["prewarm"] = True
+        last_id = getattr(self, "_last_response_id", None)
+        if (not prewarm and getattr(cap, "diagnostics", False)
+                and bool(getattr(self.config, "responses_diagnostics", True))
+                and last_id):
+            if options is None:
+                options = {}
+            options["comparison_response_id"] = last_id
+        payload: dict[str, Any] = {"model": self.model_name, "input": input_items}
+        if previous_response_id is not None:
+            payload["previous_response_id"] = previous_response_id
+        if frozen:
+            payload["tools"] = frozen
+            payload["tool_choice"] = tool_choice
+        payload["max_output_tokens"] = self.output_budget()
+        effort = self._effective_effort()
+        model_key = str(getattr(self, "model_name", "") or "").lower()
+        official_reasoning = (
+            getattr(self, "provider", "") == "openai"
+            and getattr(self, "base_url", "") == "https://api.openai.com/v1"
+            and (model_key.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))))
+        official_nonreasoning = (
+            getattr(self, "provider", "") == "openai"
+            and getattr(self, "base_url", "") == "https://api.openai.com/v1"
+            and not official_reasoning)
+        temperature = getattr(self.config, "temperature", None)
+        # GPT-5+ reasoning models reject non-default sampling parameters
+        # while reasoning is active; omit temperature there (benchmark
+        # gateways that accept it are unaffected).
+        if temperature is not None and not (
+                official_reasoning and effort != "none"):
+            payload["temperature"] = temperature
+        if effort and not official_nonreasoning:
+            payload["reasoning"] = {"effort": effort}
+        payload["store"] = chain_enabled
+        if prompt_cache and getattr(cap, "prompt_cache_key", False):
+            configured = str(getattr(
+                self.config, "prompt_cache_key", "") or "").strip()
+            if configured:
+                payload["prompt_cache_key"] = configured[:128]
+            else:
+                digest = hashlib.sha256(
+                    f"{self.provider}|{self.model_name}|{self.base_url}".encode()
+                ).hexdigest()[:32]
+                payload["prompt_cache_key"] = f"ember-{digest}"
+        if options is not None:
+            payload["prompt_cache_options"] = options
+        retention = str(getattr(
+            self.config, "responses_cache_retention", "") or "").strip().lower()
+        if retention and retention in (
+                getattr(cap, "retention_options", ()) or ()):
+            payload["prompt_cache_retention"] = retention
+        return payload
+
+    def _responses_result(
+        self, *, text: str, reasoning: str, finish_reason: str,
+        usage: dict[str, Any], response_id: str,
+        diagnostics: dict[str, Any], tool_calls: list[ToolCall],
+        model: str,
+    ) -> ChatResponse:
+        _validate_calls(tool_calls, usage)
+        result = ChatResponse(
+            content=text, tool_calls=tool_calls, usage=usage,
+            model=model or self.config.model, reasoning=reasoning,
+            finish_reason=finish_reason)
+        result._continuation = {"response_id": response_id}  # type: ignore[attr-defined]
+        result._cache_diagnostics = copy.deepcopy(diagnostics or {})  # type: ignore[attr-defined]
+        result._response_id = response_id  # type: ignore[attr-defined]
+        return result
+
+    def _record_responses_result(self, result: ChatResponse) -> None:
+        diagnostics = getattr(result, "_cache_diagnostics", None)
+        self.last_cache_diagnostics = (
+            copy.deepcopy(diagnostics) if isinstance(diagnostics, dict) else {})
+        response_id = getattr(result, "_response_id", "") or ""
+        if response_id:
+            self._last_response_id = str(response_id)
+        if isinstance(getattr(self, "last_request_profile", None), dict):
+            self.last_request_profile["provider_diagnostics"] = copy.deepcopy(
+                self.last_cache_diagnostics)
+            cache_write = (result.usage or {}).get("cache_write_tokens")
+            if type(cache_write) is int and cache_write >= 0:
+                self.last_request_profile["cache_write_tokens"] = cache_write
+        cap = getattr(self, "cache_capability", None)
+        meta = getattr(self, "_responses_payload_meta", None)
+        if (not response_id or not isinstance(meta, dict)
+                or not getattr(cap, "previous_response_id", False)
+                or not bool(getattr(
+                    self.config, "responses_previous_response", False))):
+            return
+        converted = meta.get("converted")
+        if not isinstance(converted, list):
+            return
+        synthetic_calls = [{
+            "id": call.id, "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments},
+        } for call in result.tool_calls]
+        output_items = responses_adapter.convert_messages([{
+            "role": "assistant", "content": result.content or "",
+            "tool_calls": synthetic_calls,
+        }])
+        self._responses_state = {
+            "response_id": str(response_id),
+            "virtual_items": copy.deepcopy(converted) + output_items,
+            "model": meta.get("model", self.model_name),
+            "tools_json": meta.get(
+                "tools_json",
+                responses_adapter.canonical_json(meta.get("frozen") or [])),
+        }
+
+    def _parse_responses_sse(
+        self, lines: Iterator[str], publish: DeltaCallback,
+        check: Callable[[], None] = lambda: None,
+        reasoning_callback: Callable[[str], None] | None = None,
+        activity: Callable[[str], None] | None = None,
+    ) -> ChatResponse:
+        raw_usage: dict[str, Any] = {}
+        streamed_text = ""
+        reasoning_parts: list[str] = []
+        calls_by_index: dict[int, dict[str, str]] = {}
+        completed_raw: dict[str, Any] | None = None
+        response_id_seen = ""
+        progress = _StreamProgress(activity)
+
+        def find_call(event: dict[str, Any],
+                      item: dict[str, Any] | None = None) -> dict[str, str]:
+            index = event.get("output_index")
+            entry: dict[str, str] | None = None
+            if type(index) is int and index >= 0:
+                entry = calls_by_index.get(index)
+            if entry is None:
+                wanted: list[str] = []
+                for source in (event, item or {}):
+                    for key in ("item_id", "call_id", "id"):
+                        value = source.get(key)
+                        if isinstance(value, str) and value and value not in wanted:
+                            wanted.append(value)
+                for existing in calls_by_index.values():
+                    if any(existing.get(key) in wanted
+                           for key in ("id", "item_id", "call_id")):
+                        entry = existing
+                        break
+            if entry is None:
+                if type(index) is not int or index < 0:
+                    index = len(calls_by_index)
+                entry = {"id": "", "item_id": "", "call_id": "",
+                         "name": "", "arguments": ""}
+                calls_by_index[index] = entry
+            return entry
+
+        def update_call(entry: dict[str, str], item: dict[str, Any],
+                        *, final: bool = False) -> None:
+            for source_key, entry_key in (("id", "item_id"), ("call_id", "call_id")):
+                value = item.get(source_key)
+                if isinstance(value, str) and value:
+                    entry[entry_key] = value
+            entry["id"] = entry.get("call_id") or entry.get("item_id") or entry["id"]
+            name = item.get("name")
+            if isinstance(name, str) and name:
+                entry["name"] = name
+            arguments = item.get("arguments")
+            if isinstance(arguments, str) and (final or arguments):
+                entry["arguments"] = arguments
+
+        for event in _stream_events(lines, raw_usage, check):
+            if event is None:
+                break
+            event_type = event.get("type")
+            if isinstance(event.get("response_id"), str) and event["response_id"]:
+                response_id_seen = event["response_id"]
+            if isinstance(event.get("usage"), dict):
+                raw_usage.update(event["usage"])
+            response_obj = event.get("response")
+            if not isinstance(response_obj, dict):
+                response_obj = None
+            if event_type in {"response.completed", "response.incomplete"} \
+                    and response_obj is not None:
+                completed_raw = response_obj
+                break
+            if event_type == "response.failed" and response_obj is not None:
+                parsed_failed = responses_adapter.parse_response(response_obj)
+                raise ProviderError(502, parsed_failed["error"] or "error")
+            if event_type == "response.output_text.delta":
+                piece = event.get("delta")
+                if not isinstance(piece, str):
+                    piece = event.get("text") if isinstance(
+                        event.get("text"), str) else ""
+                if piece:
+                    streamed_text += piece
+                    progress.update("Receiving answer")
+                    if publish:
+                        publish(piece)
+            elif event_type in {
+                    "response.reasoning_text.delta",
+                    "response.reasoning_summary_text.delta"}:
+                piece = event.get("delta")
+                if not isinstance(piece, str):
+                    piece = event.get("text") if isinstance(
+                        event.get("text"), str) else ""
+                if piece:
+                    reasoning_parts.append(piece)
+                    progress.update("Receiving reasoning")
+                    if reasoning_callback is not None:
+                        reasoning_callback(piece)
+            elif event_type == "response.output_item.added":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    update_call(find_call(event, item), item)
+                    progress.update("Receiving tool call")
+            elif event_type == "response.function_call_arguments.delta":
+                piece = event.get("delta")
+                if isinstance(piece, str) and piece:
+                    entry = find_call(event)
+                    entry["arguments"] += piece
+                    progress.update("Receiving tool call", len(piece))
+            elif event_type == "response.function_call_arguments.done":
+                entry = find_call(event)
+                arguments = event.get("arguments")
+                if isinstance(arguments, str):
+                    entry["arguments"] = arguments
+                name = event.get("name")
+                if isinstance(name, str) and name:
+                    entry["name"] = name
+            elif event_type == "response.output_item.done":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    update_call(find_call(event, item), item, final=True)
+                    progress.update("Receiving tool call")
+        if completed_raw is not None:
+            parsed = responses_adapter.parse_response(completed_raw)
+            if parsed["error"] is not None:
+                raise ProviderError(502, parsed["error"])
+            usage = parsed["usage"]
+            calls = [
+                ToolCall(id=item["id"], name=item["name"],
+                         arguments=item["arguments"])
+                for item in parsed["tool_calls"]
+            ]
+            _validate_calls(calls, usage)
+            if not parsed["text"].strip() and not calls:
+                if parsed["finish_reason"] == "length":
+                    raise StreamInterrupted(_EMPTY_OUTPUT_LIMIT, usage)
+                raise StreamInterrupted("no assistant output", usage)
+            if publish and not streamed_text and parsed["text"]:
+                publish(parsed["text"])
+            model = completed_raw.get("model")
+            return self._responses_result(
+                text=parsed["text"],
+                reasoning=parsed["reasoning"] or "".join(reasoning_parts),
+                finish_reason=parsed["finish_reason"], usage=usage,
+                response_id=parsed["id"],
+                diagnostics=parsed["diagnostics"], tool_calls=calls,
+                model=model if isinstance(model, str) else "",
+            )
+        usage = responses_adapter.convert_usage(raw_usage)
+        calls = []
+        for index in sorted(calls_by_index):
+            entry = calls_by_index[index]
+            calls.append(ToolCall(
+                id=entry.get("id") or entry.get("call_id")
+                or entry.get("item_id") or "",
+                name=entry.get("name") or "",
+                arguments=entry.get("arguments") or "{}"))
+        if not streamed_text.strip() and not calls:
+            if reasoning_parts:
+                raise StreamInterrupted(
+                    "only reasoning, no answer or tool calls", raw_usage)
+            raise StreamInterrupted("no assistant output", raw_usage)
+        return self._responses_result(
+            text=streamed_text, reasoning="".join(reasoning_parts),
+            finish_reason="tool_calls" if calls else "stop", usage=usage,
+            response_id=response_id_seen, diagnostics={}, tool_calls=calls,
+            model="")
+
+    def _responses(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        on_delta: DeltaCallback = None, *, tool_choice: str = "auto",
+        prewarm: bool = False,
+    ) -> ChatResponse:
+        if not self.base_url:
+            raise ValueError(
+                f"Unknown provider '{self.provider}'. Set LLM_BASE_URL to an "
+                "OpenAI-compatible endpoint.")
+        url = f"{self.base_url}/responses"
+        cap = getattr(self, "cache_capability", None)
+
+        def send(publish: DeltaCallback, check: Callable[[], None],
+                 reasoning: Callable[[str], None] | None = None) -> ChatResponse:
+            payload = self._responses_payload(
+                messages, tools, tool_choice=tool_choice, prewarm=prewarm)
+            if prewarm:
+                payload["max_output_tokens"] = 1
+            if (publish and getattr(self.config, "stream", True)
+                    and getattr(getattr(self, "cache_capability", None) or cap,
+                                "streaming", False)):
+                payload["stream"] = True
+                with self._model_stream(url, self._headers(), payload) as response:
+                    self._raise_for_status(response)
+                    activity = on_delta.report \
+                        if isinstance(on_delta, StreamOutput) else None
+                    return self._parse_responses_sse(
+                        response.iter_lines(), publish, check, reasoning, activity)
+            response = self._model_json(url, self._headers(), payload)
+            self._raise_for_status(response)
+            try:
+                data = response.json()
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise ProviderError(
+                    502, f"malformed provider response: {type(exc).__name__}"
+                ) from None
+            parsed = responses_adapter.parse_response(data)
+            if parsed["error"] is not None:
+                raise ProviderError(502, parsed["error"])
+            calls = [
+                ToolCall(id=item["id"], name=item["name"],
+                         arguments=item["arguments"])
+                for item in parsed["tool_calls"]
+            ]
+            _validate_calls(calls, parsed["usage"])
+            if not prewarm and not parsed["text"].strip() and not calls:
+                raise ProviderError(502, "provider returned no assistant output")
+            model = data.get("model") if isinstance(data, dict) else None
+            return self._responses_result(
+                text=parsed["text"], reasoning=parsed["reasoning"],
+                finish_reason=parsed["finish_reason"], usage=parsed["usage"],
+                response_id=parsed["id"], diagnostics=parsed["diagnostics"],
+                tool_calls=calls,
+                model=model if isinstance(model, str) else "")
+
+        result = self._run_attempts(send, on_delta)
+        self._capture_continuation(messages, bool(tools), result)
+        self._record_responses_result(result)
+        return result
+
+    def warm_cache(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        *, predicted_reuses: float = 4, hit_probability: float = 0.8,
+        idle_seconds: float = 0, latency_value_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        price = pricing.model_price(
+            getattr(self.config, "model", ""), getattr(self, "provider", ""))
+        input_price = price[0] if price else None
+        converted = responses_adapter.convert_messages(messages)
+        prefix_tokens = max(
+            1, int(len(responses_adapter.canonical_json(converted)) / 4)) \
+            if converted else 0
+        decision = should_warm_cache(
+            getattr(self, "cache_capability", None),
+            prefix_tokens=prefix_tokens, predicted_reuses=predicted_reuses,
+            hit_probability=hit_probability,
+            input_price_per_million=input_price, idle_seconds=idle_seconds,
+            latency_value_usd=latency_value_usd)
+        if (not getattr(self.config, "cache_warming", False)
+                or getattr(self, "api_mode", None) != "responses"
+                or not decision.get("warm")):
+            return {**decision, "sent": False, "usage": None}
+        try:
+            response = self._responses(messages, tools, None, prewarm=True)
+        except Exception as exc:  # noqa: BLE001
+            return {**decision, "sent": False, "usage": None,
+                    "error_type": type(exc).__name__}
+        return {**decision, "sent": True, "usage": response.usage}
 
     @contextmanager
     def _model_stream(self, url: str, headers: dict[str, str],

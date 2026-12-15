@@ -1057,7 +1057,8 @@ class Agent:
 
         def warm_summary(full_messages: list[dict[str, Any]]) -> str | None:
             llm = self.llm
-            if (not isinstance(llm, provider_llm.LLM) or llm.api_mode != "openai"
+            if (not isinstance(llm, provider_llm.LLM)
+                    or llm.api_mode not in {"openai", "responses"}
                     or direct or final_answer_only or overflow_retried
                     or llm is not previous_client or not previous_tools
                     or llm.config.reasoning_effort != previous_effort
@@ -1101,9 +1102,17 @@ class Agent:
                 return (response.content or "").strip()
 
         def fit_context(messages: list[dict[str, Any]], *, allow_llm: bool = True):
+            try:
+                current_step = step
+            except NameError:
+                current_step = None
+            expected_future_calls = (
+                max(0, step_limit - current_step)
+                if step_limit and current_step is not None else None)
             return self.context.fit(
                 messages, emit, observe_usage=observe_usage,
                 warm_summarize=warm_summary, allow_llm=allow_llm,
+                expected_future_calls=expected_future_calls,
             )
 
         def adopt_compaction(compacted: list[dict[str, Any]]) -> None:
@@ -3019,7 +3028,7 @@ class Agent:
         # A mixed-transport fallback reuses the same request. Keep its original
         # authority and layout, and don't replay snapshots on that route.
         return (self.config.cache_aligned_context and not self.fallback_models
-                and getattr(self.llm, "api_mode", None) == "openai")
+                and getattr(self.llm, "api_mode", None) in {"openai", "responses"})
 
     def _turn_cache_facts(self) -> str:
         plan = self.todos.context().removeprefix("Current plan:\n")

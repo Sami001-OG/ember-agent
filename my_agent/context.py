@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from . import pricing
+from .cache_capabilities import capability_for, compaction_decision
 from .sanitize import render_turn_facts, repair_tool_pairs
 from .usage import CompactionCooldown, ImageTokenCost, UsageAnchor, rough_tokens
 
@@ -83,6 +85,8 @@ class ContextManager:
             Path(config.context_dump_dir) / "image_costs.json")
         self.threshold = float(getattr(config, "compression_threshold", 0.5))
         self.hygiene = float(getattr(config, "hygiene_threshold", 0.85))
+        self.last_cached_tokens: int | None = None
+        self.last_input_tokens: int | None = None
         self._cache_len = 0
         self._cache_estimate = 0
         self._cache_anchor: tuple[str, int, str, int, float] | None = None
@@ -199,6 +203,11 @@ class ContextManager:
 
     def calibrate(self, usage: dict[str, Any], messages: list[dict[str, Any]]) -> None:
         actual = usage.get("prompt_tokens") or usage.get("input_tokens")
+        cached = usage.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            self.last_cached_tokens = cached
+        if type(actual) is int and actual >= 0:
+            self.last_input_tokens = actual
         guess = self._estimate(messages)
         if actual and guess and 0.5 <= actual / guess <= 2.5:
             self.calibration = 0.9 * self.calibration + 0.1 * (actual / guess)
@@ -238,6 +247,7 @@ class ContextManager:
             observe_usage: Callable | None = None,
             warm_summarize: Callable[[list[dict[str, Any]]], str | None] | None = None,
             allow_llm: bool = True,
+            expected_future_calls: float | None = None,
             ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if not self.eager_compact:
             before = self._estimate(messages)
@@ -265,9 +275,24 @@ class ContextManager:
                           and len(working) > int(getattr(self.config, "compact_after", 24)))
         if ((before >= limit or length_trigger) and len(working) > 8
                 and (emergency or before > self.budget or not self.cooldown.blocked())):
-            if self._compact_early(working, report, observe_usage=observe_usage,
-                                   warm_summarize=warm_summarize,
-                                   original=messages, allow_llm=allow_llm):
+            defer_compaction = False
+            if getattr(self.config, "cache_aware_compaction", False) \
+                    and not emergency:
+                cache_decision = self._cache_compaction_decision(
+                    working, before, expected_future_calls)
+                if cache_decision and cache_decision.get("action") == "defer":
+                    defer_compaction = True
+                    report["cache_compaction"] = {
+                        "action": "defer",
+                        "reason": cache_decision.get("reason"),
+                        "estimated_net_saving_usd": cache_decision.get(
+                            "estimated_net_saving_usd"),
+                        "cache_hit_rate": cache_decision.get("cache_hit_rate"),
+                    }
+            if not defer_compaction and self._compact_early(
+                    working, report, observe_usage=observe_usage,
+                    warm_summarize=warm_summarize,
+                    original=messages, allow_llm=allow_llm):
                 before = self._estimate(working)
         if before <= self.budget:
             self.last_report = {**self.stats(working), **report}
@@ -343,6 +368,55 @@ class ContextManager:
         self._emit(emit, report)
         working = self._sanitize_tool_pairs(working)
         return working, report
+
+    def _cache_compaction_decision(
+        self, messages: list[dict[str, Any]], estimated: int,
+        expected_future_calls: float | None,
+    ) -> dict[str, Any] | None:
+        try:
+            llm = self.llm
+            capability = getattr(llm, "cache_capability", None) if llm else None
+            if capability is None:
+                model = config_model(self.config)
+                provider, separator, model_name = model.partition("/")
+                if not separator:
+                    provider, model_name = "openai", model
+                provider = str(getattr(llm, "provider", "") or provider)
+                model_name = str(getattr(llm, "model_name", "") or model_name)
+                base_url = str(getattr(llm, "base_url", "")
+                               or getattr(self.config, "base_url", "") or "")
+                capability = capability_for(
+                    provider, model_name, base_url,
+                    bool(getattr(llm, "is_custom_endpoint", False)),
+                    requested_transport=getattr(
+                        self.config, "llm_transport", "auto"))
+            price = pricing.model_price(config_model(self.config))
+            input_price = price[0] if price else None
+            keep = 6
+            prefix = int(bool(messages and messages[0].get("role") == "system"))
+            older = messages[prefix:-keep] if len(messages) > keep + prefix else []
+            if any(message.get("pinned") for message in older):
+                info_loss = 0.9
+            else:
+                total_chars = sum(
+                    len(str(message.get("content") or "")) for message in older)
+                tool_chars = sum(
+                    len(str(message.get("content") or ""))
+                    for message in older if message.get("role") == "tool")
+                info_loss = tool_chars / total_chars if total_chars else 0.0
+            return compaction_decision(
+                capability, estimated_tokens=int(estimated),
+                budget_tokens=int(self.budget), window_tokens=int(self.window),
+                last_cached_tokens=self.last_cached_tokens,
+                last_input_tokens=self.last_input_tokens,
+                input_price_per_million=input_price,
+                expected_future_calls=(
+                    4 if expected_future_calls is None else expected_future_calls),
+                summary_tokens=min(2000, max(200, int(estimated) // 10)),
+                info_loss=info_loss)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return None
 
     def _compact_early(self, messages: list[dict[str, Any]],
                        report: dict[str, Any], *,
