@@ -58,6 +58,7 @@ from .ui.widgets import (ActivityBar, ActivityGroup, ActivityPanel,
                          activity_category)
 from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
                          SelectionListView, SessionDialogScreen)
+from .ui.subagent_view import SubagentScreen
 from .ui.theme import (
     ACCENT, DETAIL_KEYS, DIM, ERROR, FAINT, SUCCESS,
     THEME, THEME_LIGHT, TITLES, WARNING, _one_line, _plural,
@@ -824,6 +825,7 @@ class AgentApp(App[None]):
         self._activity_tab = "agents"
         self._activity_open = False
         self._activity_selected = ""
+        self._activity_user_selected = False
         self._activity_items: list[dict[str, Any]] = []
         self._activity_signature: tuple | None = None
         self._activity_log_count = 0
@@ -1308,7 +1310,17 @@ class AgentApp(App[None]):
             if row_index is None:
                 suffix = identifier[len("activity-row-"):]
                 row_index = int(suffix) if suffix.isdigit() else 0
+            current = self._activity_items[int(row_index)] \
+                if 0 <= int(row_index) < len(self._activity_items) else None
+            already_selected = bool(
+                current and current.get("id") == self._activity_selected
+                and self._activity_user_selected
+                and current.get("kind") == "agent")
             self.action_activity_select(int(row_index))
+            if already_selected:
+                # Second click on an agent row enters its session view,
+                # mirroring OpenCode's clickable subagent task cards.
+                self.action_open_subagent(str(current["id"]))
             try:
                 widget.focus()
             except Exception:  # noqa: BLE001
@@ -1642,6 +1654,7 @@ class AgentApp(App[None]):
         self._activity_tab = tab
         self._activity_open = True
         self._activity_selected = ""
+        self._activity_user_selected = False
         self._activity_signature = None
         self.set_class(True, "activity-open")
         self._update_activity_bar()
@@ -1675,8 +1688,32 @@ class AgentApp(App[None]):
     def action_activity_select(self, index: int) -> None:
         if 0 <= int(index) < len(self._activity_items):
             self._activity_selected = self._activity_items[int(index)]["id"]
+            self._activity_user_selected = True
             self._activity_signature = None
             self._refresh_activity_panel()
+
+    def action_activity_activate(self, index: int) -> None:
+        """Enter on a row: select it, and open agents in their session view."""
+        self.action_activity_select(index)
+        item = self._selected_activity_item()
+        if item is not None and item.get("kind") == "agent" and item.get("id"):
+            self.action_open_subagent(str(item["id"]))
+
+    def action_activity_open_selected(self) -> None:
+        item = self._selected_activity_item()
+        if item is not None and item.get("kind") == "agent" and item.get("id"):
+            self.action_open_subagent(str(item["id"]))
+
+    def action_open_subagent(self, agent_id: str) -> None:
+        """Enter a subagent's full session view (main-agent transcript)."""
+        manager = self._activity_manager()
+        if manager is None or manager.get(agent_id) is None:
+            self._notice("subagent not found", DIM)
+            return
+        if isinstance(self.screen, SubagentScreen):
+            self.screen._switch(agent_id)
+            return
+        self.push_screen(SubagentScreen(agent_id))
 
     def _selected_activity_item(self) -> dict[str, Any] | None:
         for item in self._activity_items:
@@ -1719,7 +1756,7 @@ class AgentApp(App[None]):
     def _refresh_activity_panel(self) -> None:
         try:
             panel = self.query_one("#activity-panel", ActivityPanel)
-            rows_box = self.query_one("#activity-rows")
+            self.query_one("#activity-rows")  # validate panel is mounted
             detail_widget = self.query_one("#activity-detail", Static)
             title_widget = self.query_one("#activity-title", Static)
         except Exception:  # noqa: BLE001
@@ -1751,7 +1788,7 @@ class AgentApp(App[None]):
         if detail != self._activity_detail_text:
             self._activity_detail_text = detail
             detail_widget.update(detail or "nothing here yet")
-        panel.tooltip = "↑↓ select · Del cancels selected · Esc closes"
+        panel.tooltip = "↑↓ select · Enter opens subagent · Del cancels · Esc closes"
 
     def _on_subagent_event(self, data: dict[str, Any]) -> None:
         summary = str(data.get("summary") or "")
@@ -3397,11 +3434,11 @@ class AgentApp(App[None]):
                 self._hide_suggestions()
                 event.stop()
                 return
-        if event.key == "escape" and self._busy and not isinstance(
-                self.screen, ModalScreen):
-            self.action_interrupt()
-            event.stop()
-            return
+        # Escape is owned solely by the App-level `interrupt` binding
+        # (action_interrupt): it closes the activity panel first, and only
+        # a later Escape press cancels the turn. Handling Escape in on_key
+        # as well would double-fire (on_key runs, then the binding runs)
+        # and cancel the turn on the same press that closed the panel.
         if event.key not in {"up", "down"}:
             return
         try:
@@ -3467,6 +3504,9 @@ class AgentApp(App[None]):
             return True
         if self._suggestions:
             self._hide_suggestions()
+            return True
+        if self._activity_open:
+            self.action_activity_close()
             return True
         if not self._busy:
             return True

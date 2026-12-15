@@ -16,6 +16,7 @@ from my_agent.config import Config
 from my_agent.subagents import SubagentRecord
 from my_agent.tasks import BackgroundTask
 from my_agent.tui import AgentApp
+from my_agent.ui.subagent_view import SubagentScreen
 
 
 class ActivityTuiTests(unittest.TestCase):
@@ -70,6 +71,16 @@ class ActivityTuiTests(unittest.TestCase):
             status="running")
         app.agent.subagent_manager._records[agent_id] = record
         return record
+
+    @staticmethod
+    def _screen_text(app) -> str:
+        parts = []
+        for widget in app.screen.query("*"):
+            try:
+                parts.append(widget.render().plain)
+            except Exception:  # noqa: BLE001
+                continue
+        return "\n".join(parts)
 
     @staticmethod
     def _seed_shell(app, shell_id="fg-seed"):
@@ -236,6 +247,119 @@ class ActivityTuiTests(unittest.TestCase):
                 self.assertTrue(app.query_one("#prompt"))
                 self.assertIn("Agents", app.query_one(
                     "#activity-tab-agents").render().plain)
+
+        self.run_app(scenario)
+
+    def test_escape_closes_panel_from_composer_focus(self) -> None:
+        # Regression: Escape used to fall through to the turn-interrupt
+        # path whenever the composer (not the panel) had focus.
+        async def scenario(app, pilot):
+            await pilot.press("alt+2")
+            await pilot.pause()
+            self.assertTrue(app._activity_open)
+            self.assertEqual(getattr(app.focused, "id", None), "prompt")
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(app._activity_open)
+            self.assertFalse(app.cancelled.is_set())
+
+        self.run_app(scenario)
+
+    def test_escape_closes_panel_before_interrupting_turn(self) -> None:
+        async def scenario(app, pilot):
+            app._busy = True
+            await pilot.press("alt+1")
+            await pilot.pause()
+            self.assertTrue(app._activity_open)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(app._activity_open)
+            self.assertFalse(app.cancelled.is_set())
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertTrue(app.cancelled.is_set())
+            app.cancelled.clear()
+            app._busy = False
+
+        self.run_app(scenario)
+
+    def test_enter_opens_subagent_session_view(self) -> None:
+        async def scenario(app, pilot):
+            import time as _time
+
+            record = self._seed_agent(app, goal="inspect the widget")
+            now = _time.monotonic()
+            record.note_event({"kind": "tool_start", "at": now, "id": "c1",
+                               "name": "terminal",
+                               "args": {"command": "echo hi"}})
+            record.note_event({"kind": "tool_result", "at": now + 0.1,
+                               "id": "c1", "name": "terminal",
+                               "result": '{"stdout":"hi\\n","stderr":"","exit_code":0}'})
+            record.note_event({"kind": "final", "at": now + 0.2,
+                               "text": "done answer"})
+            app.action_activity_tab("agents")
+            await pilot.pause()
+            app.query_one("#activity-panel").focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SubagentScreen)
+            head = app.screen.query_one("#subagent-head").render().plain
+            self.assertIn("inspect the widget", head)
+            text = self._screen_text(app)
+            self.assertIn("Bash", text)
+            self.assertIn("echo hi", text)
+            self.assertIn("done answer", text)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SubagentScreen)
+
+        self.run_app(scenario)
+
+    def test_second_click_opens_subagent_session_view(self) -> None:
+        async def scenario(app, pilot):
+            self._seed_agent(app, goal="clickable child")
+            await pilot.click("#activity-tab-agents")
+            await pilot.pause()
+            await pilot.click("#activity-row-0")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SubagentScreen)
+            await pilot.click("#activity-row-0")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SubagentScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SubagentScreen)
+
+        self.run_app(scenario)
+
+    def test_subagent_view_live_updates_siblings_and_cancel(self) -> None:
+        async def scenario(app, pilot):
+            import time as _time
+
+            first = self._seed_agent(app, "agent-first", "first child")
+            self._seed_agent(app, "agent-second", "second child")
+            app.action_open_subagent(first.id)
+            await pilot.pause()
+            first.note_event({"kind": "tool_start", "at": _time.monotonic(),
+                              "id": "live-1", "name": "terminal",
+                              "args": {"command": "sleep 1"}})
+            await asyncio.sleep(0.5)
+            await pilot.pause()
+            self.assertIn("sleep 1", self._screen_text(app))
+            await pilot.press("right")
+            await pilot.pause()
+            head = app.screen.query_one("#subagent-head").render().plain
+            self.assertIn("second child", head)
+            await pilot.press("ctrl+d")
+            await pilot.pause()
+            second = app.agent.subagent_manager.get("agent-second")
+            self.assertTrue(second.cancel_event.is_set())
+            self.assertFalse(first.cancel_event.is_set())
+            self.assertIsInstance(app.screen, SubagentScreen)
+            await pilot.press("up")  # parent is the main agent: back out
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SubagentScreen)
 
         self.run_app(scenario)
 

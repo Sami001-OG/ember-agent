@@ -231,6 +231,16 @@ class SubagentManagerTests(unittest.TestCase):
         conversation = result["conversation"]
         self.assertTrue(any("tool: read_file" in line for line in conversation))
         self.assertEqual(result["tokens"], 150)
+        # Structured display events back the full subagent session view.
+        record = self.manager.get(result["id"])
+        display = record.events_snapshot()
+        kinds = [event["kind"] for event in display]
+        self.assertIn("tool_start", kinds)
+        self.assertIn("tool_result", kinds)
+        start = next(e for e in display if e["kind"] == "tool_start")
+        self.assertEqual(start["name"], "read_file")
+        self.assertIn("args", start)
+        self.assertTrue(all("at" in event for event in display))
 
     def test_fan_out_preserves_order_and_aggregates(self) -> None:
         result = self.manager.fan_out(

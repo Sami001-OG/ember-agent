@@ -51,6 +51,9 @@ class SubagentRecord:
     started: float = field(default_factory=time.monotonic)
     finished: float = 0.0
     conversation: list[str] = field(default_factory=list)
+    # Structured display events (kind/name/args/result/text) so the TUI can
+    # render this agent exactly like the main agent, live or on replay.
+    events: list[dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -67,6 +70,15 @@ class SubagentRecord:
         with self._lock:
             self.conversation.append(scrub(line)[:500])
             del self.conversation[:-200]
+
+    def note_event(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            self.events.append(event)
+            del self.events[:-1000]
+
+    def events_snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.events)
 
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -221,6 +233,7 @@ class SubagentManager:
                             or budget_exceeded())
 
             def emit(kind: str, data: dict[str, Any]) -> None:
+                record.note_event(self._display_event(kind, data or {}))
                 summary = self._event_summary(kind, data or {})
                 if summary:
                     record.note_conversation(summary)
@@ -347,6 +360,30 @@ class SubagentManager:
         allowed.discard("mcp")
         allowed.discard("")
         return allowed or {"core", "web"}
+
+    @staticmethod
+    def _display_event(kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Structured, redacted, bounded event for the subagent transcript view."""
+        event: dict[str, Any] = {"kind": str(kind), "at": time.monotonic()}
+        for key in ("id", "name", "step", "outcome", "verification", "model",
+                    "duration", "tokens_per_second", "cost", "limit"):
+            value = data.get(key)
+            if value is not None:
+                event[key] = scrub(str(value))[:500] if isinstance(value, str) else value
+        text = data.get("text")
+        if isinstance(text, str) and text:
+            event["text"] = scrub(text)[:8000]
+        args = data.get("args")
+        if isinstance(args, dict):
+            cleaned: dict[str, Any] = {}
+            for key, value in list(args.items())[:24]:
+                cleaned[str(key)] = scrub(str(value))[:1500] \
+                    if isinstance(value, (str, dict, list)) else value
+            event["args"] = cleaned
+        result = data.get("result")
+        if isinstance(result, str) and result:
+            event["result"] = scrub(result)[:8000]
+        return event
 
     @staticmethod
     def _event_payload(kind: str, data: dict[str, Any]) -> dict[str, Any]:

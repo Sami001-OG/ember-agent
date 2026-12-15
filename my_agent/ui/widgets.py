@@ -397,7 +397,7 @@ class ActivityRow(Static):
         super().__init__(label, id=row_id, classes="activity-row", markup=False)
 
     def action_activity_select(self) -> None:
-        self.app.action_activity_select(self.row_index)
+        self.app.action_activity_activate(self.row_index)
 
 
 class ActivityPanel(Vertical):
@@ -406,6 +406,7 @@ class ActivityPanel(Vertical):
     can_focus = True
     BINDINGS = [
         Binding("escape", "activity_close", "Close panel", show=False, priority=True),
+        Binding("enter", "activity_open", "Open selected", show=False, priority=True),
         Binding("delete", "activity_cancel", "Cancel selected", show=False, priority=True),
         Binding("up", "activity_move(-1)", "Previous item", show=False, priority=True),
         Binding("down", "activity_move(1)", "Next item", show=False, priority=True),
@@ -421,7 +422,7 @@ class ActivityPanel(Vertical):
             row.display = False
         self.rows = Vertical(*self.row_widgets, id="activity-rows")
         self.detail = Static("", id="activity-detail", markup=False)
-        self.hint = Static("↑↓ select · Del cancels · Esc closes",
+        self.hint = Static("↑↓ select · Enter opens subagent · Del cancels · Esc closes",
                            id="activity-hint", markup=False)
         super().__init__(self.title, self.rows, self.detail, self.hint,
                          id="activity-panel")
@@ -434,6 +435,9 @@ class ActivityPanel(Vertical):
 
     def action_activity_move(self, delta: int) -> None:
         self.app.action_activity_move(delta)
+
+    def action_activity_open(self) -> None:
+        self.app.action_activity_open_selected()
 
 
 class Composer(TextArea):
