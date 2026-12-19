@@ -497,6 +497,49 @@ class AgentInterfaceTests(unittest.TestCase):
         models = {item["goal"]: item["model"] for item in fan["results"]}
         self.assertEqual(models["a"], route)
 
+    def test_tui_agent_mention_dock_and_sidebar_badge(self) -> None:
+        cfg = self.config()
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            prompt = app.query_one("#prompt")
+            prompt.value = "ask @exp"
+            app._on_value_changed(prompt.value)
+            await pilot.pause()
+            self.assertIn("@explore", app._suggestions)
+            self.assertIn("subagent", app._suggestion_label("@explore").plain)
+            app._handle_text("ask @exp")
+            self.assertEqual(prompt.value, "ask @explore")
+            manager = app.agent.subagent_manager
+            record = manager._hydrate({
+                "id": "live-child", "parent_id": "root", "root_id": "root",
+                "depth": 1, "goal": "map auth flow", "model": cfg.model,
+                "status": "running", "agent": "explore",
+                "session_id": "live-child", "elapsed": 1.0,
+            }, "live-child")
+            record.status = "running"
+            manager._records["live-child"] = record
+            app._update_activity_bar()
+            await pilot.pause()
+            dock = app.query_one("#subagent-dock")
+            self.assertTrue(dock.display)
+            self.assertIn("explore", dock.render().plain)
+            self.assertIn("map auth flow", dock.render().plain)
+            self.assertIn("Agent", app._sidebar_text().plain)
+            self.assertIn("build", app._sidebar_text().plain)
+            manager._records.pop("live-child", None)
+            app._update_activity_bar()
+            await pilot.pause()
+            self.assertFalse(dock.display)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
     def test_commands_agent_and_subagents_list(self) -> None:
         cfg = self.config()
 

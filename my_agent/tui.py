@@ -395,6 +395,16 @@ class AgentApp(App[None]):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    #subagent-dock {
+        display: none;
+        height: 1;
+        width: 1fr;
+        padding: 0 3;
+        color: $secondary-text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    AgentApp.narrow #subagent-dock { padding: 0 2; }
     #composer {
         height: auto;
         width: 1fr;
@@ -920,6 +930,7 @@ class AgentApp(App[None]):
                         yield Static("", id="landing-workspace", markup=False)
                         yield SelectionListView(id="suggestions")
                         yield Static("", id="run-indicator", markup=False)
+                        yield Static("", id="subagent-dock", markup=False)
                         with Vertical(id="composer"):
                             yield Composer(placeholder="Ask anything…", id="prompt")
                         yield Static("", id="footer", markup=False)
@@ -1194,6 +1205,15 @@ class AgentApp(App[None]):
                 text.append(value, style=style)
         mode, _ = self._mode()
         provider = self.config.model.partition("/")[0]
+        registry = getattr(self, "agent_registry", None)
+        active_agent = (registry.get(getattr(self.config, "agent_name", "build"))
+                        if registry is not None else None)
+        agent_line = getattr(self.config, "agent_name", "build") or "build"
+        if active_agent is not None and active_agent.description:
+            agent_line += f" · {active_agent.description}"
+        if getattr(self.config, "read_only_tools", False):
+            agent_line += " (read-only)"
+        section("Agent", (agent_line[:72], None))
         section("Model", (provider_label(provider), theme.foreground),
                 (f"Effort: {self._effort_label()}", None))
         section("Permissions", (mode, None))
@@ -1595,6 +1615,10 @@ class AgentApp(App[None]):
         if widget is not None and widget.id == "jump":
             self._view().follow_end()
             return
+        if widget is not None and widget.id == "subagent-dock":
+            self.action_activity_tab("agents")
+            event.stop()
+            return
         if widget is not None and (
                 "activity-head" in widget.classes
                 or (widget.parent is not None
@@ -1937,8 +1961,32 @@ class AgentApp(App[None]):
         bar.display = bool(enabled and (
             self._activity_open or getattr(self, "_activity_bar_pinned", False)
             or any(counts.values())))
+        self._update_subagent_dock()
         if self._activity_open:
             self._refresh_activity_panel()
+
+    def _update_subagent_dock(self) -> None:
+        try:
+            dock = self.query_one("#subagent-dock", Static)
+        except Exception:  # noqa: BLE001
+            return
+        manager = getattr(self.agent, "subagent_manager", None)
+        if manager is None:
+            dock.display = False
+            return
+        running = [row for row in manager.list()
+                   if row.get("status") in {"queued", "running", "cancelling"}]
+        if not running or self._landing:
+            dock.display = False
+            return
+        parts = [f"{row.get('agent') or 'subagent'}: "
+                 f"{_one_line(row.get('goal'), 30)}" for row in running[:3]]
+        suffix = f" · +{len(running) - 3}" if len(running) > 3 else ""
+        dock.update(
+            f"◈ {len(running)} active subagent"
+            f"{'s' if len(running) != 1 else ''} · "
+            + " · ".join(parts) + suffix + " · F9 details")
+        dock.display = True
 
     def _pin_activity_bar(self) -> None:
         """Reveal the bar because it is about to receive keyboard focus."""
