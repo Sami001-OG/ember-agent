@@ -1137,6 +1137,13 @@ class SubagentManager:
         record = self.get(session_id)
         return record or self._load_record(session_id)
 
+    def active_labels(self) -> list[tuple[str, str]]:
+        """Newest first, without serializing past turns, logs or usage."""
+        with self._lock:
+            active = [r for r in self._records.values() if r.status in _ACTIVE_STATUSES]
+            active.sort(key=lambda r: r.started, reverse=True)
+            return [(r.agent_name, r.goal) for r in active]
+
     def list(self) -> list[dict[str, Any]]:
         with self._lock:
             records = list(self._records.values())

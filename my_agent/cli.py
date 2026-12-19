@@ -21,6 +21,7 @@ from rich.text import Text
 from .config import load_config
 from .memory import Memory
 from .session import Session
+from .turn_timing import receipt_rate
 
 app = typer.Typer(help="Ember — same model, fewer tokens, more finished work.")
 console = Console(highlight=False)
@@ -215,10 +216,10 @@ def _emitter(streamed: dict[str, bool]):
             verification = str(data.get("verification") or "unverified")
             model = " ".join(str(data.get("model") or "unknown").split())[:120]
             duration = data.get("duration")
-            rate = data.get("tokens_per_second")
+            rate = receipt_rate(data)
             elapsed = (f"{duration:.1f}s" if type(duration) in (int, float)
                        else "time unknown")
-            speed = (f"{rate:.1f} tok/s" if type(rate) in (int, float)
+            speed = (f"{rate:.1f} tok/s" if rate is not None
                      else "tok/s unknown")
             cache = data.get("cache_hit_rate")
             cache_note = (f" · cache {cache:.0f}%"

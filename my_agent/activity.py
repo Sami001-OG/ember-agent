@@ -181,6 +181,12 @@ class ActivityHub:
             self._shell_seq = {key: value for key, value in self._shell_seq.items()
                                if key[0] != shell_id}
 
+    def bar_summary(self) -> tuple[set[str], int]:
+        """Only the IDs needed for deduplication and the retained change count."""
+        with self._lock:
+            running = {s["id"] for s in self._shells.values() if s["status"] == "running"}
+            return running, len(self._changes)
+
     def list_changes(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(row) for row in self._changes]

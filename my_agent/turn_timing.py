@@ -26,6 +26,10 @@ class TurnTiming:
     _prompt_complete: bool = True
     _cache_complete: bool = True
     _reasoning: int | None = 0
+    _output_tokens: int = 0
+    _output_duration: float = 0.0
+    _output_calls: int = 0
+    _output_complete: bool = True
 
     def observe_usage(self, usage: dict[str, Any], *, incomplete: bool = False) -> None:
         prompt = usage.get("prompt_tokens")
@@ -54,6 +58,40 @@ class TurnTiming:
             self._has_usage = True
             self._tokens += prompt + completion
 
+    def observe_output(self, usage: dict[str, Any], duration: Any, *,
+                       incomplete: bool = False) -> None:
+        """Record one completed main model call's output generation time."""
+        self._output_calls += 1
+        prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        completion = (usage.get("completion_tokens")
+                      if isinstance(usage, dict) else None)
+        try:
+            duration_ok = (isinstance(duration, (int, float))
+                           and not isinstance(duration, bool)
+                           and math.isfinite(duration) and duration > 0)
+        except (TypeError, ValueError, OverflowError):
+            duration_ok = False
+        if (incomplete or not duration_ok
+                or type(prompt) is not int or type(completion) is not int
+                or not (0 <= prompt <= 2**63 - 1
+                        and 0 <= completion <= 2**63 - 1)):
+            self._output_complete = False
+            return
+        self._output_tokens += completion
+        self._output_duration += float(duration)
+        if not math.isfinite(self._output_duration):
+            self._output_complete = False
+
+    def output_tokens_per_second(self) -> float | None:
+        if (not self._output_calls or not self._output_complete
+                or self._output_duration <= 0):
+            return None
+        try:
+            rate = self._output_tokens / self._output_duration
+        except OverflowError:
+            return None
+        return rate if math.isfinite(rate) else None
+
     def finish(self) -> dict[str, Any]:
         """Capture the end once work settles, before writing the receipt."""
         finished_at = _utc_now()
@@ -66,9 +104,28 @@ class TurnTiming:
             "started_at": self.started_at, "finished_at": finished_at,
             "duration": duration,
             "tokens_per_second": rate if rate is not None and math.isfinite(rate) else None,
+            "output_tokens_per_second": self.output_tokens_per_second(),
             "prompt_tokens": prompt,
             "reasoning_tokens": self._reasoning if self._has_usage and self._usage_complete else None,
             "cached_tokens": cached,
             "cache_hit_rate": round(100.0 * cached / prompt, 1)
             if prompt and cached is not None else None,
         }
+
+
+def finite_rate(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        rate = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return rate
+
+
+def receipt_rate(data: dict[str, Any]) -> float | None:
+    if "output_tokens_per_second" in data:
+        return finite_rate(data.get("output_tokens_per_second"))
+    return finite_rate(data.get("tokens_per_second"))

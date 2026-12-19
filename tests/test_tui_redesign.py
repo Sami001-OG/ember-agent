@@ -440,6 +440,67 @@ class RedesignTests(unittest.TestCase):
 
         self.run_app(scenario, size=(100, 30))
 
+    def test_suggestions_reuse_rows_during_rapid_narrowing_and_expanding(self) -> None:
+        async def scenario(app, pilot):
+            prompt = app.query_one("#prompt", Composer)
+            view = app.query_one("#suggestions")
+            prompt.value = "/"
+            await pilot.pause()
+            initial = tuple(view.query(".suggestion-row"))
+            self.assertGreater(len(initial), 2)
+            self.assertEqual(len(initial), len(app._suggestions))
+
+            prompt.value = "/he"
+            await pilot.pause()
+            narrowed = tuple(view.query(".suggestion-row"))
+            self.assertEqual(len(narrowed), len(app._suggestions))
+            self.assertLess(len(narrowed), len(initial))
+            self.assertIs(narrowed[0], initial[0])
+            self.assertEqual(
+                [row.render().plain for row in narrowed],
+                [app._suggestion_label(command).plain
+                 for command in app._suggestions],
+            )
+            self.assertIs(view.query_one(".suggestion-row.selected"), narrowed[0])
+
+            # Narrow and expand before queued removals settle.
+            app._on_value_changed("/")
+            app._on_value_changed("/he")
+            app._on_value_changed("/")
+            await pilot.pause()
+            expanded = tuple(view.query(".suggestion-row"))
+            self.assertEqual(len(expanded), len(initial))
+            self.assertEqual(len({id(row) for row in expanded}), len(expanded))
+            self.assertIs(expanded[0], narrowed[0])
+            self.assertEqual(
+                [row.render().plain for row in expanded],
+                [app._suggestion_label(command).plain
+                 for command in app._suggestions],
+            )
+            selected = view.query(".suggestion-row.selected")
+            self.assertEqual(len(selected), 1)
+            self.assertIs(selected.first(), expanded[0])
+
+            # Escape clears row refs but leaves the rows mounted and hidden.
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(app._suggestion_rows)
+            self.assertTrue(view.children)
+            app._on_value_changed("/")
+            await pilot.pause()
+            reopened = tuple(view.query(".suggestion-row"))
+            self.assertEqual(len(reopened), len(initial))
+            self.assertEqual(len({id(row) for row in reopened}), len(reopened))
+            self.assertEqual(
+                [row.render().plain for row in reopened],
+                [app._suggestion_label(command).plain
+                 for command in app._suggestions],
+            )
+            self.assertEqual(
+                len(view.query(".suggestion-row.selected")), 1)
+
+        self.run_app(scenario)
+
     def test_palette_keeps_selection_and_key_guide_visible(self) -> None:
         async def scenario(app, pilot):
             await pilot.press("ctrl+p")

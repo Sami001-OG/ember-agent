@@ -44,6 +44,7 @@ from .pricing import cost_breakdown
 from .safety import is_control, is_sensitive, scrub
 from .session import Session
 from .turn_presentation import completion_claim
+from .turn_timing import finite_rate, receipt_rate
 
 # --------------------------------------------------------------------------- #
 # Shared UI components
@@ -801,6 +802,7 @@ class AgentApp(App[None]):
         self._live_row: AnswerBlock | None = None
         self._live_text = ""
         self._live_refresh_pending = False
+        self._follow_pending = False
         self._activity: ActivityGroup | None = None
         self._reasoning_row: ThoughtRow | None = None
         self._reasoning_text = ""
@@ -881,8 +883,9 @@ class AgentApp(App[None]):
             if item.strip()
         ]
         self._branch_cache: tuple[float, str] = (0.0, "")
+        self._footer_connected: bool | None = None
+        self._last_elapsed_second = -1
         self._turn_started: float | None = None
-        self._turn_usage_start: dict[str, float] = {}
         self._attachments: list[str] = []
         self._closed_tabs: list[str] = []
         self._pinned_sessions: set[str] = set()
@@ -1158,18 +1161,10 @@ class AgentApp(App[None]):
             return ""
         elapsed = max(0.0, time.monotonic() - self._turn_started)
         label = f"{int(elapsed)}s"
-        if self._show_turn_metrics and elapsed >= 1.0:
-            usage = getattr(self.agent, "total_usage", {}) or {}
-            start = getattr(self, "_turn_usage_start", {}) or {}
-            tokens = 0
-            for key in ("prompt_tokens", "completion_tokens"):
-                try:
-                    tokens += max(0, int(float(usage.get(key, 0))
-                                       - float(start.get(key, 0))))
-                except (TypeError, ValueError):
-                    pass
-            if tokens > 0:
-                label += f" · {int(tokens / elapsed)} tok/s"
+        if self._show_turn_metrics:
+            rate = finite_rate(getattr(self.agent, "output_tokens_per_second", None))
+            if rate is not None:
+                label += f" · {rate:.1f} tok/s"
         return label
 
     def _branch_label(self) -> str:
@@ -1276,20 +1271,22 @@ class AgentApp(App[None]):
         sandbox_mode = str(getattr(self.config, "sandbox", "auto") or "auto")
         if sandbox_mode != "auto":
             sandbox_label = f"sbx:{sandbox_mode}"
+        wanted = [item for item in getattr(self, "_statusline_items", [])
+                  if item]
+        elapsed_label = self._live_elapsed_label() if self._busy else ""
         available_items = [
             ("tokens", tokens), ("percent", percent), ("cost", cost),
-            ("mode", mode_label), ("branch", self._branch_label() or ""),
+            ("mode", mode_label),
+            ("branch", self._branch_label() if "branch" in wanted else ""),
             ("sandbox", sandbox_label),
         ]
         if self._busy:
-            available_items.append(("elapsed", self._live_elapsed_label()))
-        wanted = [item for item in getattr(self, "_statusline_items", [])
-                  if item]
+            available_items.append(("elapsed", elapsed_label))
         selected = [(key, value) for key, value in available_items
                     if key in wanted and value != ""]
         if (self._show_turn_metrics and self._busy
                 and all(key != "elapsed" for key, _ in selected)):
-            selected.append(("elapsed", self._live_elapsed_label()))
+            selected.append(("elapsed", elapsed_label))
         if not selected:
             selected = [("tokens", tokens)]
         usage = sep.join(value for _, value in selected)
@@ -1372,10 +1369,10 @@ class AgentApp(App[None]):
         title, color = self._verdict(data)
         model = " ".join(str(data.get("model") or "unknown").split())[:120]
         duration = data.get("duration")
-        rate = data.get("tokens_per_second")
+        rate = receipt_rate(data)
         elapsed = (f"{duration:.1f}s" if type(duration) in (int, float)
                    else "time unknown")
-        speed = (f"{rate:.1f} tok/s" if type(rate) in (int, float)
+        speed = (f"{rate:.1f} tok/s" if rate is not None
                  else "tok/s unknown")
         text = f"{title}  ·  {model}  ·  {elapsed}  ·  {speed}"
         if self._show_turn_metrics:
@@ -1420,13 +1417,18 @@ class AgentApp(App[None]):
             output = str(check.get("output") or "")[:1500]
             self._notice(f"{command} · {label}\n{output}", color)
 
+    def _refresh_sidebar(self) -> None:
+        sidebar = self.query_one("#sidebar", Static)
+        if sidebar.display:
+            text = self._sidebar_text()
+            if sidebar.content != text:
+                sidebar.update(text)
+            self._last_sidebar_refresh = time.monotonic()
+
     def _refresh(self) -> None:
         try:
             self._update_run_indicator()
-            sidebar = self.query_one("#sidebar", Static)
-            if sidebar.display:
-                sidebar.update(self._sidebar_text())
-                self._last_sidebar_refresh = time.monotonic()
+            self._refresh_sidebar()
             banner = self.query_one("#plan-banner", Static)
             banner.display = self._plan or self.config.dangerously_skip_permissions
             warnings = []
@@ -1434,7 +1436,9 @@ class AgentApp(App[None]):
                 warnings.append("Read-only plan · /build")
             if self.config.dangerously_skip_permissions:
                 warnings.append("Permission prompts disabled")
-            banner.update(" · ".join(warnings))
+            message = " · ".join(warnings)
+            if banner.content != message:
+                banner.update(message)
             grid = self._grid
             height = self.size.height
             if warnings:
@@ -1451,6 +1455,7 @@ class AgentApp(App[None]):
             prompt = self.query_one("#prompt", Composer)
             provider = self._provider_id()
             connected = self._provider_connected(provider)
+            self._footer_connected = connected
             needs_setup = not connected and not self.config.fallback_models
             if self._landing and not self._busy and needs_setup and self.has_class("tiny"):
                 prompt.placeholder = "/connect to get started" if grid.text_width >= 23 else "/connect"
@@ -1516,7 +1521,11 @@ class AgentApp(App[None]):
                 notice.set_class(bool(self._landing_notice), "message")
                 notice.tooltip = detail if self._landing_notice else None
             footer = self.query_one("#footer", Static)
-            footer.update(self._footer_text(connected))
+            footer_text = self._footer_text(connected)
+            if footer.content != footer_text:
+                footer.update(footer_text)
+            if not self._busy:
+                self._last_elapsed_second = -1
             state = "configured" if connected else "not configured"
             footer.tooltip = Text(f"{self.config.model}\nProvider {state}")
         except Exception as exc:  # noqa: BLE001
@@ -1672,13 +1681,24 @@ class AgentApp(App[None]):
             pass
         if not self._busy:
             self._clear_wait()
+            self._last_elapsed_second = -1
             return
         try:
+            now = time.monotonic()
             self._update_wait()
-            if (time.monotonic() - self._last_sidebar_refresh >= 0.5
-                    and self.query_one("#sidebar", Static).display):
-                self.query_one("#sidebar", Static).update(self._sidebar_text())
-                self._last_sidebar_refresh = time.monotonic()
+            if now - self._last_sidebar_refresh >= 0.5:
+                self._refresh_sidebar()
+            if self._turn_started is not None:
+                second = int(max(0.0, now - self._turn_started))
+                if second != self._last_elapsed_second:
+                    self._last_elapsed_second = second
+                    if (not self._landing and self._footer_connected is not None
+                            and (self._show_turn_metrics or
+                                 "elapsed" in self._statusline_items)):
+                        footer = self.query_one("#footer", Static)
+                        footer_text = self._footer_text(self._footer_connected)
+                        if footer.content != footer_text:
+                            footer.update(footer_text)
         except NoMatches:
             # The transcript may be covered by a modal or unmounting.
             pass
@@ -1722,7 +1742,10 @@ class AgentApp(App[None]):
         widget = self.query_one("#run-indicator", Static)
         if state is not None:
             label, frame, dark, compact = state
-            widget.update(run_flame(frame, dark=dark, label=label, compact=compact))
+            # Animation frames have identical geometry within each size mode.
+            previous = self._run_indicator_frame
+            widget.update(run_flame(frame, dark=dark, label=label, compact=compact),
+                          layout=previous is None or previous[3] != compact)
         widget.display = state is not None
         self._run_indicator_frame = state
 
@@ -1896,12 +1919,13 @@ class AgentApp(App[None]):
             "label": _one_line(line, 110), "detail": line,
         } for index, line in enumerate(lines)]
 
-    def _activity_counts(self) -> dict[str, int]:
+    def _activity_counts(self, active_count: int | None = None) -> dict[str, int]:
         counts = {"agents": 0, "shell": 0, "tasks": 0, "changes": 0,
                   "logs": self._activity_log_count}
-        manager = self._activity_manager()
-        if manager is not None:
-            counts["agents"] = int(manager.snapshot().get("running", 0))
+        if active_count is None:
+            manager = self._activity_manager()
+            active_count = len(manager.active_labels()) if manager is not None else 0
+        counts["agents"] = active_count
         shell_running: set[str] = set()
         processes = getattr(self.agent, "processes", None)
         if processes is not None:
@@ -1912,10 +1936,10 @@ class AgentApp(App[None]):
                 pass
         hub = self._activity_hub()
         if hub is not None:
-            shell_running.update(s["id"] for s in hub.list_shells()
-                                 if s["status"] == "running")
+            running_ids, changes = hub.bar_summary()
+            shell_running.update(running_ids)
             counts["changes"] = max(
-                0, len(hub.list_changes()) - int(getattr(self, "_activity_changes_seen", 0)))
+                0, changes - int(getattr(self, "_activity_changes_seen", 0)))
         counts["shell"] = len(shell_running)
         tasks = getattr(self.agent, "tasks", None)
         if tasks is not None:
@@ -1952,7 +1976,9 @@ class AgentApp(App[None]):
             bar = self.query_one("#activity-bar", ActivityBar)
         except Exception:  # noqa: BLE001
             return
-        counts = self._activity_counts()
+        manager = self._activity_manager()
+        running = manager.active_labels() if manager is not None else []
+        counts = self._activity_counts(len(running))
         bar.set_counts(counts, self._activity_tab, self._activity_open)
         # The bar exists only while something is active: a running agent,
         # shell or background task, unseen log lines, or the panel itself
@@ -1961,31 +1987,27 @@ class AgentApp(App[None]):
         bar.display = bool(enabled and (
             self._activity_open or getattr(self, "_activity_bar_pinned", False)
             or any(counts.values())))
-        self._update_subagent_dock()
+        self._update_subagent_dock(running)
         if self._activity_open:
             self._refresh_activity_panel()
 
-    def _update_subagent_dock(self) -> None:
+    def _update_subagent_dock(self, running: list[tuple[str, str]]) -> None:
         try:
             dock = self.query_one("#subagent-dock", Static)
         except Exception:  # noqa: BLE001
             return
-        manager = getattr(self.agent, "subagent_manager", None)
-        if manager is None:
-            dock.display = False
-            return
-        running = [row for row in manager.list()
-                   if row.get("status") in {"queued", "running", "cancelling"}]
         if not running or self._landing:
             dock.display = False
             return
-        parts = [f"{row.get('agent') or 'subagent'}: "
-                 f"{_one_line(row.get('goal'), 30)}" for row in running[:3]]
+        parts = [f"{name or 'subagent'}: {_one_line(goal, 30)}"
+                 for name, goal in running[:3]]
         suffix = f" · +{len(running) - 3}" if len(running) > 3 else ""
-        dock.update(
+        text = (
             f"◈ {len(running)} active subagent"
             f"{'s' if len(running) != 1 else ''} · "
             + " · ".join(parts) + suffix + " · F9 details")
+        if dock.content != text:
+            dock.update(text, layout=False)
         dock.display = True
 
     def _pin_activity_bar(self) -> None:
@@ -2201,18 +2223,13 @@ class AgentApp(App[None]):
         if not stick:
             view.new_entries = min(1000, view.new_entries + 1)
         view.mount(widget)
-        if focus_top or stick:
+        if focus_top:
             def scroll() -> None:
-                if focus_top:
-                    view.scroll_to_widget(widget, top=True, animate=False)
-                elif stick and view.following:
-                    view.follow_end()
-            if focus_top:
-                # The widget must be laid out before scroll_to_widget can
-                # find its virtual region; one short timer guarantees that.
-                self.set_timer(0.05, scroll, name=f"scroll-{time.monotonic()}")
-            else:
-                self.call_after_refresh(scroll)
+                view.scroll_to_widget(widget, top=True, animate=False)
+            # Wait until the widget has a virtual region.
+            self.set_timer(0.05, scroll, name=f"scroll-{time.monotonic()}")
+        elif stick:
+            self._scroll_if_sticky()
 
     def _add_activity(self, widget: Widget, category: str) -> None:
         if self._activity is None:
@@ -2291,11 +2308,12 @@ class AgentApp(App[None]):
         return False
 
     def _scroll_if_sticky(self) -> None:
-        view = self._view()
-        if view.following:
+        if not self._follow_pending and self._view().following:
+            self._follow_pending = True
             self.call_after_refresh(self._follow_view)
 
     def _follow_view(self) -> None:
+        self._follow_pending = False
         view = self._view()
         if view.following:
             view.follow_end()
@@ -2894,7 +2912,8 @@ class AgentApp(App[None]):
             handler(self, data)
         if kind == "model_activity":
             self._update_run_indicator()
-        elif kind != "delta":
+        elif kind not in {"delta", "reasoning"}:
+            # Streaming rows already coalesce their own updates per frame.
             self._refresh()
 
     # ------------------------------------------------------------------ #
@@ -3162,11 +3181,8 @@ class AgentApp(App[None]):
     def _begin_work(self, label: str) -> None:
         self._busy = True
         self._turn_started = time.monotonic()
-        self._turn_usage_start = {
-            key: value for key, value in
-            (getattr(self.agent, "total_usage", {}) or {}).items()
-            if isinstance(value, (int, float))
-        }
+        # Clear any previous turn's rate before the worker starts Agent.run.
+        self.agent.output_tokens_per_second = None
         self._reasoning_row = None
         self._reasoning_text = ""
         self._reasoning_streamed = False
@@ -3203,7 +3219,6 @@ class AgentApp(App[None]):
         was_busy = self._busy
         self._busy = False
         self._turn_started = None
-        self._turn_usage_start = {}
         self._steer_inbox.clear()
         if self._approval_event is not None:
             self._resolve_permission("d")
@@ -4398,13 +4413,44 @@ class AgentApp(App[None]):
         view = self._suggestion_view()
         if view is None:
             return
-        view.remove_children()
-        self._suggestion_rows = [
-            Static(self._suggestion_label(command), classes="suggestion-row", markup=False)
-            for command in self._suggestions
+        labels = [self._suggestion_label(command) for command in self._suggestions]
+        children = view.children
+        # Reuse rows from the previous render while they are still attached
+        # and not queued for pruning.  _hide_suggestions clears the row refs
+        # but leaves the hidden widgets mounted, so adopt those before making
+        # new rows.
+        rows = [
+            row for row in self._suggestion_rows
+            if row.parent is view and not getattr(row, "_pruning", False)
         ]
-        self._suggestion_rows[0].add_class("selected")
-        view.mount_all(self._suggestion_rows)
+        if not rows:
+            rows = [
+                child for child in children
+                if isinstance(child, Static)
+                and "suggestion-row" in getattr(child, "classes", set())
+                and not getattr(child, "_pruning", False)
+            ]
+        if len(rows) > len(labels):
+            for row in rows[len(labels):]:
+                row.remove()
+            del rows[len(labels):]
+        for row, label in zip(rows, labels):
+            if row.content != label:
+                row.update(label, layout=False)
+        new_rows: list[Static] = []
+        for label in labels[len(rows):]:
+            row = Static(label, classes="suggestion-row", markup=False)
+            rows.append(row)
+            new_rows.append(row)
+        selected = (
+            self._suggestion_index
+            if 0 <= self._suggestion_index < len(rows) else 0
+        )
+        for index, row in enumerate(rows):
+            row.set_class(index == selected, "selected")
+        if new_rows:
+            view.mount_all(new_rows)
+        self._suggestion_rows = rows
         view.add_class("visible")
         self.add_class("suggesting")
         view.scroll_home(animate=False)

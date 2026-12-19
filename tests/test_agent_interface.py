@@ -20,6 +20,7 @@ from my_agent.subagents import SubagentManager
 from my_agent.tools.intelligence import delegate_task, delegate_tasks
 from my_agent.tools.registry import ToolContext
 from my_agent.tui import AgentApp
+from my_agent.ui.widgets import ThoughtRow
 
 
 class AgentInterfaceTests(unittest.TestCase):
@@ -530,6 +531,125 @@ class AgentInterfaceTests(unittest.TestCase):
             manager._records.pop("live-child", None)
             app._update_activity_bar()
             await pilot.pause()
+            self.assertFalse(dock.display)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_reasoning_burst_preserves_text_without_full_refresh(self) -> None:
+        cfg = self.config()
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Inspect the parser")
+            app._begin_work("Thinking")
+            await pilot.pause()
+            with mock.patch.object(app, "_refresh", wraps=app._refresh) as full_refresh:
+                app._on_event("reasoning", {"text": "first "})
+                app._on_event("reasoning", {"text": "second "})
+                app._on_event("reasoning", {"text": "third"})
+                full_refresh.assert_not_called()
+                await pilot.pause()
+                rows = list(app.query(ThoughtRow))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].full_text, "first second third")
+                self.assertEqual(full_refresh.call_count, 0)
+                app._on_event("reasoning", {"text": " fourth"})
+                await pilot.pause()
+                self.assertEqual(rows[0].full_text, "first second third fourth")
+                self.assertEqual(full_refresh.call_count, 0)
+            app._done()
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_sticky_scroll_coalesces_and_respects_manual_scroll(self) -> None:
+        cfg = self.config()
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("\n".join(f"user line {index}" for index in range(30)))
+            await pilot.pause()
+            view = app._view()
+            view.follow_end()
+            await pilot.pause()
+            with mock.patch.object(app, "_follow_view", wraps=app._follow_view) as follow_view, \
+                    mock.patch.object(view, "follow_end", wraps=view.follow_end) as follow_end:
+                app._on_event("reasoning", {"text": "alpha "})
+                app._on_event("reasoning", {"text": "beta"})
+                for _ in range(3):
+                    app._scroll_if_sticky()
+                self.assertEqual(follow_view.call_count, 0)
+                self.assertEqual(follow_end.call_count, 0)
+                await pilot.pause()
+                # Burst requests coalesce instead of following once per call.
+                self.assertGreaterEqual(follow_view.call_count, 1)
+                self.assertLessEqual(follow_view.call_count, 2)
+                self.assertEqual(follow_end.call_count, follow_view.call_count)
+                self.assertTrue(view.following)
+                self.assertIn("alpha beta", app.query_one(ThoughtRow).full_text)
+                view.scroll_to(y=0, animate=False, immediate=True)
+                await pilot.pause()
+                self.assertFalse(view.following)
+                follow_view.reset_mock()
+                follow_end.reset_mock()
+                app._on_event("reasoning", {"text": " gamma"})
+                await pilot.pause()
+                self.assertEqual(view.scroll_offset.y, 0)
+                self.assertFalse(view.following)
+                self.assertEqual(follow_view.call_count, 0)
+                self.assertEqual(follow_end.call_count, 0)
+                self.assertIn("alpha beta gamma", app.query_one(ThoughtRow).full_text)
+                app._tick()
+                self.assertTrue(app.query_one("#jump").display)
+            app._done()
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_unchanged_subagent_dock_skips_updates_and_manager_list(self) -> None:
+        cfg = self.config()
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            manager = app.agent.subagent_manager
+            record = manager._hydrate({
+                "id": "live-child", "parent_id": "root", "root_id": "root",
+                "depth": 1, "goal": "map auth flow", "model": cfg.model,
+                "status": "running", "agent": "explore",
+                "session_id": "live-child", "elapsed": 1.0,
+            }, "live-child")
+            record.status = "running"
+            manager._records["live-child"] = record
+            app._update_activity_bar()
+            await pilot.pause()
+            dock = app.query_one("#subagent-dock")
+            self.assertTrue(dock.display)
+            self.assertIn("explore: map auth flow", dock.content)
+            with mock.patch.object(manager, "list", side_effect=AssertionError("manager.list")), \
+                    mock.patch.object(manager, "snapshot", side_effect=AssertionError("manager.snapshot")), \
+                    mock.patch.object(dock, "update", wraps=dock.update) as update:
+                for _ in range(3):
+                    app._update_activity_bar()
+                self.assertEqual(update.call_count, 0)
+            record.status = "done"
+            with mock.patch.object(manager, "list", side_effect=AssertionError("manager.list")):
+                app._update_activity_bar()
             self.assertFalse(dock.display)
 
         async def wrapper():

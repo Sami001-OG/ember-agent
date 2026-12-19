@@ -21,6 +21,24 @@ NEXT_START = "2026-12-07T12:01:00.000+00:00"
 NEXT_FINISH = "2026-12-07T12:01:01.000+00:00"
 
 
+class ClockedLLM(ScriptedLLM):
+    """Advance a shared monotonic clock during each scripted provider call."""
+
+    def __init__(self, responses, clock, durations, live=None):
+        super().__init__(responses)
+        self.clock = clock
+        self.durations = iter(durations)
+        self.live = live
+        self.agent = None
+
+    def ask(self, messages, tools=None, on_delta=None):
+        if self.live is not None:
+            self.live.append(self.agent.output_tokens_per_second)
+        result = super().ask(messages, tools, on_delta)
+        self.clock["now"] += next(self.durations)
+        return result
+
+
 class TurnTimingTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -110,6 +128,165 @@ class TurnTimingTests(unittest.TestCase):
         with (mock.patch("my_agent.turn_timing._utc_now", side_effect=wall),
               mock.patch("my_agent.turn_timing.monotonic", side_effect=ticks)):
             return agent.run(goal, **kwargs)
+
+    def clocked_agent(self, responses, clock, durations, live=None, **overrides):
+        agent, _ = self.agent([], **overrides)
+        model = ClockedLLM(responses, clock, durations, live)
+        model.agent = agent
+        agent.llm = agent.context.llm = model
+        return agent, model
+
+    def run_clocked(self, agent, goal, clock, *, emit=None,
+                    wall=(START, FINISH), ticks=(100, 200), **kwargs):
+        with (mock.patch("my_agent.turn_timing._utc_now", side_effect=wall),
+              mock.patch("my_agent.turn_timing.monotonic", side_effect=ticks),
+              mock.patch("my_agent.graph.time.monotonic",
+                         side_effect=lambda: clock["now"])):
+            return agent.run(goal, emit=emit, **kwargs)
+
+    def test_output_rate_counts_only_main_completion_during_ask_elapsed(self) -> None:
+        (self.root / "data.txt").write_text("hello", encoding="utf-8")
+        clock = {"now": 100.0}
+        live = []
+        agent, model = self.clocked_agent([
+            response(calls=[call("read_file", path="data.txt")],
+                     usage={"prompt_tokens": 4000, "completion_tokens": 20,
+                            "cached_tokens": 2500, "reasoning_tokens": 12}),
+            response("The file contains hello.",
+                     usage={"prompt_tokens": 8000, "completion_tokens": 30,
+                            "cached_tokens": 6000, "reasoning_tokens": 8}),
+        ], clock, [2.0, 3.0], live)
+
+        def emit(event, data):
+            if event == "step" and data.get("step") == 2:
+                clock["now"] += 50.0  # Tool work and idle time between calls.
+
+        self.run_clocked(agent, "Inspect data.txt", clock, emit=emit)
+        self.assertEqual(len(model.calls), 2)
+        receipt = agent.session.ui_turns()[-1]
+        # Prompt-heavy legacy rate still uses all tokens over whole-turn time.
+        self.assertEqual(receipt["tokens"], 12050)
+        self.assertEqual(receipt["tokens_per_second"], 120.5)
+        # New rate is completion only over just the two main _ask durations.
+        self.assertEqual(receipt["output_tokens_per_second"], 10.0)
+        self.assertEqual(live[:2], [None, 10.0])
+        self.assertEqual(agent.output_tokens_per_second, 10.0)
+
+        self.run_at(agent, "again", wall=(NEXT_START, NEXT_FINISH),
+                    ticks=(104, 105), cancelled=lambda: True)
+        self.assertIsNone(agent.output_tokens_per_second)
+        self.assertIsNone(
+            agent.session.ui_turns()[-1]["output_tokens_per_second"])
+
+    def test_output_rate_is_unknown_when_a_main_call_usage_is_missing(self) -> None:
+        (self.root / "data.txt").write_text("hello", encoding="utf-8")
+        clock = {"now": 100.0}
+        live = []
+        agent, _ = self.clocked_agent([
+            response(calls=[call("read_file", path="data.txt")],
+                     usage={"prompt_tokens": 3000, "completion_tokens": 12}),
+            ChatResponse(content="The file contains hello.", tool_calls=[], usage={}),
+        ], clock, [1.0, 9.0], live)
+        self.run_clocked(agent, "Inspect data.txt", clock)
+        receipt = agent.session.ui_turns()[-1]
+        self.assertEqual(live[:2], [None, 12.0])
+        self.assertEqual(receipt["tokens"], 3012)
+        self.assertIsNone(receipt["tokens_per_second"])
+        self.assertIsNone(receipt["output_tokens_per_second"])
+        self.assertIsNone(agent.output_tokens_per_second)
+
+    def test_output_rate_rejects_incomplete_and_invalid_measurements(self) -> None:
+        timing = TurnTiming()
+        timing.observe_usage({"prompt_tokens": 100, "completion_tokens": 5})
+        timing.observe_output({"prompt_tokens": 100, "completion_tokens": 5}, 2.0)
+        self.assertEqual(timing.finish()["output_tokens_per_second"], 2.5)
+
+        zero = TurnTiming()
+        zero.observe_usage({"prompt_tokens": 10, "completion_tokens": 0})
+        zero.observe_output({"prompt_tokens": 10, "completion_tokens": 0}, 2.0)
+        self.assertEqual(zero.finish()["output_tokens_per_second"], 0.0)
+
+        bad_cases = [
+            ({"prompt_tokens": 10}, 1.0),
+            ({"completion_tokens": True}, 1.0),
+            ({"completion_tokens": -1}, 1.0),
+            ({"completion_tokens": 2**63}, 1.0),
+            ({"completion_tokens": 5}, 0.0),
+            ({"completion_tokens": 5}, -1.0),
+            ({"completion_tokens": 5}, float("nan")),
+            ({"completion_tokens": 5}, float("inf")),
+            ({"completion_tokens": 5}, True),
+            ({"completion_tokens": 5}, "1.0"),
+        ]
+        for usage, duration in bad_cases:
+            timing = TurnTiming()
+            timing.observe_usage({"prompt_tokens": 100, "completion_tokens": 5})
+            timing.observe_output(usage, duration)
+            self.assertIsNone(timing.finish()["output_tokens_per_second"],
+                              (usage, duration))
+
+        incomplete = TurnTiming()
+        incomplete.observe_usage({"prompt_tokens": 100, "completion_tokens": 5})
+        incomplete.observe_output(
+            {"prompt_tokens": 100, "completion_tokens": 5}, 1.0, incomplete=True)
+        self.assertIsNone(incomplete.finish()["output_tokens_per_second"])
+
+        missing_prompt = TurnTiming()
+        missing_prompt.observe_usage({"completion_tokens": 5})
+        missing_prompt.observe_output({"completion_tokens": 5}, 1.0)
+        self.assertIsNone(missing_prompt.finish()["output_tokens_per_second"])
+
+    def test_interrupted_main_attempt_leaves_output_rate_unknown(self) -> None:
+        clock = {"now": 10.0}
+        agent, model = self.clocked_agent([response("Hi!")], clock, [2.0])
+        model.last_interrupted_usage = [{"prompt_tokens": 10, "completion_tokens": 3}]
+        self.run_clocked(agent, "hello", clock)
+        receipt = agent.session.ui_turns()[-1]
+        self.assertIsNone(receipt["tokens_per_second"])
+        self.assertIsNone(receipt["output_tokens_per_second"])
+        self.assertIsNone(agent.output_tokens_per_second)
+
+    def test_output_rate_excludes_auxiliary_compaction_calls(self) -> None:
+        clock = {"now": 0.0}
+        agent, model = self.clocked_agent([
+            response("Summary of the older turns.",
+                     usage={"prompt_tokens": 9000, "completion_tokens": 100,
+                            "reasoning_tokens": 40}),
+            response("Hi!",
+                     usage={"prompt_tokens": 2000, "completion_tokens": 20,
+                            "reasoning_tokens": 5}),
+        ], clock, [50.0, 2.0], auto_compact=True, eager_compact=True,
+            compact_after=10, compaction_llm_summary=True)
+        for _ in range(6):
+            agent.session.append({"role": "user", "content": "An earlier prompt."})
+            agent.session.append({"role": "assistant", "content": "An earlier answer."})
+        self.run_clocked(agent, "hello", clock)
+        self.assertEqual(len(model.calls), 2)
+        receipt = agent.session.ui_turns()[-1]
+        self.assertEqual(receipt["tokens"], 11120)
+        self.assertEqual(receipt["tokens_per_second"], 111.2)
+        self.assertEqual(receipt["output_tokens_per_second"], 10.0)
+        self.assertEqual(agent.output_tokens_per_second, 10.0)
+
+    def test_incomplete_auxiliary_usage_does_not_invalidate_output_rate(self) -> None:
+        clock = {"now": 0.0}
+        agent, model = self.clocked_agent([
+            ChatResponse(content="Summary of the older turns.",
+                         tool_calls=[], usage={}),
+            response("Hi!",
+                     usage={"prompt_tokens": 2000, "completion_tokens": 20}),
+        ], clock, [50.0, 2.0], auto_compact=True, eager_compact=True,
+            compact_after=10, compaction_llm_summary=True)
+        for _ in range(6):
+            agent.session.append({"role": "user", "content": "An earlier prompt."})
+            agent.session.append({"role": "assistant", "content": "An earlier answer."})
+        self.run_clocked(agent, "hello", clock)
+        self.assertEqual(len(model.calls), 2)
+        receipt = agent.session.ui_turns()[-1]
+        self.assertEqual(receipt["tokens"], 2020)
+        self.assertIsNone(receipt["tokens_per_second"])
+        self.assertEqual(receipt["output_tokens_per_second"], 10.0)
+        self.assertEqual(agent.output_tokens_per_second, 10.0)
 
     def test_receipts_use_both_clocks_without_decorating_resumed_prompts(self) -> None:
         (self.root / "data.txt").write_text("hello", encoding="utf-8")

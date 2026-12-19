@@ -465,6 +465,33 @@ class Round2Tests(unittest.TestCase):
 
         self.run_app(scenario)
 
+    def test_streaming_tick_refreshes_visible_footer_elapsed_only(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._command("/statusline tokens,elapsed")
+            await pilot.pause()
+            footer = app.query_one("#footer")
+            app._busy = True
+            app._turn_started = time.monotonic() - 2.1
+            app._last_visible = time.monotonic()
+            with mock.patch.object(app, "_refresh",
+                                   side_effect=AssertionError("full refresh")), \
+                    mock.patch.object(app, "_provider_connected",
+                                      side_effect=AssertionError("auth check")), \
+                    mock.patch.object(app, "_branch_label",
+                                      side_effect=AssertionError("git branch")):
+                app._tick()
+                self.assertIn("2s", footer.render().plain)
+                with mock.patch.object(footer, "update",
+                                       wraps=footer.update) as update:
+                    app._tick()
+                    update.assert_not_called()
+                app._turn_started -= 1.0
+                app._tick()
+                self.assertIn("3s", footer.render().plain)
+
+        self.run_app(scenario)
+
     def test_animations_a11y_and_feedback_bundle(self) -> None:
         async def scenario(app, pilot):
             app._command("/animations off")
@@ -532,6 +559,99 @@ class Round2Tests(unittest.TestCase):
             await pilot.pause()
 
         self.run_app(scenario)
+
+    # -- turn rate display --------------------------------------------- #
+    def test_live_rate_uses_agent_rate_not_wall_time_total_usage(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._show_turn_metrics = True
+            app._busy = True
+            app._turn_started = time.monotonic() - 5.0
+            # A huge prompt must not inflate the live rate.
+            app.agent.total_usage = {
+                "prompt_tokens": 500_000, "completion_tokens": 10_000,
+            }
+            app.agent.output_tokens_per_second = 42.37
+            self.assertIn("42.4 tok/s", app._live_elapsed_label())
+            self.assertNotIn("102000", app._live_elapsed_label())
+            app.agent.output_tokens_per_second = 0.0
+            self.assertIn("0.0 tok/s", app._live_elapsed_label())
+            for bad in (float("nan"), float("inf"), -1.0, True, "10", None):
+                app.agent.output_tokens_per_second = bad
+                self.assertNotIn("tok/s", app._live_elapsed_label())
+            # The previous turn's rate is hidden before Agent.run starts.
+            app.agent.output_tokens_per_second = 77.7
+            with mock.patch.object(app, "_refresh"):
+                app._begin_work("Thinking")
+            self.assertIn("0s", app._live_elapsed_label())
+            self.assertNotIn("77.7 tok/s", app._live_elapsed_label())
+            app._done()
+
+        self.run_app(scenario)
+
+    def test_turn_receipt_rate_prefers_output_field_and_legacy_fallback(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            base = {"outcome": "complete", "verification": "passed",
+                    "model": "openai/gpt-4.1", "duration": 2.5}
+            app._on_event("turn_result", {
+                **base, "tokens_per_second": 999.0,
+                "output_tokens_per_second": 12.34,
+            })
+            text = "\n".join(app._history)
+            self.assertIn("12.3 tok/s", text)
+            self.assertNotIn("999.0 tok/s", text)
+            app._history.clear()
+            # Explicit None means unknown even when the legacy key is set.
+            app._on_event("turn_result", {
+                **base, "tokens_per_second": 999.0,
+                "output_tokens_per_second": None,
+            })
+            text = "\n".join(app._history)
+            self.assertIn("tok/s unknown", text)
+            self.assertNotIn("999.0 tok/s", text)
+            app._history.clear()
+            # Legacy receipts without the new key keep the old fallback.
+            app._on_event("turn_result", {**base, "tokens_per_second": 88.8})
+            self.assertIn("88.8 tok/s", "\n".join(app._history))
+            app._history.clear()
+            for bad in (float("nan"), float("inf"), -3.0, True):
+                app._on_event("turn_result", {
+                    **base, "output_tokens_per_second": bad,
+                })
+                self.assertIn("tok/s unknown", "\n".join(app._history))
+                app._history.clear()
+
+        self.run_app(scenario)
+
+    def test_cli_turn_result_rate_prefers_output_field_and_legacy_fallback(self) -> None:
+        import io
+        from rich.console import Console
+        import my_agent.cli as cli
+
+        def render(payload):
+            buffer = io.StringIO()
+            original = cli.console
+            cli.console = Console(file=buffer, force_terminal=False, width=200)
+            try:
+                cli._emitter({"yes": False})("turn_result", payload)
+            finally:
+                cli.console = original
+            return buffer.getvalue()
+
+        base = {"outcome": "complete", "verification": "passed",
+                "model": "openai/gpt-4.1", "duration": 2.5}
+        text = render({**base, "tokens_per_second": 999.0,
+                       "output_tokens_per_second": 12.34})
+        self.assertIn("12.3 tok/s", text)
+        self.assertNotIn("999.0 tok/s", text)
+        text = render({**base, "tokens_per_second": 999.0,
+                       "output_tokens_per_second": None})
+        self.assertIn("tok/s unknown", text)
+        self.assertNotIn("999.0 tok/s", text)
+        self.assertIn("88.8 tok/s", render({**base, "tokens_per_second": 88.8}))
+        self.assertIn("tok/s unknown", render({
+            **base, "output_tokens_per_second": float("nan")}))
 
 
 if __name__ == "__main__":

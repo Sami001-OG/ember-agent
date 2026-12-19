@@ -307,6 +307,7 @@ class Agent:
             config.toolsets = set(config.toolsets) | {"mcp"}
         self.total_usage: dict[str, Any] = {}
         self.usage_by_model: dict[str, dict[str, Any]] = {}
+        self.output_tokens_per_second: float | None = None
         self.last_prompt_tokens: int | None = None
         self.last_cached_tokens: int | None = None
         self.last_limit: dict[str, Any] | None = None
@@ -510,6 +511,7 @@ class Agent:
         self.last_turn_cost = None
         self.last_turn_cost_source = "unknown"
         self.last_limit: dict[str, Any] | None = None
+        self.output_tokens_per_second = None
         self.steps = 0
         if self._pending_tool_calls:
             # A previous turn was interrupted between an assistant call and
@@ -537,7 +539,7 @@ class Agent:
                 self._emit(emit, "milestone", {"text": text})
 
         def result() -> dict[str, Any]:
-            return {
+            metrics = {
                 **timing.finish(),
                 "effort_mode": effort_mode,
                 "model": getattr(self, "_active_model", self.config.model),
@@ -553,6 +555,8 @@ class Agent:
                 "cost": self.last_turn_cost, "cost_source": self.last_turn_cost_source,
                 "limit": self.last_limit,
             }
+            self.output_tokens_per_second = metrics["output_tokens_per_second"]
+            return metrics
 
         def save_receipt(answer: str, metrics: dict[str, Any]) -> None:
             self.session.record_ui_turn({
@@ -1263,7 +1267,6 @@ class Agent:
                 expired=expired if deadline is not None else None,
             ) if emit or cancelled or deadline is not None else None
             self.hooks.emit("pre_llm_call", {"step": step}, ctx)
-            ask_started = time.monotonic()
             tool_schemas = ([] if final_answer_only or direct
                             else self._tool_schemas())
             final_schemas = (
@@ -1281,15 +1284,29 @@ class Agent:
                 sent_tools = final_schemas if final_schemas is not None else tool_schemas
                 prefix_changed = (previous_messages != wire_messages[:len(previous_messages)]
                                   or previous_tools != sent_tools)
+            main_attempt_incomplete = False
+
+            def note_main_attempts(llm, failed: bool) -> None:
+                nonlocal main_attempt_incomplete
+                snapshots = getattr(llm, "last_interrupted_usage", [])
+                if failed or (isinstance(snapshots, list) and snapshots):
+                    main_attempt_incomplete = True
+                note_attempts(llm, failed)
+
             try:
+                ask_started = time.monotonic()
                 response = self._ask(
-                    wire_messages, tool_schemas, on_delta, emit, note_attempts,
+                    wire_messages, tool_schemas, on_delta, emit, note_main_attempts,
                     final_schemas=final_schemas, retry_output_budget=retry_output_budget,
                     verified_summary=final_answer_only and self.last_verification == "passed",
                 )
+                ask_elapsed = time.monotonic() - ask_started
                 # The provider call completed; account for it before observing
                 # a cancellation/deadline that arrived immediately afterward.
                 observe_usage(response.usage)
+                timing.observe_output(response.usage, ask_elapsed,
+                                      incomplete=main_attempt_incomplete)
+                self.output_tokens_per_second = timing.output_tokens_per_second()
                 if cancelled and cancelled():
                     raise StreamCancelled("Interrupted by user.")
                 if expired():
@@ -1348,7 +1365,7 @@ class Agent:
                 step,
                 int(response.usage.get("prompt_tokens")
                     or sum(len(str(m.get("content") or "")) for m in request_messages) // 4),
-                response.usage, time.monotonic() - ask_started,
+                response.usage, ask_elapsed,
                 getattr(self.llm, "last_retries", 0),
                 len(response.tool_calls), len(response.content or ""),
                 prefix_changed=(None if prefix_changed is None else
