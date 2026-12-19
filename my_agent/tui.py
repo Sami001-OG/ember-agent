@@ -28,7 +28,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Input, Markdown, Static
+from textual.widgets._markdown import MarkdownFence as _BaseMarkdownFence
 
 from .activity import AgentLineage
 from .agents import AgentRegistry
@@ -74,6 +75,34 @@ from .ui.theme import (
 # --------------------------------------------------------------------------- #
 # Main application
 # --------------------------------------------------------------------------- #
+
+
+class MarkdownFence(_BaseMarkdownFence):
+    """Fenced code with visible overflow and keyboard horizontal scrolling."""
+
+    can_focus = True
+    BINDINGS = [
+        Binding("left", "scroll_left", "Scroll code left", show=False),
+        Binding("right", "scroll_right", "Scroll code right", show=False),
+        Binding("home", "scroll_home", "Start of code line", show=False),
+        Binding("end", "scroll_end", "End of code line", show=False),
+    ]
+
+    def action_scroll_left(self) -> None:
+        self.scroll_left(animate=False, immediate=True)
+
+    def action_scroll_right(self) -> None:
+        self.scroll_right(animate=False, immediate=True)
+
+    def action_scroll_home(self) -> None:
+        self.scroll_to(x=0, animate=False, immediate=True)
+
+    def action_scroll_end(self) -> None:
+        self.scroll_to(x=self.max_scroll_x, animate=False, immediate=True)
+
+
+Markdown.BLOCKS["fence"] = MarkdownFence
+Markdown.BLOCKS["code_block"] = MarkdownFence
 
 
 @dataclass(frozen=True)
@@ -147,16 +176,28 @@ class MessagesView(VerticalScroll):
     def __init__(self, *args, **kwargs) -> None:
         self.following = True
         self.new_entries = 0
+        self._follow_generation = 0
         super().__init__(*args, **kwargs)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
+        if new_value != old_value:
+            # Any scroll position change invalidates a pending follow_end.
+            self._follow_generation += 1
         self.following = new_value >= self.max_scroll_y
 
     def follow_end(self) -> None:
         self.following = True
         self.new_entries = 0
-        self.scroll_end(animate=False)
+        self._follow_generation += 1
+        generation = self._follow_generation
+
+        def scroll_when_current() -> None:
+            # A manual scroll between follow_end() and this refresh must win.
+            if self.following and generation == self._follow_generation:
+                self.scroll_end(animate=False, immediate=True)
+
+        self.call_after_refresh(scroll_when_current)
 
 
 class AgentApp(App[None]):
@@ -336,7 +377,11 @@ class AgentApp(App[None]):
         background: $surface3;
         color: $foreground;
         margin: 0 0 1 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-size-horizontal: 1;
     }
+    .answer MarkdownFence:focus { outline: $primary; }
     .answer MarkdownFence > Label { padding: 0 1; }
     AgentApp.narrow .answer MarkdownFence > Label { padding: 0; }
     .answer MarkdownBlock > .code_inline {
@@ -739,6 +784,7 @@ class AgentApp(App[None]):
         Binding("escape", "interrupt", "Stop"),
         Binding("pageup", "page_up", "Scroll up", show=False, priority=True),
         Binding("pagedown", "page_down", "Scroll down", show=False, priority=True),
+        Binding("ctrl+end", "jump_latest", "Jump to latest", show=False, priority=True),
         Binding("ctrl+o", "toggle_tools", "Tool output", show=False),
         Binding("ctrl+s", "stash", "Stash prompt", show=False),
         Binding("ctrl+tab", "tab_next", "Next session", show=False),
@@ -833,7 +879,10 @@ class AgentApp(App[None]):
         self._suggestion_rows: list[Static] = []
         self._suggestion_index = 0
         self._suggestion_kind = "command"
-        self._file_cache: tuple[float, list[str]] = (0.0, [])
+        self._file_cache: tuple[str, float, list[str]] = ("", 0.0, [])
+        self._suppress_mention_value: str | None = None
+        self._last_prompt_draft = ""
+        self._last_prompt_cursor = (0, 0)
         self._show_thinking = True
         self._queue: list[str] = BoundedList(64)
         self._steer_inbox: list[str] = BoundedList(64)
@@ -911,6 +960,8 @@ class AgentApp(App[None]):
                 self.animation_level = "none"
             except Exception:  # noqa: BLE001
                 pass
+            self._theme_mode = "contrast"
+            self.theme = "ember-contrast"
             self.set_class(True, "screen-reader")
 
     def _begin_async(self) -> int:
@@ -930,7 +981,7 @@ class AgentApp(App[None]):
                 with Vertical(id="banner-band"):
                     yield Static("", id="plan-banner", markup=False)
                 yield MessagesView(id="messages")
-                yield Static("↓ jump to latest", id="jump", markup=False)
+                yield Static("↓ jump to latest · Ctrl+End", id="jump", markup=False)
                 yield EffortBar()
                 yield PermissionBar()
                 with Vertical(id="input-dock"):
@@ -1113,10 +1164,16 @@ class AgentApp(App[None]):
         sidebar = self._sidebar_visible and self.has_class("roomy") and not self._landing
         return WorkspaceGrid.measure(self.size.width, landing=self._landing, sidebar=sidebar)
 
+    def _effective_read_only(self) -> bool:
+        return bool(getattr(self, "_plan", False)
+                    or getattr(self.config, "read_only_tools", False))
+
     def _mode(self) -> tuple[str, str]:
         theme = self.current_theme
         if self._plan:
             return "plan", theme.warning
+        if self._effective_read_only():
+            return "read-only", theme.warning
         mode = self.config.autonomy_mode
         color = {"auto": theme.success, "hybrid": theme.primary,
                  "approval": theme.warning}.get(mode, theme.foreground)
@@ -1162,6 +1219,8 @@ class AgentApp(App[None]):
     def _footer_mode_label(self) -> str:
         if self._plan:
             return "plan"
+        if self._effective_read_only():
+            return "read-only"
         if getattr(self.config, "dangerously_skip_permissions", False):
             return "yolo"
         return self.config.autonomy_mode
@@ -1218,7 +1277,7 @@ class AgentApp(App[None]):
         agent_line = agent_name
         if active_agent is not None and active_agent.description:
             agent_line += f" · {active_agent.description}"
-        if getattr(self.config, "read_only_tools", False):
+        if self._effective_read_only():
             agent_line += " (read-only)"
         section("Agent", (agent_line[:72], None))
         section("Model", (provider_label(provider), theme.foreground),
@@ -1561,6 +1620,17 @@ class AgentApp(App[None]):
         self.query_one("#workspace-main").styles.padding = (0, grid.right, 0, grid.left)
         self._refresh()
 
+    def _restore_prompt_focus(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("prompt focus unavailable", exc_info=exc)
+            return
+        if prompt.is_mounted and prompt.display and not prompt.disabled:
+            prompt.focus()
+
     def _set_landing(self, show: bool) -> None:
         if show:
             self._landing_notice = None
@@ -1571,6 +1641,8 @@ class AgentApp(App[None]):
             self.remove_class("landing")
         self._last_size = (-1, -1)
         self._apply_layout()
+        if show:
+            self.call_after_refresh(self._restore_prompt_focus)
 
     def on_resize(self, _event: events.Resize) -> None:
         # Apply after Textual has updated App.size for this event.
@@ -1581,7 +1653,7 @@ class AgentApp(App[None]):
         identifier = getattr(widget, "id", "") or ""
         if "suggestion-row" in getattr(widget, "classes", set()):
             if widget in self._suggestion_rows:
-                self._execute_slash(self._suggestions[self._suggestion_rows.index(widget)])
+                self._accept_suggestion(self._suggestion_rows.index(widget))
             event.stop()
             return
         if identifier.startswith("activity-tab-"):
@@ -2233,7 +2305,8 @@ class AgentApp(App[None]):
         if view.new_entries != self._jump_count:
             self._jump_count = view.new_entries
             count = "999+" if self._jump_count > 999 else str(self._jump_count)
-            jump.update(f"↓ {count} new · latest" if self._jump_count else "↓ jump to latest")
+            jump.update(f"↓ {count} new · latest · Ctrl+End" if self._jump_count
+                        else "↓ jump to latest · Ctrl+End")
         jump.display = not self._landing and not view.following
 
     def _add(self, widget: Widget, focus_top: bool = False) -> None:
@@ -2387,11 +2460,28 @@ class AgentApp(App[None]):
             self._wait_row.update_elapsed(seconds, last, model_wait=bool(self._model_activity_text))
             self._scroll_if_sticky()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if isinstance(self.screen, ModalScreen) and action in {
+                "page_up", "page_down", "jump_latest"}:
+            return False
+        return True
+
     def action_page_up(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
         self._view().scroll_page_up(animate=False)
 
     def action_page_down(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
         self._view().scroll_page_down(animate=False)
+
+    def action_jump_latest(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        view = self._view()
+        view.follow_end()
+        self._update_jump(view)
 
     def _show_welcome(self) -> None:
         self._notice("Start with a prompt or type /help.")
@@ -3194,7 +3284,7 @@ class AgentApp(App[None]):
         event.stop()
 
     def _permission_key(self, event: events.Key) -> None:
-        if self._approval_event is None:
+        if self._approval_event is None or isinstance(self.screen, ModalScreen):
             return
         bar = self.query_one("#permission", PermissionBar)
         if bar.has_class("question"):
@@ -3293,6 +3383,16 @@ class AgentApp(App[None]):
                                  if item}
         self._archived_sessions = {str(item) for item in data.get("archived", [])
                                    if item}
+        config = getattr(self, "config", None)
+        if config is not None:
+            reduced_env = any(
+                (os.getenv(name) or "").strip()
+                for name in ("EMBER_REDUCED_MOTION", "EMBER_ANIMATIONS"))
+            if isinstance(data.get("reduced_motion"), bool) and not reduced_env:
+                config.reduced_motion = data["reduced_motion"]
+            if (isinstance(data.get("screen_reader"), bool)
+                    and not (os.getenv("EMBER_SCREEN_READER") or "").strip()):
+                config.screen_reader = data["screen_reader"]
 
     def _save_tab_meta(self) -> None:
         try:
@@ -3301,6 +3401,10 @@ class AgentApp(App[None]):
             path.write_text(json.dumps({
                 "pinned": sorted(self._pinned_sessions),
                 "archived": sorted(self._archived_sessions),
+                "reduced_motion": bool(
+                    getattr(self.config, "reduced_motion", False)),
+                "screen_reader": bool(
+                    getattr(self.config, "screen_reader", False)),
             }, indent=2), encoding="utf-8")
         except OSError as exc:
             logger.debug("tab meta save failed", exc_info=exc)
@@ -3397,17 +3501,10 @@ class AgentApp(App[None]):
     def _handle_text(self, text: str) -> None:
         if (self._suggestions
                 and getattr(self, "_suggestion_kind", "command") == "file"):
-            chosen = self._suggestions[self._suggestion_index]
-            replaced = re.sub(r"@[^\s@]*$", lambda _match: chosen, text, count=1)
-            prompt = self.query_one("#prompt", Composer)
-            prompt.value = replaced
-            lines = replaced.split("\n")
-            prompt.cursor_location = (len(lines) - 1, len(lines[-1]))
-            self._hide_suggestions()
-            prompt.focus()
+            self._accept_suggestion(self._suggestion_index, source_text=text)
             return
         if self._suggestions and text.startswith("/") and " " not in text:
-            self._execute_slash(self._suggestions[self._suggestion_index])
+            self._accept_suggestion(self._suggestion_index)
             return
         text = text.strip()
         if not text:
@@ -3534,10 +3631,42 @@ class AgentApp(App[None]):
         ])
         return rows
 
-    def action_shortcuts(self) -> None:
+    def _open_shortcuts(self, event: events.Key | None = None) -> None:
         if isinstance(self.screen, ModalScreen):
+            if event is not None:
+                event.stop()
             return
-        self.push_screen(ShortcutsScreen(self.shortcut_rows()))
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("prompt unavailable for shortcuts", exc_info=exc)
+            prompt = None
+        draft = None
+        if prompt is not None and not prompt.value.strip():
+            draft = (prompt.value, prompt.cursor_location)
+
+        def closed(_result: object = None) -> None:
+            self.call_after_refresh(self._restore_prompt_focus)
+
+        self.push_screen(ShortcutsScreen(self.shortcut_rows()), closed)
+        if event is not None:
+            event.prevent_default()
+            event.stop()
+        if draft is not None:
+            # TextArea's base key handler still receives the same key event
+            # after Composer's shortcut check; undo that one leaked character.
+            def restore_draft() -> None:
+                try:
+                    if prompt.is_mounted and prompt.value != draft[0]:
+                        prompt.value = draft[0]
+                        prompt.cursor_location = draft[1]
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("shortcut draft restore failed", exc_info=exc)
+
+            self.call_later(restore_draft)
+
+    def action_shortcuts(self) -> None:
+        self._open_shortcuts()
 
     def _theme_choices(self) -> list[tuple[str, str]]:
         return [(name, description)
@@ -3666,8 +3795,12 @@ class AgentApp(App[None]):
             ("action_diff_viewer", "Open the interactive diff viewer"),
             ("action_verification_modal", "Show the last turn's verification evidence"),
         ]
+        def finished(command: str) -> None:
+            self._run_selected_command(command)
+            self.call_after_refresh(self._restore_prompt_focus)
+
         self.push_screen(CommandPaletteScreen(extras, actions=actions),
-                         self._run_selected_command)
+                         finished)
 
     def action_toggle_thinking(self) -> None:
         self._show_thinking = not self._show_thinking
@@ -3752,9 +3885,14 @@ class AgentApp(App[None]):
     def action_session_dialog(self) -> None:
         rows = [(row["id"], row["title"], row["messages"])
                 for row in self._visible_session_rows()]
+
+        def finished(choice: str) -> None:
+            self._handle_session_dialog(choice)
+            self.call_after_refresh(self._restore_prompt_focus)
+
         self.push_screen(SessionDialogScreen(rows, self.session.id,
                                             empty_text=self._no_sessions()),
-                         self._handle_session_dialog)
+                         finished)
 
     def _no_sessions(self) -> str:
         return f"No saved sessions in {self.config.session_dir}"
@@ -3835,7 +3973,13 @@ class AgentApp(App[None]):
             items = [(self.config.model, "bundled default")]
         picker = PickerScreen("model  ·  /connect to add providers", items,
                               initial_query=query, label_for=model_label)
-        self.push_screen(picker, lambda value: self._apply_model(value) if value else None)
+
+        def finished(value: str) -> None:
+            if value:
+                self._apply_model(value)
+            self.call_after_refresh(self._restore_prompt_focus)
+
+        self.push_screen(picker, finished)
         if not self.config.model_auto_fetch:
             return
         ttl = self.config.model_cache_ttl
@@ -4342,9 +4486,14 @@ class AgentApp(App[None]):
                   + (" · pinned" if row["id"] in self._pinned_sessions else "")
                   + (" · unread" if row["id"] in self._unread_sessions else ""))
                  for row in rows]
+        def finished(value: str) -> None:
+            if value:
+                self._resume_session(value)
+            self.call_after_refresh(self._restore_prompt_focus)
+
         self.push_screen(PickerScreen("Sessions", items, label_for=titles.__getitem__,
                                       empty_text=self._no_sessions()),
-                         lambda value: self._resume_session(value) if value else None)
+                         finished)
 
     def _resume_session(self, value: str) -> None:
         if self._busy:
@@ -4407,6 +4556,8 @@ class AgentApp(App[None]):
 
     def _hide_suggestions(self) -> None:
         self.remove_class("suggesting")
+        for row in self._suggestion_rows:
+            row.remove_class("selected")
         self._suggestions = []
         self._suggestion_rows = []
         self._suggestion_index = 0
@@ -4414,6 +4565,85 @@ class AgentApp(App[None]):
         view = self._suggestion_view()
         if view is not None:
             view.remove_class("visible")
+
+    @staticmethod
+    def _text_offset(text: str, location: tuple[int, int]) -> int:
+        lines = text.split("\n")
+        row = max(0, min(int(location[0]), len(lines) - 1))
+        column = max(0, min(int(location[1]), len(lines[row])))
+        return sum(len(line) + 1 for line in lines[:row]) + column
+
+    @staticmethod
+    def _text_location(text: str, offset: int) -> tuple[int, int]:
+        offset = max(0, min(int(offset), len(text)))
+        before = text[:offset]
+        return before.count("\n"), len(before.rsplit("\n", 1)[-1])
+
+    def _complete_mention(self, chosen: str, *,
+                          source_text: str | None = None) -> bool:
+        """Replace the active @mention while preserving the rest of the draft."""
+        if not chosen:
+            return False
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+            return False
+        pattern = r"(?:^|\s)@([^\s@]*)$"
+        value = str(prompt.value or "")
+        cursor = prompt.cursor_location
+        if not re.search(pattern, value):
+            source = str(source_text or "")
+            draft = str(getattr(self, "_last_prompt_draft", "") or "")
+            if (draft and re.search(pattern, draft)
+                    and (not source or draft.strip() == source.strip())):
+                value = draft
+                cursor = getattr(self, "_last_prompt_cursor", (0, 0))
+            elif re.search(pattern, source):
+                value = source
+                cursor = self._text_location(source, len(source))
+            elif draft and re.search(pattern, draft):
+                value = draft
+                cursor = getattr(self, "_last_prompt_cursor", (0, 0))
+            else:
+                return False
+        match = re.search(pattern, value)
+        if not match:
+            return False
+        start = match.start(1) - 1
+        end = match.end(1)
+        cursor_offset = self._text_offset(value, cursor)
+        replaced = value[:start] + chosen + value[end:]
+        if cursor_offset <= start:
+            new_offset = cursor_offset
+        elif cursor_offset <= end:
+            new_offset = start + len(chosen)
+        else:
+            new_offset = cursor_offset + len(chosen) - (end - start)
+        new_cursor = self._text_location(replaced, new_offset)
+        self._suppress_mention_value = replaced
+        self._hide_suggestions()
+        prompt.value = replaced
+        prompt.cursor_location = new_cursor
+        self._last_prompt_draft = replaced
+        self._last_prompt_cursor = new_cursor
+        prompt.focus()
+        return True
+
+    def _accept_suggestion(self, index: int | None = None, *,
+                           source_text: str | None = None) -> bool:
+        """Accept the highlighted suggestion from Enter or a mouse click."""
+        if not self._suggestions:
+            return False
+        if index is None:
+            index = self._suggestion_index
+        if not 0 <= index < len(self._suggestions):
+            return False
+        chosen = self._suggestions[index]
+        if getattr(self, "_suggestion_kind", "command") == "file":
+            return self._complete_mention(chosen, source_text=source_text)
+        self._execute_slash(chosen)
+        return True
 
     def _suggestion_label(self, command: str) -> Text:
         label = Text(command, no_wrap=True, overflow="ellipsis")
@@ -4435,20 +4665,41 @@ class AgentApp(App[None]):
                          style=f"not bold {self.current_theme.variables['secondary-text']}")
         return label
 
+    _FILE_CACHE_TTL = 5.0
+
     def _workspace_files(self) -> list[str]:
         now = time.monotonic()
-        cached_at, files = getattr(self, "_file_cache", (0.0, []))
-        if now - cached_at < 5.0 and files:
-            return files
+        try:
+            workdir = Path(self.config.workdir).resolve()
+        except (OSError, TypeError, ValueError):
+            workdir = Path(self.config.workdir)
+        key = str(workdir)
+        cached_key: str | None = None
+        cached_at: float = 0.0
+        cached_files: list[str] = []
+        raw_cache = getattr(self, "_file_cache", None)
+        if isinstance(raw_cache, tuple):
+            if len(raw_cache) == 3:
+                cached_key, cached_at, cached_files = raw_cache
+            elif len(raw_cache) == 2:
+                # Accept the legacy (timestamp, files) cache shape.
+                cached_key, cached_at, cached_files = key, raw_cache[0], raw_cache[1]
+        try:
+            age = now - float(cached_at)
+        except (TypeError, ValueError):
+            age = self._FILE_CACHE_TTL
+        if (cached_key == key and 0.0 <= age < self._FILE_CACHE_TTL
+                and isinstance(cached_files, list)):
+            return list(cached_files)
         from .gitignore import iter_files
 
         found: list[str] = []
         try:
-            for path in iter_files(self.config.workdir):
+            for path in iter_files(workdir):
                 if len(found) >= 5000:
                     break
                 try:
-                    relative = str(path.relative_to(self.config.workdir)).replace(os.sep, "/")
+                    relative = str(path.relative_to(workdir)).replace(os.sep, "/")
                 except ValueError:
                     continue
                 if " " in relative or is_sensitive(path) or is_control(path):
@@ -4456,8 +4707,9 @@ class AgentApp(App[None]):
                 found.append(relative)
         except Exception as exc:  # noqa: BLE001
             logger.debug("file suggestions unavailable", exc_info=exc)
-            found = []
-        self._file_cache = (now, found)
+            # Do not cache a failed scan; the next lookup should retry.
+            return []
+        self._file_cache = (key, now, found)
         return found
 
     def _agent_suggestions(self, query: str) -> list[str]:
@@ -4586,13 +4838,26 @@ class AgentApp(App[None]):
         self._command(command)
 
     def on_text_area_changed(self, event) -> None:
-        self._on_value_changed(str(event.text_area.text))
+        area = event.text_area
+        try:
+            if getattr(area, "id", "") == "prompt":
+                self._last_prompt_draft = str(area.text)
+                self._last_prompt_cursor = area.cursor_location
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swallowed exception", exc_info=exc)
+        self._on_value_changed(str(area.text))
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self._on_value_changed(event.value)
 
     def _on_value_changed(self, value: str) -> None:
         value = str(value or "")
+        suppressed = getattr(self, "_suppress_mention_value", None)
+        if suppressed is not None:
+            if value == suppressed:
+                self._hide_suggestions()
+                return
+            self._suppress_mention_value = None
         if value.startswith("/") and not any(char.isspace() for char in value):
             self._suggestion_kind = "command"
             self._suggestions = [
@@ -4614,6 +4879,10 @@ class AgentApp(App[None]):
         self._hide_suggestions()
 
     def on_key(self, event: events.Key) -> None:
+        # Active modal screens own keyboard input; never let pending
+        # permission shortcuts fire through a palette or review overlay.
+        if isinstance(self.screen, ModalScreen):
+            return
         if self._approval_event is not None:
             self._permission_key(event)
             return
@@ -4630,8 +4899,7 @@ class AgentApp(App[None]):
             try:
                 prompt = self.query_one("#prompt", Composer)
                 if self.focused is prompt and not prompt.value.strip():
-                    self.action_shortcuts()
-                    event.stop()
+                    self._open_shortcuts(event)
                     return
             except Exception as exc:  # noqa: BLE001
                 logger.debug("shortcut overlay failed", exc_info=exc)

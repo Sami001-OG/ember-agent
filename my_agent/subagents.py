@@ -409,15 +409,25 @@ class SubagentManager:
             self._permits.release()
 
     def _prune_records(self) -> None:
+        evicted: list[str] = []
         with self._lock:
             records = list(self._records.values())
             completed = [r for r in records if r.status in _COMPLETED_STATUSES]
             excess = len(records) - self.retention
-            if excess <= 0:
-                return
-            completed.sort(key=lambda r: r.started)
-            for record in completed[:excess]:
-                self._records.pop(record.id, None)
+            if excess > 0:
+                completed.sort(key=lambda r: (r.started, r.id))
+                for record in completed[:excess]:
+                    if self._records.pop(record.id, None) is not None:
+                        evicted.append(record.id)
+        if not evicted:
+            return
+        try:
+            from .session import Session
+
+            for agent_id in evicted:
+                Session._remove_child_storage(self._records_dir, agent_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("subagent storage prune failed: %s", exc)
 
     @staticmethod
     def _cost_for_agent(agent: Any, fallback_model: str) -> float | None:

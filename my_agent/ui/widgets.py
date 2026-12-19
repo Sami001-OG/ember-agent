@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -359,12 +360,20 @@ class ActivityBar(Horizontal):
 
     def __init__(self) -> None:
         self.tabs: dict[str, ActivityTab] = {}
+        self._counts: dict[str, int] = {
+            tab: 0 for tab in ACTIVITY_TABS
+        }
+        self._active = "agents"
+        self._is_open = False
         children = []
         for tab in ACTIVITY_TABS:
             widget = ActivityTab(tab, ACTIVITY_TAB_LABELS[tab])
             self.tabs[tab] = widget
             children.append(widget)
         super().__init__(*children, id="activity-bar")
+
+    def on_resize(self, _event: Any) -> None:
+        self._refresh_labels()
 
     def focus(self, *args: Any, **kwargs: Any):
         # Focusing the bar reveals it first: at idle the bar is hidden, and
@@ -383,14 +392,67 @@ class ActivityBar(Horizontal):
             unpin()
 
     def set_counts(self, counts: dict[str, int], active: str, is_open: bool) -> None:
+        self._counts = {
+            tab: int(counts.get(tab, 0)) for tab in ACTIVITY_TABS
+        }
+        self._active = active
+        self._is_open = is_open
         for tab, widget in self.tabs.items():
-            label = ACTIVITY_TAB_LABELS[tab]
-            count = int(counts.get(tab, 0))
-            text = f"{label} {count}"
-            if widget.render().plain != text:
-                widget.update(text)
             widget.set_class(tab == active, "active")
             widget.set_class(bool(is_open and tab == active), "open")
+        self._refresh_labels()
+
+    def _refresh_labels(self) -> None:
+        """Keep every tab and count visible on narrow terminals."""
+        labels = {
+            tab: ACTIVITY_TAB_LABELS[tab] for tab in ACTIVITY_TABS
+        }
+        counts = self._counts
+        texts = {
+            tab: f"{labels[tab]} {counts.get(tab, 0)}"
+            for tab in ACTIVITY_TABS
+        }
+        width = self.content_size.width or self.size.width
+        total = sum(cell_len(text) for text in texts.values())
+        spaced = True
+        if width and total > width:
+            spaced = False
+            texts = {
+                tab: f"{labels[tab]}{counts.get(tab, 0)}"
+                for tab in ACTIVITY_TABS
+            }
+            total = sum(cell_len(text) for text in texts.values())
+        # Shorten labels gradually, keeping the active tab readable longest.
+        for minimum in (3, 2, 1):
+            if not width or total <= width:
+                break
+            while total > width:
+                candidates = [
+                    tab for tab in ACTIVITY_TABS
+                    if len(labels[tab]) > minimum
+                ]
+                if not candidates:
+                    break
+                idle = [tab for tab in candidates if tab != self._active]
+                pool = idle or candidates
+                longest = max(len(labels[tab]) for tab in pool)
+                tab = next(
+                    item for item in pool if len(labels[item]) == longest)
+                labels[tab] = labels[tab][:-1]
+                texts[tab] = (
+                    f"{labels[tab]} {counts.get(tab, 0)}" if spaced
+                    else f"{labels[tab]}{counts.get(tab, 0)}"
+                )
+                total = sum(cell_len(text) for text in texts.values())
+        if not spaced and width and width - total >= len(ACTIVITY_TABS) - 1:
+            # Spare room goes back into a gap between adjacent tabs.
+            for tab in ACTIVITY_TABS[:-1]:
+                texts[tab] += " "
+        for tab, widget in self.tabs.items():
+            text = texts[tab]
+            if widget.render().plain != text:
+                widget.update(text)
+            widget.tooltip = f"{ACTIVITY_TAB_LABELS[tab]} {counts.get(tab, 0)}"
 
     def action_activity_prev(self) -> None:
         self.app.action_activity_cycle(-1)
@@ -422,6 +484,10 @@ class ActivityRow(Static):
 class ActivityPanel(Vertical):
     """Collapsible inspection panel opened from the activity bar."""
 
+    HINT_FULL = "↑↓ select · Enter opens subagent · Del cancels · Esc closes"
+    HINT_COMPACT = "↑↓ select · Enter open · Del cancel · Esc close"
+    HINT_TINY = "↑↓ · Enter · Del · Esc"
+
     can_focus = True
     BINDINGS = [
         Binding("escape", "activity_close", "Close panel", show=False, priority=True),
@@ -445,10 +511,30 @@ class ActivityPanel(Vertical):
         # the panel height stays bounded, and the mouse wheel scrolls it
         # independently of the row list.
         self.detail_box = VerticalScroll(self.detail, id="activity-detail-box")
-        self.hint = Static("↑↓ select · Enter opens subagent · Del cancels · Esc closes",
-                           id="activity-hint", markup=False)
+        self._hint_text = self.HINT_FULL
+        self.hint = Static(self.HINT_FULL, id="activity-hint", markup=False)
+        self.hint.styles.height = "auto"
+        self.hint.styles.text_wrap = "wrap"
         super().__init__(self.title, self.rows, self.detail_box, self.hint,
                          id="activity-panel")
+
+    def on_mount(self) -> None:
+        self._refresh_hint()
+
+    def on_resize(self, _event: Any) -> None:
+        self._refresh_hint()
+
+    def _refresh_hint(self) -> None:
+        width = self.content_size.width or self.size.width
+        text = self.HINT_FULL
+        if width and cell_len(text) > width:
+            text = self.HINT_COMPACT
+        if width and width < 18:
+            text = self.HINT_TINY
+        if text != self._hint_text:
+            self._hint_text = text
+            self.hint.update(text)
+        self.hint.tooltip = self.HINT_FULL
 
     def action_activity_close(self) -> None:
         self.app.action_activity_close()

@@ -740,6 +740,30 @@ class LLM:
             return response
         return self.ask(messages, [], on_delta)
 
+    def bind_graph_tool_schema(self, tools: list[dict[str, Any]]) -> None:
+        """Bind the graph's active tool schema to this Responses client.
+
+        Direct ``ask`` calls keep the first frozen tool list for prefix
+        stability. The graph owns the schema across turns: a changed non-empty
+        schema replaces the frozen tools and drops any previous-response chain
+        that referenced the old tools. Empty requests (final/direct tool-free
+        turns) and unchanged schemas preserve both tools and continuation.
+        """
+        if getattr(self, "api_mode", "") != "responses":
+            return
+        candidate = responses_adapter.freeze_responses_tools(tools)
+        if not candidate:
+            return
+        tools_json = responses_adapter.canonical_json(candidate)
+        stored = getattr(self, "_frozen_response_tools", None)
+        if isinstance(stored, list) and stored and (
+                responses_adapter.canonical_json(stored) == tools_json):
+            return
+        self._frozen_response_tools = copy.deepcopy(candidate)
+        self._responses_state = None
+        self._responses_payload_meta = None
+        self._last_response_id = None
+
     def _run_attempts(self, send, on_delta: DeltaCallback) -> ChatResponse:
         attempts = max(1, int(getattr(self.config, "llm_max_retries", 3) or 1))
         self.last_retries = 0
@@ -1436,15 +1460,20 @@ class LLM:
             tool_output_breakpoint_style=(
                 "item" if getattr(self, "provider", "") == "tokenrouter"
                 else "content"))
-        candidate = responses_adapter.freeze_responses_tools(tools)
-        if candidate:
-            stored = getattr(self, "_frozen_response_tools", None)
-            if stored is None:
-                stored = copy.deepcopy(candidate)
-                self._frozen_response_tools = copy.deepcopy(stored)
-            frozen = copy.deepcopy(stored)
+        if prewarm:
+            # Prewarm uses the caller's explicit tools and never reads or
+            # writes the real frozen schema/continuation state.
+            frozen = responses_adapter.freeze_responses_tools(tools)
         else:
-            frozen = []
+            candidate = responses_adapter.freeze_responses_tools(tools)
+            if candidate:
+                stored = getattr(self, "_frozen_response_tools", None)
+                if stored is None:
+                    stored = copy.deepcopy(candidate)
+                    self._frozen_response_tools = copy.deepcopy(stored)
+                frozen = copy.deepcopy(stored)
+            else:
+                frozen = []
         tools_json = responses_adapter.canonical_json(frozen)
         chain_enabled = bool(
             getattr(self.config, "responses_previous_response", False)
@@ -1453,7 +1482,8 @@ class LLM:
         previous_response_id: str | None = None
         used_previous = False
         state = getattr(self, "_responses_state", None)
-        if chain_enabled and isinstance(state, dict) and state.get("response_id"):
+        if (chain_enabled and not prewarm and isinstance(state, dict)
+                and state.get("response_id")):
             virtual = state.get("virtual_items")
             virtual = virtual if isinstance(virtual, list) else []
             if (str(state.get("model") or "") == str(self.model_name)
@@ -1466,14 +1496,15 @@ class LLM:
                 input_items = copy.deepcopy(converted[len(virtual):])
                 previous_response_id = str(state["response_id"])
                 used_previous = True
-        self._responses_payload_meta = {
-            "converted": copy.deepcopy(converted),
-            "frozen": copy.deepcopy(frozen),
-            "tools_json": tools_json,
-            "model": self.model_name,
-            "used_previous": used_previous,
-            "previous_response_id": previous_response_id,
-        } if chain_enabled else None
+        if not prewarm:
+            self._responses_payload_meta = {
+                "converted": copy.deepcopy(converted),
+                "frozen": copy.deepcopy(frozen),
+                "tools_json": tools_json,
+                "model": self.model_name,
+                "used_previous": used_previous,
+                "previous_response_id": previous_response_id,
+            } if chain_enabled else None
         options: dict[str, Any] | None = None
         if prompt_cache and mode != "off":
             if mode == "explicit" and getattr(cap, "explicit_breakpoints", False):
@@ -1813,8 +1844,9 @@ class LLM:
                 model=model if isinstance(model, str) else "")
 
         result = self._run_attempts(send, on_delta)
-        self._capture_continuation(messages, bool(tools), result)
-        self._record_responses_result(result)
+        if not prewarm:
+            self._capture_continuation(messages, bool(tools), result)
+            self._record_responses_result(result)
         return result
 
     def warm_cache(

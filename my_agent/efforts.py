@@ -28,8 +28,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -109,12 +110,27 @@ def cache_path(config: Any) -> Path:
     return _state_dir(config) / "effort_catalog.json"
 
 
-def _read(path: Path) -> dict[str, Any]:
+def _read_checked(path: Path) -> tuple[dict[str, Any], bool]:
+    """Read a catalog file; the flag is False on a transient OS read error.
+
+    A missing file is a stable empty catalog (its stat identity is None) and
+    malformed content is a stable on-disk state; callers cache both keyed by
+    the file's stat identity. Other OS errors may clear without the file
+    changing, so those must never be cached.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return {}, False
+    except ValueError:
+        return {}, True
+    return (data if isinstance(data, dict) else {}), True
+
+
+def _read(path: Path) -> dict[str, Any]:
+    return _read_checked(path)[0]
 
 
 def _write(path: Path, data: dict[str, Any]) -> None:
@@ -315,14 +331,59 @@ def parse_catalog(data: Any) -> dict[str, list[str]]:
     return _detail(data)["models"]
 
 
-def load(config: Any) -> dict[str, Any]:
-    data = _read(cache_path(config))
+def _usable_catalog(data: dict[str, Any]) -> dict[str, Any]:
     # Older caches carry only "models"; accept any section our writer emits
     # so a catalog of only explicit-unsupported models still loads.
     if any(isinstance(data.get(key), dict)
            for key in ("models", "providers", "unsupported")):
         return data
     return {}
+
+
+def _load_path(path: Path) -> tuple[dict[str, Any], bool]:
+    data, readable = _read_checked(path)
+    return _usable_catalog(data), readable
+
+
+def load(config: Any) -> dict[str, Any]:
+    return _load_path(cache_path(config))[0]
+
+
+# Repeated lookups are hot: the shipped catalog is a couple of megabytes and
+# every uncached call pays a JSON read. Reuse computed levels per process,
+# keyed by the catalog file's resolved path, its stat identity (so an atomic
+# replace, rewrite, deletion, or reappearance invalidates), the route, and
+# the active loader (so a patched ``load`` is never served another loader's
+# result). Only level sets are kept -- never catalog contents or config -- and
+# values are frozen, copied out per call. Results produced across a read error
+# or a file change during the read are returned but not cached.
+_LOAD = load
+_REUSE_MAX = 512
+_REUSE_MISSING = object()
+_reuse_lock = threading.Lock()
+_reuse: OrderedDict[tuple, frozenset[str] | None] = OrderedDict()
+
+
+def _resolved_path(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return str(path)
+
+
+def _stat_identity(path: Path) -> tuple | None:
+    try:
+        info = path.stat()
+    except (OSError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
+            info.st_size)
+
+
+def _reset_reuse_cache() -> None:
+    """Drop the per-process lookup reuse (tests, or after a state reset)."""
+    with _reuse_lock:
+        _reuse.clear()
 
 
 def _name_candidates(model_name: str) -> tuple[list[str], bool]:
@@ -348,9 +409,10 @@ def _names(model_name: str) -> list[str]:
     return _name_candidates(model_name)[0]
 
 
-def _levels_for_route(config: Any, provider: str,
-                      model_name: str) -> set[str] | None:
-    """Exact levels for a route; see the module docstring for the contract.
+def _levels_for_data(data: Any, provider: str,
+                     model_name: str) -> set[str] | None:
+    """Exact levels for a route against loaded catalog data; see the module
+    docstring for the contract.
 
     Precedence, highest first:
 
@@ -377,7 +439,6 @@ def _levels_for_route(config: Any, provider: str,
     A fetched catalog with no deciding entry returns ``set()``; with no
     catalog at all (and no verified route) the result is ``None``.
     """
-    data = load(config)
     providers = data.get("providers") if isinstance(
         data.get("providers"), dict) else {}
     global_models = data.get("models") if isinstance(
@@ -477,14 +538,48 @@ def _levels_for_route(config: Any, provider: str,
     return set() if catalog_present else None
 
 
+def _levels_for_route(config: Any, provider: str,
+                      model_name: str) -> set[str] | None:
+    return _levels_for_data(load(config), provider, model_name)
+
+
 def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
-    """Exact levels for a route (see ``_levels_for_route`` for precedence).
+    """Exact levels for a route (see ``_levels_for_data`` for precedence).
+
+    Results are reused per process while the catalog file, route, and loader
+    are unchanged; each call still gets its own mutable set, and a missing
+    catalog stays ``None`` rather than becoming an empty set. Results from a
+    transient read error or a file that changed during the read are returned
+    but not stored.
 
     The verified TokenRouter free route rejects ``none`` even when a
     catalog advertises it, so that level is stripped for that exact
     route regardless of which tier produced it.
     """
-    result = _levels_for_route(config, provider, model_name)
+    path = cache_path(config)
+    before = _stat_identity(path)
+    loader = load
+    key = None
+    try:
+        hash(loader)
+    except TypeError:
+        pass
+    else:
+        key = (_resolved_path(path), before,
+               str(provider or "").strip().lower(),
+               str(model_name or "").strip().lower(), loader)
+        with _reuse_lock:
+            cached = _reuse.get(key, _REUSE_MISSING)
+            if cached is not _REUSE_MISSING:
+                _reuse.move_to_end(key)
+                return None if cached is None else set(cached)
+    if loader is _LOAD:
+        data, readable = _load_path(path)
+    else:
+        data = loader(config)
+        readable = True
+    stable = readable and _stat_identity(path) == before
+    result = _levels_for_data(data, provider, model_name)
     if str(provider or "").strip().lower() == "tokenrouter":
         name = str(model_name or "").strip().lower()
         if name == _TOKENROUTER_FREE_MODEL or \
@@ -493,8 +588,15 @@ def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
             # Fresh sessions may have no catalog yet. Do not fall through
             # to provider-wide levels that this particular route rejects.
             if result is None:
-                return {"low", "high", "max"}
-            result.discard("none")
+                result = {"low", "high", "max"}
+            else:
+                result.discard("none")
+    if key is not None and stable:
+        with _reuse_lock:
+            _reuse[key] = None if result is None else frozenset(result)
+            _reuse.move_to_end(key)
+            while len(_reuse) > _REUSE_MAX:
+                _reuse.popitem(last=False)
     return result
 
 

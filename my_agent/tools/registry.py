@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -59,7 +61,7 @@ class Tool:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": copy.deepcopy(self.parameters),
             },
         }
 
@@ -67,6 +69,7 @@ class Tool:
 _REGISTRY: dict[str, Tool] = {}
 _ORIGINS: dict[str, str] = {}
 _REVISION = 0
+_REGISTRY_LOCK = threading.RLock()
 
 
 def revision() -> int:
@@ -76,35 +79,58 @@ def revision() -> int:
     serialized schemas compare this value instead of assuming that a stable
     tool-name set implies stable definitions.
     """
-    return _REVISION
+    with _REGISTRY_LOCK:
+        return _REVISION
+
+
+def availability_signature(
+        toolsets: set[str] | frozenset[str] | None = None,
+) -> tuple[tuple[str, bool], ...]:
+    """Track only the environment flags used by ``requires_env`` tools.
+
+    Environment changes do not bump the catalogue revision, so schema caches
+    need this cheap boolean signature to notice availability transitions
+    without hashing the entire process environment.
+    """
+    with _REGISTRY_LOCK:
+        tools = list(_REGISTRY.values())
+    if toolsets is not None and "all" not in toolsets:
+        tools = [tool for tool in tools if tool.toolset in toolsets]
+    names = sorted({name for tool in tools for name in tool.requires_env})
+    return tuple((name, bool(os.getenv(name))) for name in names)
 
 
 def register(tool: Tool, override: bool = False) -> None:
     global _REVISION
-    existing = _REGISTRY.get(tool.name)
-    if (existing is not None and not override
-            and _ORIGINS.get(tool.name, existing.toolset) != tool.toolset):
-        # Never let a plugin silently replace a built-in from another toolset.
-        return
-    _REGISTRY[tool.name] = tool
-    _ORIGINS[tool.name] = tool.toolset
-    _REVISION += 1
+    with _REGISTRY_LOCK:
+        existing = _REGISTRY.get(tool.name)
+        if (existing is not None and not override
+                and _ORIGINS.get(tool.name, existing.toolset) != tool.toolset):
+            # Never let a plugin silently replace a built-in from another toolset.
+            return
+        _REGISTRY[tool.name] = tool
+        _ORIGINS[tool.name] = tool.toolset
+        _REVISION += 1
 
 
 def unregister(name: str) -> None:
     global _REVISION
-    if name in _REGISTRY:
-        _REVISION += 1
-    _REGISTRY.pop(name, None)
-    _ORIGINS.pop(name, None)
+    with _REGISTRY_LOCK:
+        if name in _REGISTRY:
+            _REVISION += 1
+        _REGISTRY.pop(name, None)
+        _ORIGINS.pop(name, None)
 
 
 def get(name: str) -> Tool | None:
-    return _REGISTRY.get(name)
+    with _REGISTRY_LOCK:
+        return _REGISTRY.get(name)
 
 
 def all_tools() -> list[Tool]:
-    return sorted(_REGISTRY.values(), key=lambda t: t.name)
+    with _REGISTRY_LOCK:
+        values = list(_REGISTRY.values())
+    return sorted(values, key=lambda t: t.name)
 
 
 def enabled(toolsets: set[str] | None = None) -> list[Tool]:

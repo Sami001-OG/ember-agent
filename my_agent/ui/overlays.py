@@ -20,6 +20,9 @@ class ShortcutsScreen(ModalScreen[None]):
         Binding("q", "close", "Close"),
     ]
 
+    KEY_COLUMN = 16
+    NARROW_WIDTH = 48
+
     DEFAULT_CSS = """
     ShortcutsScreen { align: center middle; background: $background 80%; }
     #shortcuts-shell {
@@ -27,8 +30,17 @@ class ShortcutsScreen(ModalScreen[None]):
         background: $surface; border: round $primary 45%; padding: 1 2;
     }
     #shortcuts-title { height: 1; color: $primary; text-style: bold; }
-    #shortcuts-body { height: 1fr; margin-top: 1; scrollbar-size-vertical: 1; }
-    #shortcuts-hint { height: 1; color: $text-muted; text-align: right; }
+    #shortcuts-body {
+        height: 1fr; margin-top: 1; scrollbar-size-vertical: 1;
+        overflow-x: hidden;
+    }
+    .shortcut-row { width: 100%; height: auto; color: $foreground; }
+    #shortcuts-hint {
+        height: 1; color: $text-muted; text-align: right;
+        text-wrap: nowrap; text-overflow: clip;
+    }
+    ShortcutsScreen.compact #shortcuts-shell { padding: 0 2; }
+    ShortcutsScreen.compact #shortcuts-body { margin-top: 0; }
     """
 
     def __init__(self, rows: list[tuple[str, str]]) -> None:
@@ -45,11 +57,41 @@ class ShortcutsScreen(ModalScreen[None]):
 
     def on_mount(self) -> None:
         body = self.query_one("#shortcuts-body", VerticalScroll)
-        for key, action in self.rows:
-            text = Text(no_wrap=True, overflow="ellipsis")
-            text.append(f"{key:<16}", style="bold")
-            text.append(action)
-            body.mount(Static(text, markup=False))
+        for _key, _action in self.rows:
+            body.mount(Static("", markup=False, classes="shortcut-row"))
+        self.call_after_refresh(self._render_rows)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.height < 20, "compact")
+        self.call_after_refresh(self._render_rows)
+
+    def _render_rows(self) -> None:
+        if not self.is_mounted:
+            return
+        body = self.query_one("#shortcuts-body", VerticalScroll)
+        hint = self.query_one("#shortcuts-hint", Static)
+        width = body.content_size.width or body.size.width
+        if width <= 0:
+            shell = min(86, int(self.app.size.width * 0.94))
+            width = max(12, shell - 6)
+        narrow = width < self.NARROW_WIDTH
+        rows = list(body.children)
+        for row, (key, action) in zip(rows, self.rows):
+            if narrow:
+                text = Text(no_wrap=False, overflow="fold")
+                text.append(key, style="bold")
+                text.append("\n")
+                text.append(action)
+            else:
+                text = Text(no_wrap=True, overflow="ellipsis")
+                text.append(f"{key:<{self.KEY_COLUMN}}", style="bold")
+                text.append(action)
+            row.update(text, layout=True)
+        for label in ("PgUp/PgDn scroll · Esc close",
+                      "PgUp/PgDn · Esc close", "Esc close", "Esc"):
+            if width >= len(label):
+                hint.update(Text(label, no_wrap=True), layout=False)
+                break
 
     def action_close(self) -> None:
         self.dismiss(None)

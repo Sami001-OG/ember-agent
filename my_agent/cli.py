@@ -18,7 +18,7 @@ from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
 
-from .config import load_config
+from .config import Config, load_config
 from .memory import Memory
 from .session import Session
 from .turn_timing import receipt_rate
@@ -237,6 +237,37 @@ def _json_emitter():
     return emit
 
 
+def _headless_plan_mode(cfg: Config, requested: bool) -> bool:
+    agent_name = str(getattr(cfg, "agent_name", "") or "").strip().lower()
+    return bool(requested or agent_name == "plan")
+
+
+def _apply_headless_plan_policy(cfg: Config, *, requested: bool = False) -> bool:
+    """Enforce plan/read-only policy without widening launch restrictions.
+
+    Headless runs do not apply the TUI's agent-definition layer, so either
+    ``--plan`` or ``EMBER_AGENT=plan`` must enforce read-only mode here. The
+    tool catalogue is registered explicitly so this works from a cold process
+    and never relies on a previous Agent construction. Plan mode only adds
+    restrictions: existing deny rules and allowlists are preserved.
+    """
+    if not _headless_plan_mode(cfg, requested):
+        return False
+    from .tools.intelligence import register_all
+    from .tools.registry import all_tools
+
+    register_all()
+    current_name = str(getattr(cfg, "agent_name", "") or "").strip().lower()
+    if requested and current_name in {"", "build"}:
+        cfg.agent_name = "plan"
+    cfg.read_only_tools = True
+    existing_deny = set(getattr(cfg, "deny_tools", set()) or ())
+    cfg.deny_tools = existing_deny | {
+        tool.name for tool in all_tools() if not tool.read_only
+    }
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
@@ -275,15 +306,11 @@ def run(
     except ValueError as exc:
         _error(str(exc))
         return
-    if plan:
-        from .tools.registry import all_tools
-        cfg.deny_tools = cfg.deny_tools | {
-            tool.name for tool in all_tools() if not tool.read_only
-        }
+    plan_mode = _apply_headless_plan_policy(cfg, requested=plan)
     if format not in {"text", "json"}:
         _error("format must be text or json")
         return
-    if (not plan and cfg.autonomy_mode in {"hybrid", "approval"}
+    if (not plan_mode and cfg.autonomy_mode in {"hybrid", "approval"}
             and (not sys.stdin.isatty() or format.lower() == "json")):
         # JSON output cannot safely interleave an approval prompt, and a closed
         # stdin cannot answer one. Refuse before any model call instead of
@@ -320,39 +347,44 @@ def run(
     agent = Agent(cfg, session=session, memory=Memory(cfg.memory_file))
 
     is_json = format.lower() == "json"
-    if is_json:
-        emit = _json_emitter()
-    else:
-        _brand(f"{cfg.model.rsplit('/', 1)[-1]}   ·   {cfg.autonomy_mode}")
-        console.print(Text("─" * min(console.width, 78), style="dim"))
-        streamed: dict[str, bool] = {"yes": False}
-        emit = _emitter(streamed)
-    ask = None if is_json else _plain_ask
     try:
-        agent.run(full_goal, ask_user=ask, emit=emit)
-    except KeyboardInterrupt:
-        # Agent.run records the interruption and releases its leases before
-        # propagating SIGINT. Report it through the normal headless contract.
-        outcome = "cancelled"
-        if not is_json:
-            _error("Interrupted by user.")
-    else:
-        outcome = getattr(agent, "outcome", "complete")
+        if is_json:
+            emit = _json_emitter()
+        else:
+            _brand(f"{cfg.model.rsplit('/', 1)[-1]}   ·   {cfg.autonomy_mode}")
+            console.print(Text("─" * min(console.width, 78), style="dim"))
+            streamed: dict[str, bool] = {"yes": False}
+            emit = _emitter(streamed)
+        ask = None if is_json else _plain_ask
+        try:
+            agent.run(full_goal, ask_user=ask, emit=emit)
+        except KeyboardInterrupt:
+            # Agent.run records the interruption and releases its leases before
+            # propagating SIGINT. Report it through the normal headless contract.
+            outcome = "cancelled"
+            if not is_json:
+                _error("Interrupted by user.")
+        else:
+            outcome = getattr(agent, "outcome", "complete")
 
-    usage = agent.total_usage
-    tokens = usage.get("total_tokens") or (
-        (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0))
-    if is_json:
-        emit("summary", {"session": session.id, "steps": agent.steps,
-                         "tokens": tokens, "outcome": outcome})
-    else:
-        console.print(Text(
-            f"session {session.id}  ·  {agent.steps} steps  ·  "
-            f"{tokens or '—'} tokens", style=DIM))
-    if outcome in {"blocked", "incomplete", "verification_failed"}:
-        raise typer.Exit(code=2)
-    if outcome in {"error", "timeout", "cancelled"}:
-        raise typer.Exit(code=3)
+        usage = agent.total_usage
+        tokens = usage.get("total_tokens") or (
+            (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0))
+        if is_json:
+            emit("summary", {"session": session.id, "steps": agent.steps,
+                             "tokens": tokens, "outcome": outcome})
+        else:
+            console.print(Text(
+                f"session {session.id}  ·  {agent.steps} steps  ·  "
+                f"{tokens or '—'} tokens", style=DIM))
+        if outcome in {"blocked", "incomplete", "verification_failed"}:
+            raise typer.Exit(code=2)
+        if outcome in {"error", "timeout", "cancelled"}:
+            raise typer.Exit(code=3)
+    finally:
+        close = getattr(agent, "close", None)
+        if callable(close):
+            close()
 
 
 @app.command("chat")
@@ -815,10 +847,13 @@ def rewind_cmd(
     step: int = typer.Argument(0, help="Step to rewind to; latest snapshot if 0."),
 ) -> None:
     """Restore workspace and transcript to a recorded step boundary."""
-    from .graph import Agent
-
-    agent = Agent(load_config())
-    _notice(agent.rewind(step or None), SUCCESS)
+    _error("rewind is unsupported from the headless CLI: step snapshots live "
+           "only inside the running TUI session, so cross-process rewind is "
+           "not available.")
+    _notice("Use `ember undo` to restore workspace files from the latest "
+            "checkpoint, or run `/rewind` inside `ember chat` to restore the "
+            "workspace and transcript together.", WARNING)
+    raise typer.Exit(code=2)
 
 
 @app.command("goal")

@@ -14,7 +14,9 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
+from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 import time
 import uuid
@@ -77,6 +79,67 @@ CONTROL_FILES = {
     "approvals", "model_cache", "shell_timeouts", "cron", "goals",
     "image_costs", "config",
 }
+
+_CHILD_ID = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+_CHILD_ACTIVE = {"queued", "running", "cancelling"}
+_CHILD_DONE = {"done", "failed", "cancelled", "timeout"}
+_CHILD_HIDDEN_KINDS = {"subagent", "background"}
+_CHILD_SUFFIXES = (
+    ("session", ".json"),
+    ("log", ".jsonl"),
+    ("ui", ".ui.json"),
+    ("continuations", ".continuations"),
+    ("trace", ".trace.jsonl"),
+    ("trace1", ".trace.jsonl.1"),
+    ("meta", ".meta.json"),
+    ("events", ".events.jsonl"),
+)
+
+
+def _valid_child_id(agent_id: Any) -> bool:
+    return isinstance(agent_id, str) and bool(_CHILD_ID.match(agent_id))
+
+
+def _path_stamp(path: Path) -> tuple[int, ...]:
+    """Regular-file lstat stamp; () missing, None unsafe/unreadable."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode)
+
+
+def _read_child_json(path: Path) -> tuple[str, Any]:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unsafe", None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            return "ok", json.load(stream)
+    except (ValueError, UnicodeError):
+        return "invalid", None
+    except OSError:
+        return "unsafe", None
+
+
+def _child_group_paths(directory: Path, agent_id: str) -> dict[str, Path]:
+    return {name: directory / f"{agent_id}{suffix}"
+            for name, suffix in _CHILD_SUFFIXES}
+
+
+def _is_real_directory(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _is_session(data: Any) -> bool:
@@ -184,6 +247,51 @@ def _stamp(path: Path) -> tuple[int, ...]:
 
 def _activity_version(path: Path) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return _stamp(path), _stamp(path.with_suffix(".jsonl"))
+
+
+# Bounded, process-local metadata cache for Session.list. Entries hold only
+# displayed row fields plus the hidden filter flag, never message/JSONL data.
+# A row is reused only while both the snapshot and log keep the exact same
+# (inode, size, mtime_ns, ctime_ns) stamps at the same absolute path.
+_SESSION_LIST_CACHE_MAX = 512
+_SESSION_LIST_FIELD_MAX = 1024
+
+
+@dataclass(frozen=True)
+class _SessionListEntry:
+    id: str
+    title: str
+    updated: str
+    messages: str
+    hidden: bool
+
+
+_SESSION_LIST_CACHE: OrderedDict[
+    tuple[str, tuple[tuple[int, ...], tuple[int, ...]]],
+    _SessionListEntry,
+] = OrderedDict()
+_SESSION_LIST_CACHE_LOCK = threading.Lock()
+
+
+def _session_list_cache_get(key):
+    with _SESSION_LIST_CACHE_LOCK:
+        entry = _SESSION_LIST_CACHE.get(key)
+        if entry is not None:
+            _SESSION_LIST_CACHE.move_to_end(key)
+        return entry
+
+
+def _session_list_cache_put(key, entry: _SessionListEntry) -> None:
+    # Refuse oversized metadata instead of retaining unbounded titles.
+    if max(len(entry.id), len(entry.title), len(entry.updated),
+           len(entry.messages)) > _SESSION_LIST_FIELD_MAX:
+        return
+    with _SESSION_LIST_CACHE_LOCK:
+        _SESSION_LIST_CACHE[key] = entry
+        _SESSION_LIST_CACHE.move_to_end(key)
+        limit = max(1, int(_SESSION_LIST_CACHE_MAX))
+        while len(_SESSION_LIST_CACHE) > limit:
+            _SESSION_LIST_CACHE.popitem(last=False)
 
 
 class WorkspaceConflictError(RuntimeError):
@@ -426,52 +534,82 @@ class Session:
 
     @classmethod
     def list(cls, storage_dir: Path, *, include_subagents: bool = False) -> list[dict[str, str]]:
-        items = []
-        def _mtime(p: Path) -> float:
-            log = p.with_suffix(".jsonl")
-            try:
-                return max(p.stat().st_mtime,
-                           log.stat().st_mtime if log.exists() else 0)
-            except OSError:
-                return 0
-        for path in sorted(storage_dir.glob("*.json"), key=_mtime, reverse=True):
+        storage_dir = Path(storage_dir)
+        candidates = []
+        for path in storage_dir.glob("*.json"):
             if path.stem in CONTROL_FILES or path.name.endswith(".ui.json"):
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                continue
-            if not _is_session(data):
-                continue
-            kind = str(data.get("kind") or "main")
-            legacy_title = str(data.get("title") or "")
-            if not include_subagents and (
-                    kind in {"subagent", "background"} or (
-                        "kind" not in data
-                        and legacy_title.startswith(("sub: ", "background: ")))):
-                continue
-            messages = data.get("messages", [])
-            extra = []
-            count = len(messages)
-            updated = str(data.get("updated") or "")
-            log = path.with_suffix(".jsonl")
-            try:
-                records = _log_records(log)
-                extra = _new_records(records, _snapshot_seq(data))
-                count += len(extra)
-                if records:
-                    updated = datetime.fromtimestamp(
-                        log.stat().st_mtime, timezone.utc).isoformat()
+                version = _activity_version(path)
             except OSError:
-                # A concurrent save can replace the log while we list sessions.
-                pass
+                version = None
+            if version is not None and version[0]:
+                mtime_ns = max(stamp[2] for stamp in version if len(stamp) > 2)
+            else:
+                mtime_ns = 0
+            candidates.append((path, version, mtime_ns))
+        candidates.sort(key=lambda item: item[2], reverse=True)
+        items = []
+        for path, version, _mtime_ns in candidates:
+            absolute = os.path.abspath(os.fspath(path))
+            entry = None
+            if version is not None and version[0]:
+                entry = _session_list_cache_get((absolute, version))
+            if entry is None:
+                entry = cls._list_entry(path, version, absolute)
+            if entry is None:
+                continue
+            if entry.hidden and not include_subagents:
+                continue
+            # Always return a fresh mutable copy; callers may edit rows.
             items.append({
-                "id": path.stem,
-                "title": _display_title(path.stem, str(data.get("title") or ""),
-                                        chain(messages, extra)),
-                "updated": updated, "messages": str(count),
+                "id": entry.id, "title": entry.title,
+                "updated": entry.updated, "messages": entry.messages,
             })
         return items
+
+    @classmethod
+    def _list_entry(cls, path: Path, before, absolute: str) -> _SessionListEntry | None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return None
+        if not _is_session(data):
+            return None
+        kind = str(data.get("kind") or "main")
+        legacy_title = str(data.get("title") or "")
+        hidden = kind in {"subagent", "background"} or (
+            "kind" not in data
+            and legacy_title.startswith(("sub: ", "background: ")))
+        messages = data.get("messages", [])
+        extra = []
+        count = len(messages)
+        updated = str(data.get("updated") or "")
+        log = path.with_suffix(".jsonl")
+        cacheable = before is not None
+        try:
+            records = _log_records(log)
+            extra = _new_records(records, _snapshot_seq(data))
+            count += len(extra)
+            if records:
+                updated = datetime.fromtimestamp(
+                    log.stat().st_mtime, timezone.utc).isoformat()
+        except OSError:
+            # A concurrent save can replace the log while we list sessions.
+            cacheable = False
+        entry = _SessionListEntry(
+            path.stem,
+            _display_title(path.stem, str(data.get("title") or ""),
+                           chain(messages, extra)),
+            updated, str(count), hidden)
+        if cacheable:
+            try:
+                after = _activity_version(path)
+            except OSError:
+                after = None
+            if after == before:
+                _session_list_cache_put((absolute, before), entry)
+        return entry
 
     @classmethod
     def prune(cls, storage_dir: Path, *, days: int = 0,
@@ -524,7 +662,178 @@ class Session:
                 if path.exists():
                     kept += 1
                 logger.debug("session prune operation failed", exc_info=exc)
+        # Child/background sessions live under the hidden subagents directory,
+        # outside the visible session listing above. Prune them separately so
+        # main sessions and legacy hidden files in the root keep their rules.
+        child_dir = (storage_dir if storage_dir.name == "subagents"
+                     else storage_dir / "subagents")
+        child_report = cls._prune_child_storage(
+            child_dir, days=days, max_count=max_count)
+        removed += child_report["removed"]
+        kept += child_report["kept"]
         return {"removed": removed, "kept": kept}
+
+    @classmethod
+    def _inspect_child_group(cls, directory: Path, agent_id: str
+                             ) -> dict[str, Any] | None:
+        if not _valid_child_id(agent_id):
+            return None
+        paths = _child_group_paths(directory, agent_id)
+        stamps: dict[Path, tuple[int, ...]] = {}
+        for path in paths.values():
+            stamp = _path_stamp(path)
+            if stamp is None:
+                return None
+            stamps[path] = stamp
+        if not any(stamps.values()):
+            return None
+        session_data = meta_data = None
+        if stamps[paths["session"]]:
+            state, data = _read_child_json(paths["session"])
+            if (state != "ok" or not isinstance(data, dict)
+                    or not _is_session(data)
+                    or str(data.get("id") or "") != agent_id):
+                return None
+            kind = str(data.get("kind") or "main")
+            title = str(data.get("title") or "")
+            hidden = kind in _CHILD_HIDDEN_KINDS or (
+                "kind" not in data
+                and title.startswith(("sub: ", "background: ")))
+            if not hidden:
+                # Never let child retention remove a user main session.
+                return None
+            session_data = data
+        if stamps[paths["meta"]]:
+            state, data = _read_child_json(paths["meta"])
+            if state != "ok" or not isinstance(data, dict):
+                return None
+            meta_id = data.get("id")
+            if meta_id is not None and str(meta_id) != agent_id:
+                return None
+            meta_data = data
+        active = False
+        if meta_data is not None:
+            status = str(meta_data.get("status") or "done")
+            active = status not in _CHILD_DONE
+        elif session_data is not None:
+            status = str(session_data.get("status") or "")
+            # Child snapshots keep an old "running" status after completion,
+            # so a valid completed meta record is authoritative above.
+            active = status in _CHILD_ACTIVE or (
+                bool(status) and status not in _CHILD_DONE)
+        mtime_parts: list[int] = []
+        if stamps[paths["session"]]:
+            # Match Session.list activity ranking: snapshot plus incremental log,
+            # not sidecar metadata that can outlive or trail the session itself.
+            mtime_parts.append(stamps[paths["session"]][2])
+            if stamps[paths["log"]]:
+                mtime_parts.append(stamps[paths["log"]][2])
+        elif stamps[paths["meta"]]:
+            mtime_parts.append(stamps[paths["meta"]][2])
+        else:
+            mtime_parts.extend(stamp[2] for stamp in stamps.values() if stamp)
+        mtime_ns = max(mtime_parts, default=0)
+        return {"id": agent_id, "paths": paths, "stamps": stamps,
+                "active": active, "mtime_ns": mtime_ns,
+                "has_session": session_data is not None}
+
+    @classmethod
+    def _delete_child_group(cls, directory: Path,
+                            info: dict[str, Any]) -> bool:
+        paths: dict[str, Path] = info["paths"]
+        before: dict[Path, tuple[int, ...]] = info["stamps"]
+        session = paths["session"]
+        try:
+            # Same lock order as Session.turn/prune; keep lock sidecars.
+            with (_file_lock(session.with_suffix(".turn.lock"), LOCK_EX | LOCK_NB),
+                  _file_lock(session.with_suffix(".lock"), LOCK_EX | LOCK_NB)):
+                if any(_path_stamp(path) != stamp
+                       for path, stamp in before.items()):
+                    return False
+                existing = {path for path, stamp in before.items() if stamp}
+                if session in existing:
+                    session.unlink()
+                cls._remove_sidecars(session)
+                for key in ("meta", "events"):
+                    path = paths[key]
+                    if path in existing:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.debug("child sidecar cleanup failed",
+                                         exc_info=exc)
+                _fsync_directory(directory)
+                return True
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            logger.debug("child session prune operation failed", exc_info=exc)
+            return False
+
+    @classmethod
+    def _prune_child_storage(cls, directory: Path, *, days: int = 0,
+                             max_count: int = 0) -> dict[str, int]:
+        directory = Path(directory)
+        if not _is_real_directory(directory):
+            return {"removed": 0, "kept": 0}
+        ids: set[str] = set()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return {"removed": 0, "kept": 0}
+        suffixes = sorted((suffix for _, suffix in _CHILD_SUFFIXES),
+                          key=len, reverse=True)
+        for entry in entries:
+            name = entry.name
+            for suffix in suffixes:
+                if not name.endswith(suffix):
+                    continue
+                agent_id = name[:-len(suffix)]
+                if _valid_child_id(agent_id):
+                    ids.add(agent_id)
+                break
+        candidates = []
+        for agent_id in sorted(ids):
+            info = cls._inspect_child_group(directory, agent_id)
+            if info is not None:
+                candidates.append(info)
+        # Oldest first, deterministic even when files share an mtime.
+        candidates.sort(key=lambda item: (item["mtime_ns"], item["id"]))
+        cutoff = time.time_ns() - days * 86400 * 10**9 if days else 0
+        live = sum(1 for item in candidates
+                   if item["has_session"] or item["active"])
+        excess = max(0, live - max_count) if max_count else 0
+        removed = kept = 0
+        for info in candidates:
+            if info["active"]:
+                kept += 1
+                continue
+            too_old = bool(cutoff and info["mtime_ns"] < cutoff)
+            # Completed metadata/events without a session are stale sidecars,
+            # not entries competing with live child sessions for max_count.
+            stale_orphan = not info["has_session"] and bool(days or max_count)
+            over_count = bool(excess > 0 and info["has_session"])
+            if not (too_old or stale_orphan or over_count):
+                kept += 1
+                continue
+            if cls._delete_child_group(directory, info):
+                removed += 1
+                if over_count:
+                    excess -= 1
+            else:
+                kept += 1
+        return {"removed": removed, "kept": kept}
+
+    @classmethod
+    def _remove_child_storage(cls, directory: Path, agent_id: str) -> bool:
+        """Internal bounded deletion for one validated, finished child."""
+        directory = Path(directory)
+        if not _is_real_directory(directory):
+            return False
+        info = cls._inspect_child_group(directory, agent_id)
+        if info is None or info["active"]:
+            return False
+        return cls._delete_child_group(directory, info)
 
     @staticmethod
     def _remove_sidecars(path: Path) -> None:

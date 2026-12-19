@@ -7,9 +7,11 @@ file so the model can distinguish a no-op from a real rewrite.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import shutil
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,9 @@ FORMATTERS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 MAX_FORMAT_BYTES = 2_000_000
-_project_cache: dict[tuple[Path, tuple[tuple[int, int], ...]], tuple[str, ...]] = {}
+MAX_PROJECT_CACHE = 64
+_project_cache: "OrderedDict[tuple[Path, tuple[tuple[int, int], ...]], tuple[str, ...]]" = OrderedDict()
+_project_cache_lock = threading.Lock()
 
 
 def _config_root(path: Path) -> Path:
@@ -61,9 +65,11 @@ def project_preference(path: Path) -> tuple[str, ...]:
         for candidate in (pyproject, package)
     )
     key = (root, stamp)
-    cached = _project_cache.get(key)
-    if cached is not None:
-        return cached
+    with _project_cache_lock:
+        cached = _project_cache.get(key)
+        if cached is not None:
+            _project_cache.move_to_end(key)
+            return cached
     preferred: list[str] = []
     if pyproject.is_file():
         try:
@@ -85,7 +91,11 @@ def project_preference(path: Path) -> tuple[str, ...]:
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             pass
     result = tuple(dict.fromkeys(preferred))
-    _project_cache[key] = result
+    with _project_cache_lock:
+        _project_cache[key] = result
+        _project_cache.move_to_end(key)
+        while len(_project_cache) > MAX_PROJECT_CACHE:
+            _project_cache.popitem(last=False)
     return result
 
 

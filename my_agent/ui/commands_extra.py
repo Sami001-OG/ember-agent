@@ -1066,6 +1066,9 @@ def cmd_animations(app, value):
         app.animation_level = "full" if enabled else "none"
     except Exception as exc:  # noqa: BLE001
         logger.debug("animation toggle failed", exc_info=exc)
+    save = getattr(app, "_save_tab_meta", None)
+    if callable(save):
+        save()
     app._notice(f"animations {'on' if enabled else 'off'}", SUCCESS)
 
 
@@ -1089,6 +1092,9 @@ def cmd_accessibility(app, value):
         app._theme_mode = "auto"
         app.theme = app._resolve_theme()
     app.set_class(enabled, "screen-reader")
+    save = getattr(app, "_save_tab_meta", None)
+    if callable(save):
+        save()
     app._refresh()
     app._notice(f"accessibility mode {'on' if enabled else 'off'}", SUCCESS)
 

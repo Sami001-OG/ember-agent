@@ -344,6 +344,15 @@ def cmd_plan(app, value):
         app._notice("plan mode — read-only tools enabled", WARNING)
         app._refresh()
 
+def _denied_tool_label(app) -> str:
+        denied = sorted(
+            str(name) for name in (getattr(app.config, "deny_tools", ()) or ())
+            if str(name) and str(name) != "__ember_no_tools__"
+        )
+        if len(denied) <= 3:
+            return ", ".join(denied)
+        return ", ".join(denied[:3]) + f" +{len(denied) - 3}"
+
 def cmd_build(app, value):
         if app._busy:
             app._notice("wait for the current turn to finish", WARNING)
@@ -358,13 +367,23 @@ def cmd_build(app, value):
         else:
             app.config.agent_name = "build"
             app.config.agent_prompt = definition.system_prompt if definition else ""
-            app.config.read_only_tools = False
-            app.config.deny_tools = set(app._base_deny)
-            app.config.allowed_tools = set()
+            app.config.read_only_tools = bool(
+                getattr(app, "_base_read_only", False))
+            app.config.deny_tools = set(getattr(app, "_base_deny", ()) or ())
+            app.config.allowed_tools = set(getattr(app, "_base_allow", ()) or ())
         app.agent.runtime.autonomy_mode = app.config.autonomy_mode
         app.agent.runtime.deny_tools = tuple(sorted(app.config.deny_tools))
         app.agent.runtime.toolsets = tuple(sorted(app.config.toolsets))
-        app._notice("build mode — all tools enabled", SUCCESS)
+        denied = _denied_tool_label(app)
+        if getattr(app.config, "read_only_tools", False):
+            notice = "build mode — read-only tools enabled"
+            if denied:
+                notice += f" · {denied} denied"
+            app._notice(notice, WARNING)
+        elif denied:
+            app._notice(f"build mode — tools enabled · {denied} denied", SUCCESS)
+        else:
+            app._notice("build mode — all tools enabled", SUCCESS)
         app._refresh()
 
 def cmd_tools(app, value):

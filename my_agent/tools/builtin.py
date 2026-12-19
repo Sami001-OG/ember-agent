@@ -66,52 +66,119 @@ def current_time(ctx: ToolContext) -> str:
 
 def read_file(ctx: ToolContext, path: str, offset: int = 0, limit: int = 0) -> str:
     try:
+        import os
+        import stat as _stat
+
         target = safe_path(ctx.config.workdir, path)
         if is_sensitive(target) or is_control(target):
             return json_result(error="Refusing to read a protected path")
         if target.exists() and not target.is_file():
             return json_result(error="Refusing to read a non-regular file")
+        try:
+            offset = int(offset)
+            limit = int(limit)
+        except (TypeError, ValueError):
+            return json_result(error="offset and limit must be integers")
+        if offset < 0 or limit < 0:
+            return json_result(error="offset and limit must be non-negative")
+
         cache = getattr(ctx, "read_cache", None)
-        cache_key = ""
-        if cache is not None:
-            try:
-                stat = target.stat()
-                cache_key = f"{target}:{stat.st_mtime_ns}:{stat.st_size}:{offset}:{limit}"
-            except OSError:
-                cache_key = ""
-            if cache_key and cache_key in cache:
+        raw = b""
+        info = None
+        stable = False
+        try:
+            for _attempt in range(2):
+                with open(target, "rb") as handle:
+                    before = os.fstat(handle.fileno())
+                    if not _stat.S_ISREG(before.st_mode):
+                        return json_result(error="Refusing to read a non-regular file")
+                    if before.st_size > 2_000_000:
+                        return json_result(error="Refusing to read a file larger than 2 MB")
+                    data = handle.read(2_000_001)
+                    after = os.fstat(handle.fileno())
+                if len(data) > 2_000_000:
+                    return json_result(error="Refusing to read a file larger than 2 MB")
+                before_stamp = (before.st_dev, before.st_ino,
+                                before.st_ctime_ns, before.st_mtime_ns,
+                                before.st_size)
+                after_stamp = (after.st_dev, after.st_ino,
+                               after.st_ctime_ns, after.st_mtime_ns,
+                               after.st_size)
+                raw, info = data, after
+                if before_stamp == after_stamp and len(data) == after.st_size:
+                    stable = True
+                    break
+        except FileNotFoundError:
+            return json_result(error="cannot stat file")
+        except OSError as exc:
+            return json_result(error=str(exc))
+
+        cache_key = None
+        if cache is not None and info is not None:
+            cache_key = (str(target), info.st_dev, info.st_ino,
+                         info.st_ctime_ns, info.st_mtime_ns, info.st_size,
+                         offset, limit)
+            if stable and cache_key in cache:
                 duplicate = {"path": str(target), "cached": True,
                              "note": ("Already read with the same range in this turn; "
                                       "content is above. Use a different offset/limit "
                                       "to force a full read.")}
                 if not getattr(ctx.config, "compact_report_metadata", False):
-                    duplicate["excerpt"] = cache[cache_key][:800]
+                    duplicate["excerpt"] = str(cache.get(cache_key) or "")[:800]
                 return json_result(**duplicate)
-        try:
-            if target.stat().st_size > 2_000_000:
-                return json_result(error="Refusing to read a file larger than 2 MB")
-        except OSError:
-            return json_result(error="cannot stat file")
-        raw = target.read_bytes()
+
         if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
             encoding = "utf-16"
         else:
             encoding = "utf-8"
         content = raw.decode(encoding, errors="replace")
-        lines = content.splitlines()
+        all_lines = content.splitlines()
+        total_lines = len(all_lines)
         if limit:
-            lines = lines[offset:offset + limit]
+            lines = all_lines[offset:offset + limit]
         elif offset:
-            lines = lines[offset:]
+            lines = all_lines[offset:]
+        else:
+            lines = all_lines
         numbered = ("\n".join(f"{i + offset + 1}| {line}" for i, line in enumerate(lines))
                     if getattr(ctx.config, "compact_read_numbers", False)
                     else "\n".join(f"{i + offset + 1:5d} | {line}"
                                    for i, line in enumerate(lines)))
-        rendered = truncate(scrub(numbered), ctx.config.max_output)
-        if cache is not None and cache_key:
-            cache[cache_key] = rendered
-        return json_result(path=str(target), total_lines=len(content.splitlines()),
-                           content=rendered)
+        scrubbed = scrub(numbered)
+        max_output = ctx.config.max_output
+        truncated = len(scrubbed) > max_output
+        rendered = truncate(scrubbed, max_output)
+        if truncated:
+            shown = scrubbed[:max_output]
+            complete_lines = shown.count("\n")
+            returned_lines = complete_lines + (
+                1 if shown and not shown.endswith("\n") else 0)
+            next_offset = offset + complete_lines
+        else:
+            returned_lines = len(lines)
+            next_offset = offset + len(lines)
+        result: dict[str, Any] = {
+            "path": str(target), "total_lines": total_lines,
+            "offset": offset, "limit": limit,
+            "returned_lines": returned_lines, "truncated": truncated,
+            "content": rendered,
+        }
+        if truncated:
+            result["next_offset"] = next_offset
+            result["hint"] = (
+                f"Output truncated after {returned_lines} line(s); call read_file "
+                f"with offset={next_offset} (and optionally a smaller limit) "
+                "to read the rest.")
+        if cache is not None and cache_key is not None and stable and not truncated:
+            if len(cache) >= 64:
+                try:
+                    cache.pop(next(iter(cache)))
+                except (StopIteration, TypeError):
+                    pass
+            cache[cache_key] = (
+                "" if getattr(ctx.config, "compact_report_metadata", False)
+                else rendered[:800])
+        return json_result(**result)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=str(exc))
 
@@ -321,65 +388,187 @@ def _recursive_glob_matches(name: str, pattern: tuple[str, ...]) -> bool:
     return matched[-1]
 
 
+_MAX_GLOB_MATCHES = 300
+_MAX_GREP_HITS = 150
+_MAX_GREP_FILE_BYTES = 2_000_000
+
+
+def _glob_name_matches(name: str, alternatives: list[str],
+                       components: tuple[str, ...], recursive: bool) -> bool:
+    return any(
+        fnmatch.fnmatch(name, item)
+        or fnmatch.fnmatch(name.rsplit("/", 1)[-1], item)
+        for item in alternatives
+    ) or (recursive and _recursive_glob_matches(name, components))
+
+
 def glob(ctx: ToolContext, pattern: str, path: str = ".") -> str:
     try:
         base = safe_path(ctx.config.workdir, path)
         if is_sensitive(base) or is_control(base):
             return json_result(error="Refusing to list a protected path")
-        matches = [p.relative_to(base).as_posix() for p in iter_files(base)
-                   if not is_sensitive(p) and not is_control(p)]
+        if not base.exists():
+            return json_result(error=f"path does not exist: {path}")
         alternatives = [pattern]
         if pattern.startswith("**/"):
             alternatives.append(pattern[3:])
         components = tuple(pattern.split("/"))
         recursive = "**" in components
-        # Preserve existing basename/full-path matches. The recursive matcher
-        # supplies missing direct children for scoped patterns like app/**/*.py.
-        matches = [name for name in matches
-                   if any(fnmatch.fnmatch(name, item)
-                          or fnmatch.fnmatch(name.rsplit("/", 1)[-1], item)
-                          for item in alternatives)
-                   or recursive and _recursive_glob_matches(name, components)]
-        return json_result(pattern=pattern, matches=matches[:300])
+        if base.is_file():
+            try:
+                display = base.relative_to(ctx.config.workdir.resolve()).as_posix()
+            except (ValueError, OSError):
+                display = base.name
+            matched = _glob_name_matches(display, alternatives, components,
+                                         recursive)
+            matches = [display] if matched else []
+            return json_result(pattern=pattern, matches=matches,
+                               truncated=False)
+        if not base.is_dir():
+            return json_result(
+                error=f"path is not a regular file or directory: {path}")
+        matches: list[str] = []
+        truncated = False
+        for candidate in iter_files(base):
+            if is_sensitive(candidate) or is_control(candidate):
+                continue
+            rel = candidate.relative_to(base).as_posix()
+            if not _glob_name_matches(rel, alternatives, components,
+                                      recursive):
+                continue
+            if len(matches) >= _MAX_GLOB_MATCHES:
+                truncated = True
+                break
+            matches.append(rel)
+        matches.sort()
+        return json_result(pattern=pattern, matches=matches,
+                           truncated=truncated)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=str(exc))
 
 
-def grep(ctx: ToolContext, pattern: str, path: str = ".", file_glob: str = "*") -> str:
+def _grep_file_glob_matches(rel: str, file_glob: str) -> bool:
+    if file_glob in {"*", "**/*"}:
+        return True
+    name = rel.rsplit("/", 1)[-1]
+    return (fnmatch.fnmatch(rel, file_glob)
+            or fnmatch.fnmatch(name, file_glob))
+
+
+def _grep_hit_key(hit: str) -> tuple[str, int, str]:
+    rel, _, rest = hit.partition(":")
+    line = rest.split(":", 1)[0]
+    try:
+        number = int(line)
+    except ValueError:
+        number = 0
+    return (rel, number, hit)
+
+
+def _normalize_rg_hit(hit: object) -> tuple[str, str] | None:
+    text = str(hit)
+    rel, sep, rest = text.partition(":")
+    if not sep:
+        return None
+    rel = rel.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return None
+    return rel, rest
+
+
+def _grep_python_hits(files: Any, rel_for: Any, regex: re.Pattern[str],
+                      limit: int) -> tuple[list[str], bool]:
+    hits: list[str] = []
+    truncated = False
+    for file in files:
+        if is_sensitive(file) or is_control(file):
+            continue
+        try:
+            if file.stat().st_size > _MAX_GREP_FILE_BYTES:
+                continue
+            raw = file.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:
+            continue
+        rel = rel_for(file)
+        text = raw.decode("utf-8", errors="ignore")
+        for number, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                if len(hits) >= limit:
+                    truncated = True
+                    break
+                hits.append(scrub(f"{rel}:{number}: {line.strip()}")[:200])
+        if truncated:
+            break
+    return hits, truncated
+
+
+def grep(ctx: ToolContext, pattern: str, path: str = ".",
+         file_glob: str = "*") -> str:
     try:
         base = safe_path(ctx.config.workdir, path)
         if is_sensitive(base) or is_control(base):
             return json_result(error="Refusing to search a protected path")
-        re.compile(pattern)  # fail fast on an invalid regex
+        if not base.exists():
+            return json_result(error=f"path does not exist: {path}")
+        if not base.is_file() and not base.is_dir():
+            return json_result(
+                error=f"path is not a regular file or directory: {path}")
+        regex = re.compile(pattern)  # fail fast on an invalid regex
+        if base.is_file():
+            try:
+                workdir = ctx.config.workdir.resolve()
+
+                def _file_rel(_file: Path) -> str:
+                    try:
+                        return base.relative_to(workdir).as_posix()
+                    except ValueError:
+                        return base.name
+            except OSError:
+                def _file_rel(_file: Path) -> str:
+                    return base.name
+            rel = _file_rel(base)
+            if not _grep_file_glob_matches(rel, file_glob):
+                return json_result(pattern=pattern, hits=[], engine="python",
+                                   truncated=False)
+            hits, truncated = _grep_python_hits(
+                [base], _file_rel, regex, _MAX_GREP_HITS)
+            hits.sort(key=_grep_hit_key)
+            return json_result(pattern=pattern, hits=hits, engine="python",
+                               truncated=truncated)
         fast = ripgrep_hits(pattern, base, file_glob)
         if fast is not None:
-            filtered = []
+            filtered: list[str] = []
             for hit in fast:
-                relative = hit.split(":", 1)[0]
-                candidate = base / relative
+                parsed = _normalize_rg_hit(hit)
+                if parsed is None:
+                    continue
+                rel, rest = parsed
+                candidate = base / rel
                 if is_sensitive(candidate) or is_control(candidate):
                     continue
-                filtered.append(hit)
-            return json_result(pattern=pattern, hits=filtered, engine="ripgrep")
-        hits: list[str] = []
-        for file in iter_files(base, file_glob=file_glob):
-            if (is_sensitive(file) or is_control(file) or file.is_symlink()
-                    or not file.is_file()):
-                continue
-            try:
-                lines = file.read_text(encoding="utf-8", errors="ignore").splitlines()
-            except OSError:
-                continue
-            for number, line in enumerate(lines, 1):
-                if re.search(pattern, line):
-                    hits.append(scrub(
-                        f"{file.relative_to(base).as_posix()}:{number}: "
-                        f"{line.strip()}")[:200])
-                    if len(hits) >= 150:
-                        break
-            if len(hits) >= 150:
-                break
-        return json_result(pattern=pattern, hits=hits, engine="python")
+                if not _grep_file_glob_matches(rel, file_glob):
+                    continue
+                filtered.append(f"{rel}:{rest}")
+            filtered.sort(key=_grep_hit_key)
+            truncated = (bool(getattr(fast, "truncated", False))
+                         or len(filtered) > _MAX_GREP_HITS)
+            return json_result(pattern=pattern,
+                               hits=filtered[:_MAX_GREP_HITS],
+                               engine="ripgrep", truncated=truncated)
+
+        def _walk_rel(file: Path) -> str:
+            return file.relative_to(base).as_posix()
+
+        hits, truncated = _grep_python_hits(
+            iter_files(base, file_glob=file_glob), _walk_rel, regex,
+            _MAX_GREP_HITS)
+        hits.sort(key=_grep_hit_key)
+        return json_result(pattern=pattern, hits=hits, engine="python",
+                           truncated=truncated)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=str(exc))
 

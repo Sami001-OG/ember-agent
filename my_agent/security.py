@@ -44,6 +44,216 @@ SENSITIVE = (
 _REDIRECT = re.compile(r"(?:^|[\s;|&])(\d?>>?\|?)\s*([^\s;|&]+)")
 _SUBST = re.compile(r"\$\(|`|\$\{")
 _SAFE_WRITE = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
+_SHELL_INTERPRETERS = {
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe",
+    "pwsh", "powershell", "powershell.exe",
+}
+_CONTROL_KEYWORDS = {
+    "if", "then", "elif", "else", "fi",
+    "for", "while", "until", "do", "done",
+    "case", "esac", "select", "function", "coproc",
+}
+_REDIRECT_OPS = {"<", ">", ">>", ">|", "<>", ">&", "<&", "&>", "&>>"}
+_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+
+
+_NULL = "\x00"
+_BRACE_EXPANSION = re.compile(r"\{[^{}\x00]*(?:,|\.\.)[^{}\x00]*\}")
+
+
+def _skip_quoted(text: str, index: int) -> int:
+    quote = text[index]
+    index += 1
+    while index < len(text):
+        char = text[index]
+        if quote == '"' and char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        index += 1
+        if char == quote:
+            break
+    return index
+
+
+def _heredoc_delimiter(text: str, start: int) -> tuple[str, int]:
+    """Read a heredoc delimiter word, stripping quotes/escapes."""
+    index = start
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    chars: list[str] = []
+    while index < len(text):
+        char = text[index]
+        if char in " \t\r\n;|&<>()":
+            break
+        if char in "'\"":
+            end = _skip_quoted(text, index)
+            inner = text[index + 1:end]
+            if end > index + 1 and text[end - 1] == char:
+                inner = inner[:-1]
+            if char == '"':
+                inner = re.sub(r"\\(.)", r"\1", inner.replace("\\\n", ""))
+            chars.append(inner)
+            index = end
+        elif char == "\\" and index + 1 < len(text):
+            if text[index + 1] != "\n":
+                chars.append(text[index + 1])
+            index += 2
+        else:
+            chars.append(char)
+            index += 1
+    return "".join(chars), index
+
+
+def _unmodeled_shell_grammar(command: str) -> list[str]:
+    """Reject unquoted shell grammar the structural analyser does not model."""
+    problems: list[str] = []
+    tokens: list[tuple[str, str]] = []
+    pending_heredocs: list[tuple[str, bool]] = []
+    word: list[str] = []
+    index = 0
+    length = len(command)
+
+    def problem(message: str) -> None:
+        problems.append(f"unmodeled shell grammar: {message}")
+
+    def flush() -> None:
+        if word:
+            tokens.append(("word", "".join(word)))
+            word.clear()
+
+    while index < length:
+        char = command[index]
+        if char == "\\":
+            if index + 1 < length:
+                if command[index + 1] != "\n":
+                    word.append(_NULL)
+                index += 2
+            else:
+                word.append(_NULL)
+                index += 1
+            continue
+        if char in "'\"":
+            # Quoted/escaped characters are masked so they cannot be keywords,
+            # shell operators or brace expansions.
+            word.append(_NULL)
+            index = _skip_quoted(command, index)
+            continue
+        if char == "#" and not word:
+            newline = command.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if char in " \t\r":
+            flush()
+            index += 1
+            continue
+        if char == "\n":
+            flush()
+            tokens.append(("op", "\n"))
+            index += 1
+            for delimiter, strip_tabs in pending_heredocs:
+                while index < length:
+                    line_end = command.find("\n", index)
+                    line = command[index:] if line_end < 0 else command[index:line_end]
+                    index = length if line_end < 0 else line_end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                        break
+            pending_heredocs.clear()
+            continue
+        if char in "<>" and index + 1 < length and command[index + 1] == "(":
+            flush()
+            problem("process substitution is not allowed")
+            tokens.append(("op", "("))
+            index += 2
+            continue
+        if char in "()":
+            flush()
+            problem("subshell or parenthesized grouping is not allowed")
+            tokens.append(("op", char))
+            index += 1
+            continue
+        if char in "<>":
+            if command.startswith("<<<", index):
+                flush()
+                problem("here-string is not allowed")
+                index += 3
+                continue
+            if command.startswith("<<", index):
+                flush()
+                strip_tabs = index + 2 < length and command[index + 2] == "-"
+                delimiter, index = _heredoc_delimiter(
+                    command, index + (3 if strip_tabs else 2))
+                if delimiter:
+                    pending_heredocs.append((delimiter, strip_tabs))
+                else:
+                    problem("malformed heredoc is not allowed")
+                continue
+            if word and all(c.isdigit() for c in word):
+                word.clear()  # IO descriptor such as `2>`, not a command.
+            else:
+                flush()
+            pair = command[index:index + 2]
+            operator = pair if pair in {">>", ">|", "<>", ">&", "<&"} else char
+            tokens.append(("op", operator))
+            index += len(operator)
+            continue
+        if char in "&|;":
+            flush()
+            if char == ";":
+                if any(command.startswith(op, index) for op in (";;&", ";;", ";&")):
+                    problem("case terminator is not allowed")
+                    index += 3 if command.startswith(";;&", index) else 2
+                    continue
+                operator = ";"
+            elif char == "|":
+                operator = "||" if command.startswith("||", index) else "|"
+            else:
+                operator = next(
+                    (op for op in ("&&", "&>>", "&>")
+                     if command.startswith(op, index)), "&")
+            tokens.append(("op", operator))
+            index += len(operator)
+            continue
+        word.append(char)
+        index += 1
+    flush()
+
+    command_position = True
+    expect_redirect_target = False
+    for kind, value in tokens:
+        if kind == "op":
+            if value in _REDIRECT_OPS:
+                expect_redirect_target = True
+            else:
+                command_position = True
+                expect_redirect_target = False
+            continue
+        if _BRACE_EXPANSION.search(value):
+            problem("brace group or brace expansion is not allowed")
+        if expect_redirect_target:
+            expect_redirect_target = False
+            continue
+        if not command_position:
+            continue
+        if value == "time":
+            # `time` prefixes a simple or compound command.
+            continue
+        if value in {"{", "}"}:
+            problem("brace group or brace expansion is not allowed")
+            command_position = True
+            continue
+        if value in _CONTROL_KEYWORDS:
+            problem(f"control structure '{value}' is not allowed")
+            command_position = True
+            continue
+        if value in {"!", "[["}:
+            label = "negation" if value == "!" else "conditional expression"
+            problem(f"{label} '{value}' is not allowed")
+            command_position = True
+            continue
+        if _ASSIGNMENT.match(value):
+            continue
+        command_position = False
+    return list(dict.fromkeys(problems))
 
 
 def denial_code(problems: list[str]) -> str:
@@ -70,6 +280,10 @@ def _segments(command: str) -> list[str]:
             quote = char
             current.append(char)
             index += 1
+            continue
+        if char == "\\" and index + 1 < len(command):
+            current.append(command[index:index + 2])
+            index += 2
             continue
         two = command[index:index + 2]
         if two in {"&&", "||"}:
@@ -191,10 +405,13 @@ def _check_path(token: str, root: Path, write: bool,
     return ""
 
 
-def _analyse_segment(segment: str, root: Path, depth: int = 0) -> list[str]:
+def _analyse_segment(segment: str, root: Path, depth: int = 0,
+                     scan_grammar: bool = False) -> list[str]:
     if depth > 2:
         return ["nested interpreter depth exceeded"]
     problems: list[str] = []
+    if scan_grammar:
+        problems.extend(_unmodeled_shell_grammar(segment))
     if _SUBST.search(segment):
         problems.append("command substitution is not allowed")
     if "\x00" in segment:
@@ -209,12 +426,23 @@ def _analyse_segment(segment: str, root: Path, depth: int = 0) -> list[str]:
         problems.append(f"privilege escalation via {name} is not allowed")
     args = tokens[1:]
     if name in WRAPPERS:
-        rest = [token for token in args
-                if not token.startswith("-")
-                and not re.fullmatch(r"\d+(\.\d+)?[smhd]?", token)
-                and not re.match(r"^[A-Za-z_]\w*=", token)]
-        if rest:
-            problems.extend(_analyse_segment(" ".join(rest), root, depth + 1))
+        start = None
+        for index, token in enumerate(args):
+            if (not token.startswith("-")
+                    and not re.fullmatch(r"\d+(\.\d+)?[smhd]?", token)
+                    and not _ASSIGNMENT.match(token)):
+                start = index
+                break
+        if start is not None:
+            tail = args[start:]
+            if name == "eval":
+                nested = " ".join(tail)
+            else:
+                # Keep word boundaries so `sh -c '(compound)'` still reaches
+                # the nested interpreter as one code argument.
+                nested = shlex.join(tail)
+            problems.extend(_analyse_segment(
+                nested, root, depth + 1, scan_grammar=name == "eval"))
     if name == "cd":
         if not args:
             problems.append("cd without a target is not allowed")
@@ -223,14 +451,21 @@ def _analyse_segment(segment: str, root: Path, depth: int = 0) -> list[str]:
             problems.append(f"cd outside workspace: {args[0]}")
     code = ""
     if name in INTERPRETERS:
-        for flag in ("-c", "/c", "-e", "--eval", "-Command"):
-            if flag in args:
-                position = args.index(flag)
+        for position, arg in enumerate(args):
+            is_code_flag = arg in {"-c", "/c", "-e", "--eval", "-Command"}
+            if name in _SHELL_INTERPRETERS:
+                is_code_flag = is_code_flag or bool(
+                    re.fullmatch(r"-[A-Za-z]+", arg) and "c" in arg[1:]
+                    and name not in {"cmd", "cmd.exe", "pwsh", "powershell",
+                                     "powershell.exe"})
+            if is_code_flag:
                 if position + 1 < len(args):
                     code = args[position + 1]
                 break
         if code:
-            problems.extend(_analyse_segment(code, root, depth + 1))
+            problems.extend(_analyse_segment(
+                code, root, depth + 1,
+                scan_grammar=name in _SHELL_INTERPRETERS))
             problems.extend(_scan_python_code(code, root))
     write = name in WRITE_COMMANDS
     # `sed` is a write command only with -i.
@@ -275,7 +510,8 @@ def _analyse_segment(segment: str, root: Path, depth: int = 0) -> list[str]:
                 break
             nested.append(token)
         if nested:
-            problems.extend(_analyse_segment(" ".join(nested), root, depth + 1))
+            problems.extend(_analyse_segment(
+                shlex.join(nested), root, depth + 1))
     return problems
 
 
@@ -347,6 +583,7 @@ def analyze(command: str, workdir: Path) -> list[str]:
     problems: list[str] = []
     if re.search(r"(curl|wget)[^|]*\|\s*(sh|bash|zsh|python|perl)", text):
         problems.append("piping a download into an interpreter is not allowed")
+    problems.extend(_unmodeled_shell_grammar(text))
     problems.extend(_shell_protected_paths(text))
     for segment in _segments(text):
         problems.extend(_analyse_segment(segment, root))

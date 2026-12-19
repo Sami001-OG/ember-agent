@@ -62,4 +62,8 @@ class Memory:
         items = self.search(query, limit) if query else self.list(limit)
         if not items:
             return ""
+        # Keep the selected set but render it in storage order so score-order
+        # changes between queries reuse the same prompt prefix.
+        selected = {id(item) for item in items}
+        items = [item for item in self.items if id(item) in selected]
         return "\n".join(f"- [{i['category']}] {i['text']}" for i in items)

@@ -64,7 +64,8 @@ from .tools.common import denied_result, safe_path
 from .tools.catalog import compact_json_text
 from .pricing import cost_breakdown
 from .usage_ledger import record_turn, session_spend
-from .tools.registry import ToolContext, get, revision as registry_revision, schemas, tools_for
+from .tools.registry import (ToolContext, availability_signature, get,
+                             revision as registry_revision, schemas, tools_for)
 from .worktrees import WorktreeManager
 from .verify import check_command_hint
 from .verify import detect_command as detect_verify_command
@@ -309,6 +310,13 @@ class Agent:
         self.context = ContextManager(config, self.llm)
         self._schema_key: tuple | None = None
         self._schema_cache: list[dict[str, Any]] = []
+        self._schema_base_key: tuple | None = None
+        self._schema_agent_signature: tuple | None = None
+        self._schema_delegation_description: str | None = None
+        self._agent_registry: Any = None
+        self._agent_registry_signature: tuple | None = None
+        self._agent_description_key: tuple | None = None
+        self._agent_description: str = ""
         # Each entry is (originating_session_id, marked_note). The lock makes
         # enqueue and drain atomic; drain swaps only matching-session entries
         # so concurrent arrivals for this or another session are never lost.
@@ -720,8 +728,70 @@ class Agent:
             self.config.reasoning_effort = ""
         # Manual mode (auto off) keeps the user's selected level untouched.
         self._turn_finished = False
-        read_cache: dict[str, str] = {}
-        turn_tool_cache: dict[str, str] = {}
+        read_cache: dict[str, Any] = {}
+        turn_tool_cache: dict[str, Any] = {}
+        turn_cache_limit = 64
+
+        def workspace_stamp() -> str:
+            """Cheap bounded fingerprint of workspace files for query reuse."""
+            import hashlib
+
+            root = Path(self.config.workdir)
+            digest = hashlib.sha256()
+            seen = 0
+
+            def add(label: str, path: Path) -> None:
+                nonlocal seen
+                try:
+                    info = path.stat()
+                except OSError:
+                    return
+                digest.update(repr((label, info.st_dev, info.st_ino,
+                                    info.st_ctime_ns, info.st_mtime_ns,
+                                    info.st_size)).encode("utf-8", "replace"))
+                seen += 1
+
+            try:
+                for current, dirs, files in os.walk(root):
+                    base = Path(current)
+                    kept = []
+                    for name in sorted(dirs):
+                        candidate = base / name
+                        try:
+                            if is_control(candidate) or is_sensitive(candidate):
+                                continue
+                        except (OSError, ValueError):
+                            continue
+                        kept.append(name)
+                    dirs[:] = kept
+                    for name in kept:
+                        candidate = base / name
+                        add(str(candidate.relative_to(root)), candidate)
+                        if seen >= 10000:
+                            break
+                    if seen >= 10000:
+                        break
+                    for name in sorted(files):
+                        candidate = base / name
+                        try:
+                            if is_control(candidate) or is_sensitive(candidate):
+                                continue
+                        except (OSError, ValueError):
+                            continue
+                        add(str(candidate.relative_to(root)), candidate)
+                        if seen >= 10000:
+                            break
+                    if seen >= 10000:
+                        break
+                for special in (root / ".git" / "index", root / ".git" / "HEAD"):
+                    if special.is_file():
+                        add("git", special)
+            except OSError:
+                pass
+            if seen >= 10000:
+                digest.update(b"<bounded>")
+            return digest.hexdigest()
+
         ctx = ToolContext(
             config=self.config, session=self.session, memory=self.memory,
             todos=self.todos, processes=self.processes, skills=self.skills,
@@ -1436,6 +1506,8 @@ class Agent:
                         # The retry now uses a shorter provider history. Save
                         # it before any early return so resume cannot replay
                         # the oversized history and overflow again.
+                        read_cache.clear()
+                        turn_tool_cache.clear()
                         adopt_compaction(messages)
                     continue
                 self.outcome = "error"
@@ -2051,7 +2123,9 @@ class Agent:
                             decision.args, sort_keys=True, default=str)
                         if (len(response.tool_calls) == 1
                                 and self._cacheable_read(tool)
-                                and signature in turn_tool_cache):
+                                and signature in turn_tool_cache
+                                and turn_tool_cache.get(signature)
+                                == workspace_stamp()):
                             entry["result"] = json.dumps({
                                 "cached": True,
                                 "note": "The unchanged result is above.",
@@ -2148,11 +2222,17 @@ class Agent:
                            (tool_name in EDIT_TOOLS or tool_name in MUTATING_TOOLS
                             or self._mutating_shell(entry)
                             or tool_name.startswith("mcp__")))
+                # Even failed or unrecognized shell/process commands and child
+                # work may have changed workspace files before returning.
+                if (tool_name in EDIT_TOOLS or tool_name in MUTATING_TOOLS
+                        or tool_name in {"terminal", "process", "subagent",
+                                         "trajectory"}
+                        or tool_name.startswith("mcp__")):
+                    read_cache.clear()
+                    turn_tool_cache.clear()
                 if changed or (command_may_change_files and not failed and not denial):
                     dirty = True
                     repair_tests_passed = False
-                    read_cache.clear()
-                    turn_tool_cache.clear()
                     edits_since_verify = True
                     ledger_evaluated = False
                     if changed:
@@ -2238,10 +2318,12 @@ class Agent:
                 if (entry.get("tool") is not None and self._cacheable_read(entry["tool"])
                         and entry.get("result") is not None
                         and not self._is_error(entry["result"])):
-                    turn_tool_cache[
-                        entry["tool"].name + ":" + json.dumps(
-                            entry.get("args") or {}, sort_keys=True,
-                            default=str)] = entry["result"]
+                    cache_signature = entry["tool"].name + ":" + json.dumps(
+                        entry.get("args") or {}, sort_keys=True, default=str)
+                    if (len(turn_tool_cache) >= turn_cache_limit
+                            and cache_signature not in turn_tool_cache):
+                        turn_tool_cache.pop(next(iter(turn_tool_cache)), None)
+                    turn_tool_cache[cache_signature] = workspace_stamp()
                 if entry["tool"] is not None:
                     verdict_failed = (
                         entry["tool"].name == "verify"
@@ -2624,6 +2706,10 @@ class Agent:
                 self._emit(emit, "status", {"text": f"model → {model} (fallback)"})
             if isinstance(self.llm, provider_llm.LLM):
                 self.llm.restore_continuations(self.session)
+                active_schema = (
+                    final_schemas if final_schemas is not None else tool_schemas)
+                if active_schema:
+                    self.llm.bind_graph_tool_schema(active_schema)
             try:
                 budget_scope = (
                     self.llm.retry_output_budget(retry_output_budget)
@@ -2962,62 +3048,111 @@ class Agent:
         return str(data.get("error") or "internal tool failure")[:300]
 
     # ------------------------------------------------------------------ #
-    def _subagent_tool_description(self) -> str:
-        """Available subagent agents, filtered by the parent agent's permission."""
-        from .agents import AgentRegistry
+    def _subagent_tool_description(
+            self, agent_files_signature: tuple | None = None) -> str:
+        """Available subagent agents, filtered by the parent agent's permission.
 
-        registry = AgentRegistry(self.config)
+        Markdown definitions are only re-read when their stat signature
+        changes, so unchanged model steps reuse the cached registry and
+        description.
+        """
+        from .agents import AgentRegistry, agent_signature
+
+        if agent_files_signature is None:
+            agent_files_signature = agent_signature(self.config)
+        agent_files_signature = tuple(agent_files_signature)
+        parent_key = str(getattr(self.config, "agent_name", "build") or "")
+        cache_key = (agent_files_signature, parent_key)
+        if (self._agent_registry is not None
+                and self._agent_description_key == cache_key):
+            return self._agent_description
+        registry = self._agent_registry
+        if registry is None:
+            registry = AgentRegistry(self.config)
+            self._agent_registry = registry
+        else:
+            registry.config = self.config
+            if self._agent_registry_signature != agent_files_signature:
+                registry.reload()
+        self._agent_registry_signature = agent_files_signature
         parent = registry.get(getattr(self.config, "agent_name", "build"))
         allowed = []
         for definition in registry.subagents(include_hidden=True):
             if parent is not None and not parent.permits_subagent(definition.name):
                 continue
-            if definition.hidden and parent is not None \
-                    and not parent.permits_subagent(definition.name):
-                continue
             allowed.append(definition)
         if not allowed:
-            return "No subagent agents are available to this agent."
-        return "Available subagent agents:\n" + "\n".join(
-            f"- {item.name}: {item.description or 'no description'}"
-            for item in allowed)
+            description = "No subagent agents are available to this agent."
+        else:
+            description = "Available subagent agents:\n" + "\n".join(
+                f"- {item.name}: {item.description or 'no description'}"
+                for item in allowed)
+        self._agent_description_key = cache_key
+        self._agent_description = description
+        return description
 
     def _tool_schemas(self) -> list[dict[str, Any]]:
         """Reuse the stable tool schema list across model steps in a turn."""
         allowed_tools = frozenset(getattr(self.config, "allowed_tools", set()) or ())
         agent_name = getattr(self.config, "agent_name", "")
-        key = (frozenset(self.config.toolsets),
-               allowed_tools, agent_name,
-               getattr(self.config, "tool_catalog_mode", "all"),
-               tuple(sorted(self.mcp.tools)),
-               registry_revision())
-        if key != self._schema_key:
-            self._schema_key = key
-            self._schema_cache = schemas(self.config.toolsets, self.config)
-            if self.config.model_led:
-                self._schema_cache = [
-                    schema for schema in self._schema_cache
-                    if (not (name := schema["function"]["name"]).startswith("mcp__")
-                        or name in self.mcp.tools)
-                ]
-            if allowed_tools:
-                self._schema_cache = [
-                    schema for schema in self._schema_cache
-                    if schema["function"]["name"] in allowed_tools
-                ]
-            extra = self._subagent_tool_description()
+        model_led = bool(getattr(self.config, "model_led", False))
+        base_key = (
+            frozenset(self.config.toolsets),
+            allowed_tools, agent_name,
+            getattr(self.config, "tool_catalog_mode", "all"),
+            model_led,
+            tuple(sorted(self.mcp.tools)),
+            registry_revision(),
+            availability_signature(self.config.toolsets),
+        )
+        agent_files_signature = None
+        if self._schema_key is not None and base_key == self._schema_base_key:
+            if self._schema_delegation_description is None:
+                return self._schema_cache
+            from .agents import agent_signature as current_agent_signature
+            agent_files_signature = current_agent_signature(self.config)
+            extra = self._subagent_tool_description(agent_files_signature)
+            if (self._agent_registry_signature == self._schema_agent_signature
+                    and extra == self._schema_delegation_description):
+                return self._schema_cache
+        self._schema_cache = schemas(self.config.toolsets, self.config)
+        if model_led:
+            self._schema_cache = [
+                schema for schema in self._schema_cache
+                if (not (name := schema["function"]["name"]).startswith("mcp__")
+                    or name in self.mcp.tools)
+            ]
+        if allowed_tools:
+            self._schema_cache = [
+                schema for schema in self._schema_cache
+                if schema["function"]["name"] in allowed_tools
+            ]
+        delegation_tools = {"delegate_task", "delegate_tasks", "subagent"}
+        has_delegation = any(
+            (schema.get("function") or {}).get("name") in delegation_tools
+            for schema in self._schema_cache
+        )
+        if has_delegation:
+            if agent_files_signature is None:
+                from .agents import agent_signature as current_agent_signature
+                agent_files_signature = current_agent_signature(self.config)
+            extra = self._subagent_tool_description(agent_files_signature)
             for schema in self._schema_cache:
                 function = schema.get("function") or {}
-                if function.get("name") in {"delegate_task", "delegate_tasks",
-                                            "subagent"}:
+                if function.get("name") in delegation_tools:
+                    description = str(function.get("description") or "")
                     function["description"] = (
-                        "Delegate focused work to an independent subagent with its "
-                        "own context window. Use only for independent subtasks "
-                        "that benefit from isolation or parallel execution; simple "
-                        "requests should be handled directly. `model` lets you "
-                        "choose any available provider/model for the child "
-                        "(defaults to the agent config or parent model).\n"
-                        + extra)
+                        f"{description}\n\n{extra}" if description else extra
+                    )
+            stored_signature = self._agent_registry_signature
+            delegation_description: str | None = extra
+        else:
+            stored_signature = None
+            delegation_description = None
+        self._schema_base_key = base_key
+        self._schema_agent_signature = stored_signature
+        self._schema_delegation_description = delegation_description
+        self._schema_key = (base_key, stored_signature)
         return self._schema_cache
 
     def _workspace_map(self) -> str:

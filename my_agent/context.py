@@ -40,8 +40,11 @@ MODEL_WINDOWS: dict[str, int] = {
     "claude-opus": 200_000,
     "gemini-2": 1_000_000,
     "llama-3.3": 128_000,
-    "deepseek/deepseek-v4.1": 1_048_576,
+    # Check the free 1214 route before the broader deepseek-v4.1 prefix so a
+    # provider-prefixed id such as openrouter/deepseek/deepseek-v4.1-flash-free
+    # keeps its 200k cap instead of inheriting the 1M parent window.
     "deepseek-v4.1-flash-free": 200_000,
+    "deepseek/deepseek-v4.1": 1_048_576,
 }
 
 
@@ -49,18 +52,118 @@ def config_model(config: Any) -> str:
     return str(getattr(config, "model", "") or "")
 
 
+# Fields persisted for the harness or local replay that providers never see.
+_PROVIDER_HIDDEN = ("reasoning", "reasoning_details", "reasoning_content",
+                    "ui_turn", "pinned")
+
+
+def _strip_hidden(message: dict[str, Any]) -> dict[str, Any]:
+    if not any(key in message for key in _PROVIDER_HIDDEN):
+        return message
+    return {key: value for key, value in message.items()
+            if key not in _PROVIDER_HIDDEN}
+
+
 def _without_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop persisted reasoning; it is never sent back to a provider."""
-    if not any("reasoning" in message for message in messages):
+    """Drop persisted reasoning and harness-only fields for estimation."""
+    if not any(key in message for message in messages for key in _PROVIDER_HIDDEN):
         return messages
-    return [{key: value for key, value in message.items() if key != "reasoning"}
-            for message in messages]
+    return [_strip_hidden(message) for message in messages]
+
+
+def _message_json_chars(message: dict[str, Any]) -> int:
+    """Exact serialized length of one provider-visible message."""
+    return len(json.dumps(_strip_hidden(message), ensure_ascii=False,
+                          default=str))
+
+
+def _serialized_chars(messages: list[dict[str, Any]]) -> int:
+    """Exact character length of ``json.dumps`` for a list of messages."""
+    if not messages:
+        return 2
+    text = json.dumps(_without_reasoning(messages), ensure_ascii=False,
+                      default=str)
+    return len(text)
 
 
 def estimate_tokens(messages: list[dict[str, Any]], calibration: float = 1.0) -> int:
     """Cheap, provider-independent estimate. Calibration corrects systematic drift."""
-    text = json.dumps(_without_reasoning(messages), ensure_ascii=False, default=str)
-    return max(1, int(len(text) / 4 * calibration))
+    return max(1, int(_serialized_chars(messages) / 4 * calibration))
+
+
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+# Bound retained scalar snapshots so long sessions cannot pin unbounded
+# history strings. Rows beyond these limits are still priced exactly, but are
+# re-serialized fresh on each estimate instead of being retained.
+_CACHE_MAX_ENTRIES = 4096
+_CACHE_MAX_CHARS = 4 * 1024 * 1024
+
+
+def _hidden_count(message: dict[str, Any]) -> int:
+    return sum(1 for key in _PROVIDER_HIDDEN if key in message)
+
+
+def _scalar_snapshot(message: Any) -> tuple[dict[Any, Any], bool] | None:
+    """Exact, copy-free snapshot of a scalar-only message.
+
+    Returns None when a field is nested or mutable; those payloads must be
+    serialized fresh on every estimate so in-place list/dict mutations are
+    always observed. Scalar snapshots are shallow dictionaries holding
+    references to immutable values (never copies of content) and are checked
+    by exact key/value/type equality.
+    """
+    if type(message) is not dict:
+        return None
+    snapshot: dict[Any, Any] = {}
+    simple = True
+    for key, value in message.items():
+        if key in _PROVIDER_HIDDEN:
+            continue
+        if type(key) is not str or type(value) not in _SCALAR_TYPES:
+            return None
+        snapshot[key] = value
+        if type(value) is not str and value is not None:
+            simple = False
+    return snapshot, simple
+
+
+def _scalar_snapshot_matches(snapshot: tuple[dict[Any, Any], bool],
+                             message: Any) -> bool:
+    """True only when every provider-visible scalar field is unchanged."""
+    cached, simple = snapshot
+    if type(message) is not dict:
+        return False
+    if simple and cached == message:
+        # For str/None-only rows dict equality is exact and runs in C.
+        return True
+    if len(cached) != len(message) - _hidden_count(message):
+        return False
+    for key, value in message.items():
+        if key in _PROVIDER_HIDDEN:
+            continue
+        if key not in cached:
+            return False
+        old = cached[key]
+        if type(old) is not type(value):
+            return False
+        if type(old) is float:
+            # repr distinguishes -0.0/NaN, whose serialized lengths differ.
+            if repr(old) != repr(value):
+                return False
+        elif old != value:
+            return False
+    return True
+
+
+def _message_images(message: dict[str, Any]) -> int:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        1 for block in content
+        if isinstance(block, dict)
+        and block.get("type") in {"image", "image_url"}
+    )
 
 
 class ContextManager:
@@ -77,9 +180,6 @@ class ContextManager:
         self.offloads: list[dict[str, str]] = []
         self.last_report: dict[str, Any] = {}
         self.anchor: UsageAnchor | None = None
-        self._image_cache_len = 0
-        self._image_cache_count = 0
-        self._image_cache_shape: tuple[str, ...] = ()
         self._anchor_limit = int(getattr(config, "context_anchor_limit", 2000))
         self.cooldown = CompactionCooldown()
         self.image_costs = ImageTokenCost(
@@ -88,16 +188,24 @@ class ContextManager:
         self.hygiene = float(getattr(config, "hygiene_threshold", 0.85))
         self.last_cached_tokens: int | None = None
         self.last_input_tokens: int | None = None
-        self._cache_len = 0
-        self._cache_estimate = 0
-        self._cache_anchor: tuple[str, int, str, int, float] | None = None
+        # Bounded prefix of (scalar_snapshot | None, serialized_chars)
+        # records. Nested payloads keep None and are always re-serialized so
+        # in-place mutations cannot go stale; rows past the count/char bounds
+        # are priced fresh without retaining their strings.
+        self._entries: list[
+            tuple[tuple[dict[Any, Any], bool] | None, int]] = []
         self.incremental_hits = 0
 
     def set_model(self, model: str) -> None:
-        """Recompute an inferred context window after a fallback model swap."""
+        """Recompute an inferred window and drop stale provider estimates.
+
+        A fallback/primary swap changes tokenization and cache scope even when
+        CONTEXT_WINDOW fixes the window, so the anchor, cached shapes, and
+        provider cache-hit statistics must always be invalidated.
+        """
         if not getattr(self.config, "context_window", 0):
             self.window = self._infer_window(model)
-            self.anchor = None
+        self.invalidate_history()
 
     @staticmethod
     def _infer_window(model: str) -> int:
@@ -118,75 +226,86 @@ class ContextManager:
         """Estimated input tokens, calibrated when the provider supplies usage."""
         return self._estimate(messages)
 
+    def _tokens_from_chars(self, chars: int) -> int:
+        return max(1, int(chars / 4 * self.calibration))
+
+    def _refresh_estimate_entries(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[int, bool]:
+        """Validate/extend the bounded per-message cache and return totals.
+
+        Exact serialized character lengths (including the list brackets and
+        ``", "`` separators) are accumulated, and token rounding happens once
+        in the caller. Ordinary scalar messages reuse immutable snapshots;
+        nested payloads are re-serialized every call so in-place edits are
+        detected without probabilistic hashes or content copies. Only a
+        bounded prefix is retained; excess rows are still priced exactly.
+        """
+        entries = self._entries
+        previous_len = len(entries)
+        total_chars = 2 if not messages else 2 * len(messages)
+        reused = False
+        retained_chars = 0
+        retained_count = 0
+        retain = True
+        for index, message in enumerate(messages):
+            cached = entries[index] if index < previous_len else None
+            if (cached is not None and cached[0] is not None
+                    and _scalar_snapshot_matches(cached[0], message)):
+                entry = cached
+                reused = True
+            else:
+                snapshot = _scalar_snapshot(message)
+                # Mutable/nested content is always priced fresh.
+                entry = (snapshot, _message_json_chars(message))
+            total_chars += entry[1]
+            if retain and retained_count < _CACHE_MAX_ENTRIES:
+                if entry[0] is None or retained_chars + entry[1] <= _CACHE_MAX_CHARS:
+                    if index < len(entries):
+                        entries[index] = entry
+                    else:
+                        entries.append(entry)
+                    retained_count += 1
+                    if entry[0] is not None:
+                        retained_chars += entry[1]
+                else:
+                    retain = False
+            else:
+                retain = False
+        if len(entries) > retained_count:
+            del entries[retained_count:]
+        return (total_chars,
+                reused and previous_len > 0 and len(messages) >= previous_len)
+
     def _estimate(self, messages: list[dict[str, Any]]) -> int:
         if self.anchor is not None and self.anchor.applies(messages):
-            return self.anchor.estimate(messages)
-        # Append-only conversations are the common case: estimate the cached
-        # prefix once and only price the new tail. A changed prefix or system
-        # message (or a new calibration) falls back to a full estimate.
-        if self._cache_anchor is not None and len(messages) >= self._cache_len:
-            anchor = messages[self._cache_len - 1] if self._cache_len else None
-            if anchor is not None:
-                prefix = messages[0]
-                key = (
-                    str(anchor.get("role") or ""),
-                    hash(str(anchor.get("content") or "")),
-                    str(prefix.get("role") or ""),
-                    hash(str(prefix.get("content") or "")),
-                    self.calibration,
-                )
-                if key == self._cache_anchor:
-                    tail = messages[self._cache_len:]
-                    total = self._cache_estimate + (
-                        estimate_tokens(tail, self.calibration) if tail else 0)
-                    self.incremental_hits += 1
-                    return total
-        total = estimate_tokens(messages, self.calibration)
-        if messages:
-            last, first = messages[-1], messages[0]
-            self._cache_anchor = (
-                str(last.get("role") or ""),
-                hash(str(last.get("content") or "")),
-                str(first.get("role") or ""),
-                hash(str(first.get("content") or "")),
-                self.calibration,
-            )
-            self._cache_len = len(messages)
-            self._cache_estimate = total
-        return total
+            tail = messages[self.anchor.count:]
+            delta = int(_serialized_chars(tail) / 4) if tail else 0
+            return self.anchor.prompt_tokens + self.anchor.completion_tokens + delta
+        total_chars, reused = self._refresh_estimate_entries(messages)
+        if reused:
+            self.incremental_hits += 1
+        return self._tokens_from_chars(total_chars)
 
     def _reset_estimate(self) -> None:
-        self._cache_anchor = None
-        self._cache_len = 0
-        self._cache_estimate = 0
-        self._image_cache_len = 0
-        self._image_cache_count = 0
-        self._image_cache_shape = ()
+        self._entries = []
 
     def reset_estimate(self) -> None:
-        """Drop the append-only estimate cache, keeping the usage anchor."""
+        """Drop cached estimate entries, keeping the usage anchor."""
         self._reset_estimate()
 
     def invalidate_history(self) -> None:
-        """Drop caches after history replacement, rewind or session switching.
+        """Drop cached estimates and provider cache stats after history changes.
 
-        Append-only updates are detected automatically. Replacing or mutating
-        messages in place cannot be detected without rescanning every row, so
-        callers that rewind, redo, compact or swap sessions must say so.
+        Row edits and appends are detected automatically by the estimate
+        cache. Rewind, redo, compaction, session switching, and model/route
+        changes still replace the provider-visible history or cache scope, so
+        the anchor, retained snapshots, and cache-hit statistics are cleared.
         """
         self.anchor = None
+        self.last_cached_tokens = None
+        self.last_input_tokens = None
         self._reset_estimate()
-
-    @staticmethod
-    def _image_shape(message: dict[str, Any]) -> tuple[str, ...]:
-        content = message.get("content")
-        if not isinstance(content, list):
-            return ()
-        return tuple(
-            "image" if isinstance(block, dict)
-            and block.get("type") in {"image", "image_url"} else "other"
-            for block in content
-        )
 
     def stats(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         used = self._estimate(messages)
@@ -207,8 +326,14 @@ class ContextManager:
         cached = usage.get("cached_tokens")
         if type(cached) is int and cached >= 0:
             self.last_cached_tokens = cached
+        else:
+            # Missing/invalid cache data must not leave the previous route's
+            # cache-hit statistics influencing cache-aware compaction.
+            self.last_cached_tokens = None
         if type(actual) is int and actual >= 0:
             self.last_input_tokens = actual
+        else:
+            self.last_input_tokens = None
         guess = self._estimate(messages)
         if actual and guess and 0.5 <= actual / guess <= 2.5:
             self.calibration = 0.9 * self.calibration + 0.1 * (actual / guess)
@@ -227,21 +352,10 @@ class ContextManager:
                 self.anchor = None
 
     def _image_count(self, messages: list[dict[str, Any]]) -> int:
-        last_shape = self._image_shape(messages[-1]) if messages else ()
-        # A same-length replacement or an image added to the newest message
-        # changes its shape and must be recounted. Truncation always resets.
-        if (len(messages) < self._image_cache_len
-                or (len(messages) == self._image_cache_len
-                    and last_shape != self._image_cache_shape)):
-            self._image_cache_len = 0
-            self._image_cache_count = 0
-        count = self._image_cache_count
-        for message in messages[self._image_cache_len:]:
-            count += self._image_shape(message).count("image")
-        self._image_cache_len = len(messages)
-        self._image_cache_count = count
-        self._image_cache_shape = last_shape
-        return count
+        # Count directly instead of re-serializing history: content lists are
+        # always inspected, so same-length/in-place image edits cannot go
+        # stale and calibrate never pays a second full JSON serialization.
+        return sum(_message_images(message) for message in messages)
 
     # ------------------------------------------------------------------ #
     def fit(self, messages: list[dict[str, Any]], emit: Callable | None = None, *,

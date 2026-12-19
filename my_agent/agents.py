@@ -267,6 +267,29 @@ def agent_dirs(config: Any) -> list[tuple[Path, str]]:
     return dirs
 
 
+def agent_signature(config: Any) -> tuple[tuple[Any, ...], ...]:
+    """Cheap stat signature for Markdown agent definitions.
+
+    Includes the precedence source and file identity/metadata so content
+    edits, replacements (inode changes), and added/removed files invalidate
+    caches without reading each definition on every check.
+    """
+    if config is None:
+        return ()
+    entries = []
+    for directory, source in agent_dirs(config):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.md")):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            entries.append((source, str(path), info.st_ino, info.st_size,
+                            info.st_ctime_ns, info.st_mtime_ns))
+    return tuple(entries)
+
+
 class AgentRegistry:
     """Built-in + loaded custom agent definitions."""
 
@@ -300,17 +323,9 @@ class AgentRegistry:
                 self.agents[definition.name] = definition
 
     def refresh_if_changed(self) -> None:
-        # Cheap stat signature: reload only when a file appeared/disappeared.
-        signature = []
-        if self.config is not None:
-            for directory, _ in agent_dirs(self.config):
-                if directory.is_dir():
-                    for path in sorted(directory.glob("*.md")):
-                        try:
-                            signature.append((str(path), path.stat().st_mtime_ns))
-                        except OSError:
-                            continue
-        new_signature = tuple(signature)
+        # Cheap stat signature: reload only when a file appeared/disappeared
+        # or changed.
+        new_signature = agent_signature(self.config)
         if getattr(self, "_signature", None) != new_signature:
             self._signature = new_signature
             self.reload()

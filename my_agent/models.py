@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -21,6 +22,41 @@ from .auth import AuthStore
 from .llm import OPENAI_COMPATIBLE
 from .model_defaults import BUNDLED_MODELS
 from .providers import usable_model
+from .session import LOCK_EX, _file_lock
+
+_CACHE_LOCK = threading.Lock()
+_CACHE_INFLIGHT_LOCK = threading.Lock()
+_CACHE_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
+_CACHE_WAIT_SECONDS = 15.0
+
+
+def _clean_models(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item.strip() for item in value
+            if isinstance(item, str) and item.strip()]
+
+
+def _cache_at(value: Any, now: float) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        at = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(at) or at <= 0 or at > now:
+        return 0.0
+    return at
+
+
+def _cache_entry(value: Any, now: float) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    models = _clean_models(value.get("models"))
+    if not models:
+        return None
+    return {"models": models, "at": _cache_at(value.get("at"), now)}
+
 
 PROVIDER_NAMES = {
     "nim": "NVIDIA NIM",
@@ -228,17 +264,53 @@ class ModelCatalog:
         self.state_path = base / "model_choice_state.json"
         self.cache_path = base / "model_catalog.json"
         self.state = self._read(self.state_path, {"recent": [], "favorites": []})
-        self.cache = self._read(self.cache_path, {})
+        self.cache = self._load_cache(self.cache_path)
         self.errors: dict[str, str] = {}
-        self._lock = threading.Lock()
+        self._lock = _CACHE_LOCK
 
     @staticmethod
     def _read(path: Path, default: dict) -> dict:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (OSError, ValueError):
             return dict(default)
         return data if isinstance(data, dict) else dict(default)
+
+    @classmethod
+    def _load_cache(cls, path: Path, now: float | None = None) -> dict[str, dict]:
+        raw = cls._read(path, {})
+        current = time.time() if now is None else now
+        cache: dict[str, dict] = {}
+        for provider, value in raw.items():
+            if not isinstance(provider, str) or not provider:
+                continue
+            entry = _cache_entry(value, current)
+            if entry is not None:
+                cache[provider] = entry
+        return cache
+
+    def _reload_cache(self) -> None:
+        self.cache = self._load_cache(self.cache_path)
+
+    def _merge_cache(self, updates: dict[str, list[str]], *,
+                     append: bool = False) -> None:
+        cleaned = {str(provider): _clean_models(models)
+                   for provider, models in updates.items()}
+        cleaned = {provider: models for provider, models in cleaned.items()
+                   if provider and models}
+        if not cleaned:
+            return
+        lock_path = self.cache_path.with_suffix(".lock")
+        with self._lock, _file_lock(lock_path, LOCK_EX):
+            now = time.time()
+            disk = self._load_cache(self.cache_path, now=now)
+            for provider, models in cleaned.items():
+                if append:
+                    existing = list((disk.get(provider) or {}).get("models") or [])
+                    models = existing + [item for item in models if item not in existing]
+                disk[provider] = {"models": models, "at": now}
+            self._write(self.cache_path, disk)
+            self.cache = disk
 
     def _write(self, path: Path, data: dict) -> None:
         from .tools.common import atomic_write_text
@@ -281,33 +353,55 @@ class ModelCatalog:
         self._remember(model)
 
     def set_models(self, provider: str, models: list[str]) -> None:
-        if not models:
+        cleaned = _clean_models(models)
+        if not cleaned:
             return
-        with self._lock:
-            self.cache[provider] = {"models": list(models), "at": time.time()}
-            self._write(self.cache_path, self.cache)
+        self._merge_cache({provider: cleaned})
 
     def add_model(self, provider: str, model: str) -> None:
         spec = next((item for item in provider_specs(self.config)
                      if item.id == provider), None)
         if spec is None or not self.is_connected(spec):
             raise ValueError("Connect the provider before adding a model.")
-        models = self._cache_models(provider)
-        if model not in models:
-            models.append(model)
-        self.set_models(provider, models)
+        self._merge_cache({provider: [model]}, append=True)
 
     def _cache_models(self, provider: str) -> list[str]:
-        entry = self.cache.get(provider) or {}
-        return list(entry.get("models") or [])
+        entry = _cache_entry(self.cache.get(provider), time.time())
+        return list(entry["models"]) if entry else []
 
     def ensure(self, provider: str, ttl: float = 3600.0) -> None:
-        if self.is_stale(provider, ttl):
-            self.refresh([provider])
+        if not self.is_stale(provider, ttl):
+            return
+        key = (str(self.cache_path.resolve()), str(provider))
+        event: threading.Event | None = None
+        with _CACHE_INFLIGHT_LOCK:
+            current = _CACHE_INFLIGHT.get(key)
+            if current is None:
+                current = threading.Event()
+                _CACHE_INFLIGHT[key] = current
+                leader = True
+            else:
+                event = current
+                leader = False
+        if not leader:
+            event.wait(_CACHE_WAIT_SECONDS)
+            self._reload_cache()
+            return
+        try:
+            self._reload_cache()
+            if self.is_stale(provider, ttl):
+                self.refresh([provider])
+        finally:
+            with _CACHE_INFLIGHT_LOCK:
+                _CACHE_INFLIGHT.pop(key, None)
+            current.set()
 
     def is_stale(self, provider: str, ttl: float) -> bool:
-        entry = self.cache.get(provider) or {}
-        return not entry.get("models") or time.time() - float(entry.get("at") or 0) > ttl
+        now = time.time()
+        entry = _cache_entry(self.cache.get(provider), now)
+        if entry is None:
+            return True
+        return entry["at"] <= 0 or now - entry["at"] > ttl
 
     def refresh(self, providers: list[str] | None = None,
                 max_workers: int = 4, timeout: float = 12.0,
@@ -373,11 +467,7 @@ class ModelCatalog:
                         except Exception:  # noqa: BLE001
                             pass
         if updates:
-            with self._lock:
-                now = time.time()
-                for provider, models in updates.items():
-                    self.cache[provider] = {"models": models, "at": now}
-                self._write(self.cache_path, self.cache)
+            self._merge_cache(updates)
         # Exact effort levels come from the public models.dev catalog, not the
         # provider's model-id-only response. Refresh it with the model list.
         try:
@@ -419,10 +509,11 @@ class ModelCatalog:
                 add(f"{spec.id}/{name}", key_set, "bundled")
             if not self.is_connected(spec):
                 continue
-            entry = self.cache.get(spec.id) or {}
-            cached = list(entry.get("models") or [])
-            age = now - float(entry.get("at") or 0)
-            live_fresh = bool(cached) and age <= ttl
+            entry = _cache_entry(self.cache.get(spec.id), now)
+            cached = list(entry["models"]) if entry else []
+            at = entry["at"] if entry else 0.0
+            age = now - at
+            live_fresh = bool(cached) and at > 0 and age <= ttl
             for name in spec.models:
                 add(f"{spec.id}/{name}", key_set, "discovered",
                     stale=not live_fresh)

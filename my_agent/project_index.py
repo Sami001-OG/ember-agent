@@ -1,7 +1,7 @@
 """Persistent, compact project index with task-relevant retrieval.
 
 Built from the stdlib AST — no LSP server or native parser required. Only
-changed files are re-parsed (mtime/size check), and the index is keyed by
+changed files are re-parsed (mtime_ns/size check), and the index is keyed by
 workspace root so one SQLite file can serve several projects.
 """
 
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS files (
     root TEXT NOT NULL,
     path TEXT NOT NULL,
     mtime REAL NOT NULL,
+    mtime_ns INTEGER,
     size INTEGER NOT NULL,
     symbols TEXT NOT NULL,
     imports TEXT NOT NULL,
@@ -29,6 +30,8 @@ CREATE TABLE IF NOT EXISTS files (
     PRIMARY KEY (root, path)
 )
 """
+_SQLITE_TIMEOUT = 5.0
+_BUSY_TIMEOUT_MS = 5000
 
 
 class ProjectIndex:
@@ -36,9 +39,34 @@ class ProjectIndex:
         self.db_path = db_path
         self.root = Path(root).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with closing(self._connect()) as conn:
             with conn:
                 conn.execute(_SCHEMA)
+                self._migrate(conn)
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+        if "mtime_ns" in columns:
+            return
+        try:
+            conn.execute("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")
+        except sqlite3.OperationalError:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "mtime_ns" not in columns:
+                raise
 
     @staticmethod
     def _parse(path: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
@@ -71,40 +99,50 @@ class ProjectIndex:
 
     def build(self, force: bool = False) -> dict[str, int]:
         root_key = str(self.root)
-        current: dict[str, tuple[float, int]] = {}
+        current: dict[str, tuple[int, int]] = {}
         for path in iter_files(self.root, IgnoreMatcher(self.root), "*.py"):
             try:
                 stat = path.stat()
             except OSError:
                 continue
-            current[path.relative_to(self.root).as_posix()] = (stat.st_mtime, stat.st_size)
+            current[path.relative_to(self.root).as_posix()] = (
+                stat.st_mtime_ns, stat.st_size)
+        with closing(self._connect()) as conn:
+            existing = {
+                path: (mtime_ns, size)
+                for path, mtime_ns, size in conn.execute(
+                    "SELECT path, mtime_ns, size FROM files WHERE root=?",
+                    (root_key,))
+            }
+        pending: list[tuple[Any, ...]] = []
         updated = 0
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            with conn:
-                existing = {
-                    path: (mtime, size)
-                    for path, mtime, size in conn.execute(
-                        "SELECT path, mtime, size FROM files WHERE root=?",
-                        (root_key,))
-                }
-                for rel, stamp in current.items():
-                    if existing.get(rel) == stamp and not force:
-                        continue
-                    symbols, imports, entrypoint = self._parse(self.root / rel)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)",
-                        (root_key, rel, stamp[0], stamp[1], json.dumps(symbols),
-                         json.dumps(imports), int(entrypoint)))
-                    updated += 1
-                removed = existing.keys() - current.keys()
-                if removed:
-                    conn.executemany(
-                        "DELETE FROM files WHERE root=? AND path=?",
-                        ((root_key, rel) for rel in removed))
+        for rel, stamp in current.items():
+            if existing.get(rel) == stamp and not force:
+                continue
+            symbols, imports, entrypoint = self._parse(self.root / rel)
+            mtime_ns, size = stamp
+            pending.append((
+                root_key, rel, mtime_ns / 1_000_000_000, mtime_ns, size,
+                json.dumps(symbols), json.dumps(imports), int(entrypoint)))
+            updated += 1
+        removed = existing.keys() - current.keys()
+        if pending or removed:
+            with closing(self._connect()) as conn:
+                with conn:
+                    if pending:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO files "
+                            "(root, path, mtime, mtime_ns, size, symbols, "
+                            "imports, entrypoint) VALUES (?,?,?,?,?,?,?,?)",
+                            pending)
+                    if removed:
+                        conn.executemany(
+                            "DELETE FROM files WHERE root=? AND path=?",
+                            ((root_key, rel) for rel in removed))
         return {"files": len(current), "updated": updated}
 
     def _rows(self) -> list[tuple[str, str, str, int]]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with closing(self._connect()) as conn:
             return list(conn.execute(
                 "SELECT path, symbols, imports, entrypoint FROM files WHERE root=?",
                 (str(self.root),)))
