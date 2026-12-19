@@ -6,7 +6,11 @@ are best-effort: a tracing failure must never break the agent.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import math
+import secrets
 import time
 from collections import Counter
 from pathlib import Path
@@ -14,6 +18,14 @@ from typing import Any
 
 from .safety import scrub
 from .session import Session
+
+
+def _canonical_args(args: Any) -> str:
+    try:
+        return json.dumps(args or {}, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), default=str)
+    except (TypeError, ValueError, RecursionError):
+        return repr(args)
 
 
 class TraceRecorder:
@@ -29,6 +41,22 @@ class TraceRecorder:
         self.rotations = 0
         self.notice = ""
         self._notify = notify
+        # Created lazily on the first enabled tool call and never persisted.
+        # The key lets analysis compare full arguments without leaking them;
+        # the scope id separates recorder instances appending to one trace.
+        self._args_key: bytes | None = None
+        self._digest_scope = ""
+
+    def _digest_identity(self) -> tuple[bytes, str]:
+        if self._args_key is None:
+            self._args_key = secrets.token_bytes(32)
+            self._digest_scope = secrets.token_hex(8)
+        return self._args_key, self._digest_scope
+
+    def _args_digest(self, args: Any, key: bytes) -> str:
+        canonical = _canonical_args(args)
+        return hmac.new(key, canonical.encode("utf-8", "replace"),
+                        hashlib.sha256).hexdigest()[:32]
 
     def _rotate(self) -> None:
         previous = self.path.with_name(self.path.name + ".1")
@@ -118,7 +146,12 @@ class TraceRecorder:
         self.tool_calls += 1
         if not ok:
             self.errors += 1
+        if not self.enabled:
+            return
+        key, scope = self._digest_identity()
         self._write({"type": "tool", "step": step, "name": name,
+                     "digest_scope": scope,
+                     "args_digest": self._args_digest(args, key),
                      "duration": round(duration, 3), "ok": bool(ok),
                      "args": _brief(args), "result_chars": len(result or ""),
                      "result": (result or "")[:400]})
@@ -142,8 +175,12 @@ def _brief(args: dict, limit: int = 400) -> dict:
     return dict(list(out.items())[:12])
 
 
+def _valid_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
 def analyze(path: Path) -> dict[str, Any]:
-    """Summarise a trace: calls, retries, repeats, files and failures."""
+    """Summarise a trace: calls, retries, repeats, files, failures and economics."""
     rows: list[dict] = []
     if not Path(path).exists():
         return {"error": f"no trace at {path}"}
@@ -162,8 +199,10 @@ def analyze(path: Path) -> dict[str, Any]:
     models = [row for row in rows if row.get("type") == "model"]
     tools = [row for row in rows if row.get("type") == "tool"]
     names = Counter(str(row.get("name")) for row in tools)
+    # Legacy repeat count intentionally stays cross-turn and brief-based.
     signatures = Counter(
-        f"{row.get('name')}:{json.dumps(row.get('args') or {}, sort_keys=True)}"
+        f"{row.get('name')}:"
+        f"{json.dumps(row.get('args') or {}, sort_keys=True, default=str)}"
         for row in tools)
     files = sorted({str((row.get("args") or {}).get("path"))
                     for row in tools
@@ -185,29 +224,113 @@ def analyze(path: Path) -> dict[str, Any]:
     interrupted_attempts = sum(int(row.get("attempts", 0)) for row in interrupted)
     def total(key: str, records: list[dict] = usage) -> int | float | None:
         # Don't replace absent provider measurements with local estimates.
-        if interrupted_attempts or not records or not all(key in record for record in records):
+        if interrupted_attempts or not records:
             return None
-        if key == "provider_cost_usd":
-            return sum(float(record[key]) for record in records)
-        return sum(int(record[key]) for record in records)
+        if key == "uncached_input_tokens":
+            result = 0
+            for record in records:
+                prompt = record.get("prompt_tokens")
+                cached = record.get("cached_tokens")
+                if (not _valid_count(prompt) or not _valid_count(cached)
+                        or cached > prompt):
+                    return None
+                result += prompt - cached
+            return result
+        if key == "total_tokens":
+            result = 0
+            for record in records:
+                prompt = record.get("prompt_tokens")
+                completion = record.get("completion_tokens")
+                if not _valid_count(prompt) or not _valid_count(completion):
+                    return None
+                # Reasoning is already a subset of completion where reported.
+                result += prompt + completion
+            return result
+        if key != "provider_cost_usd":
+            values: list[int] = []
+            for record in records:
+                if key not in record:
+                    return None
+                value = record[key]
+                if (type(value) not in (int, float)
+                        or not math.isfinite(float(value)) or value < 0
+                        or int(value) != value):
+                    return None
+                values.append(int(value))
+            return sum(values)
+        values_cost: list[float] = []
+        for record in records:
+            if key not in record:
+                return None
+            value = record[key]
+            if (type(value) not in (int, float)
+                    or not math.isfinite(float(value)) or value < 0):
+                return None
+            values_cost.append(float(value))
+        return sum(values_cost)
 
     usage_keys = ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens")
+    all_usage_keys = usage_keys + ("uncached_input_tokens", "total_tokens")
     work = phases.get("work", [])
     maintenance = [record for phase, records in phases.items() if phase != "work"
                    for record in records]
     cache_groups = {"first_work": work[:1], "later_work": work[1:],
                     "maintenance": maintenance}
+    usage_totals = {key: total(key) for key in all_usage_keys}
+    phase_summaries = {
+        phase: {"calls": len(records),
+                "usage": {key: total(key, records) for key in all_usage_keys}}
+        for phase, records in phases.items()}
+    cache_group_summaries = {
+        group: {"calls": len(records), **{
+            key: total(key, records) for key in (
+                "prompt_tokens", "cached_tokens", "uncached_input_tokens")}}
+        for group, records in cache_groups.items()}
+
+    tool_volume: dict[str, dict[str, Any]] = {}
+    for row in tools:
+        name = str(row.get("name") or "unknown")
+        stat = tool_volume.setdefault(name, {"chars": 0, "calls": 0, "unknown": False})
+        stat["calls"] += 1
+        chars = row.get("result_chars")
+        if _valid_count(chars):
+            stat["chars"] += chars
+        else:
+            stat["unknown"] = True
+    ranked_tools = sorted(
+        tool_volume.items(),
+        key=lambda item: (item[1]["unknown"], -item[1]["chars"],
+                          -item[1]["calls"], item[0]))
+    tool_result_chars_by_tool = {
+        name: (None if stat["unknown"] else stat["chars"])
+        for name, stat in ranked_tools[:12]
+    }
+    if not tools:
+        repeated_call_candidates: int | None = 0
+    else:
+        digest_counts: Counter[tuple[str, str, str]] = Counter()
+        for row in tools:
+            digest = row.get("args_digest")
+            if not (isinstance(digest, str) and 0 < len(digest) <= 128):
+                repeated_call_candidates = None
+                break
+            scope = row.get("digest_scope")
+            scope = scope[:64] if isinstance(scope, str) and scope else ""
+            digest_counts[(scope, str(row.get("name")), digest)] += 1
+        else:
+            repeated_call_candidates = sum(count - 1
+                                           for count in digest_counts.values()
+                                           if count > 1)
+
     return {
         "path": str(path),
-        "usage": {key: total(key) for key in usage_keys},
+        "usage": usage_totals,
         "auxiliary_failures": len(auxiliary_failures),
         "provider_cost_usd": total("provider_cost_usd"),
-        "phases": {phase: {"calls": len(records),
-                           "usage": {key: total(key, records) for key in usage_keys}}
-                   for phase, records in phases.items()},
-        "cache_groups": {group: {"calls": len(records), **{
-            key: total(key, records) for key in ("prompt_tokens", "cached_tokens")}}
-                         for group, records in cache_groups.items()},
+        "phases": phase_summaries,
+        "cache_groups": cache_group_summaries,
+        "tool_result_chars_by_tool": tool_result_chars_by_tool,
+        "repeated_call_candidates": repeated_call_candidates,
         "model_finish_reasons": dict(Counter(row["finish_reason"] for row in models
                                              if row.get("finish_reason"))),
         "stop_reason": finish.get("stop_reason", ""),
@@ -219,7 +342,10 @@ def analyze(path: Path) -> dict[str, Any]:
                                    for row in models),
         "compactions": sum(row.get("type") == "compaction" for row in rows),
         "tool_calls": len(tools),
-        "tool_result_chars": sum(int(row.get("result_chars") or 0) for row in tools),
+        "tool_result_chars": (
+            sum(row["result_chars"] for row in tools)
+            if all(_valid_count(row.get("result_chars")) for row in tools)
+            else None),
         "tool_errors": sum(1 for row in tools if not row.get("ok")),
         "retries": (sum(int(row.get("retries") or 0) for row in models)
                     + sum(int(row.get("failed_retries") or 0) for row in interrupted)),

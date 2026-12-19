@@ -214,6 +214,12 @@ Ember places reusable tool instructions and policy before changing project detai
 2. Check `/context` for window usage, `/usage` for model-level token and cost data, and `/stats 7` or `ember stats --days 7 --json` for totals. `/compact` summarizes history when needed; rewriting history can reduce reuse.
 3. Use `ember trajectory --stats` for the latest trace. `TRACE_REQUEST_CACHE=1` adds request-layout diagnostics. Matching prefixes show reuse opportunities, not proof of a provider hit.
 
+Trace statistics include uncached input by phase and the largest tool results
+by character count. `repeated_call_candidates` counts calls with identical
+arguments to the same tool within a turn. A repeat may be necessary after an
+edit. Older traces without full-argument fingerprints report this as unknown.
+Tool characters measure output volume before model formatting, not billed tokens.
+
 | Setting | Behavior |
 |---|---|
 | `PROMPT_CACHE=1` | Enables Ember's portable prompt layout and supported cache hints. Setting `0` cannot turn off automatic caching on a provider's servers. |
@@ -282,7 +288,7 @@ Ember reads `.env` in the launch directory. Start with just the settings you nee
 
 Saved keys are local to your account, normally in `~/.config/ember/auth.json` (`EMBER_AUTH_FILE` overrides it). Keep keys out of prompts, screenshots and commits. `NIM_API_KEY` can supply credentials for the bundled routes. Use `/connect` to enroll providers for additional models.
 
-Prompts, selected context and tool results can reach the selected provider and configured fallbacks. Automatic session naming uses the first prompt. Catalog refresh can contact providers and models.dev; `MODEL_AUTO_FETCH=0` disables automatic model fetching. Web tools, MCP and extensions can contact their own services.
+Prompts, selected context and tool results can reach the selected provider and configured fallbacks. By default, Ember sends the first prompt in a separate request to name the session. Set `EMBER_LOCAL_SESSION_TITLES=1` to use a local first-prompt title and skip that request. Catalog refresh can contact providers and models.dev; `MODEL_AUTO_FETCH=0` disables automatic model fetching. Web tools, MCP and extensions can contact their own services.
 
 Keep `.env`, `.sessions/`, `.context_dumps/`, checkpoints, memory, traces and exports private. Session files can include reasoning and tool output. Review even redacted exports before sharing.
 

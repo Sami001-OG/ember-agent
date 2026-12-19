@@ -253,6 +253,61 @@ def _adaptive_effort(config: Any) -> bool:
     return bool(adaptive and getattr(config, "reasoning_effort_auto", True))
 
 
+_NATIVE_RESULT_TOOLS = frozenset({
+    "read_file", "glob", "grep", "list_directory", "patch", "write_file",
+})
+_JSON_STRING_OR_SEP_WS = re.compile(
+    r'"(?:\\.|[^"\\])*"|(?<=[,:])[ \t\r\n]+|[ \t\r\n]+(?=[,:])')
+
+
+def _strip_json_separator_whitespace(text: str) -> str:
+    """Drop JSON whitespace around ',' and ':' while preserving raw tokens."""
+    return _JSON_STRING_OR_SEP_WS.sub(
+        lambda match: match.group(0) if match.group(0).startswith('"') else "",
+        text)
+
+
+def _strip_read_file_padding(
+        data: dict[str, Any]) -> dict[str, Any] | None:
+    """Remove verified width-5 line-number padding from decoded read_file text."""
+    content = data.get("content")
+    offset = data.get("offset")
+    if not isinstance(content, str):
+        return None
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        return None
+    lines = content.split("\n")
+    changed = False
+    for index, line in enumerate(lines):
+        digits = str(offset + index + 1)
+        pad = max(0, 5 - len(digits))
+        prefix = " " * pad + digits + " | "
+        if pad and line.startswith(prefix):
+            lines[index] = line[pad:]
+            changed = True
+    if not changed:
+        return None
+    return {**data, "content": "\n".join(lines)}
+
+
+def _economize_native_result(name: str, result: str) -> str:
+    """Losslessly trim separator whitespace and verified read_file padding."""
+    try:
+        data = json.loads(result)
+        if (not isinstance(data, dict) or "error" in data
+                or data.get("ok") is False or data.get("cached") is True):
+            return result
+        if json.dumps(data, ensure_ascii=False) != result:
+            return _strip_json_separator_whitespace(result)
+        if name == "read_file":
+            stripped = _strip_read_file_padding(data)
+            if stripped is not None:
+                data = stripped
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, RecursionError, TypeError):
+        return result
+
+
 class Agent:
     # Child-agent completions are untrusted data, never user steering. Store
     # the marker with each note and bound both the payload and the queue.
@@ -2995,7 +3050,11 @@ class Agent:
     def _model_tool_result(name: str, result: str, *, compact: bool = False) -> str:
         """Keep volatile and redundant output out of new prompt messages."""
         if name not in {"terminal", "verify"}:
-            return compact_json_text(result) if compact else result
+            if compact:
+                return compact_json_text(result)
+            if name in _NATIVE_RESULT_TOOLS:
+                return _economize_native_result(name, result)
+            return result
         try:
             report = json.loads(result)
         except (json.JSONDecodeError, TypeError):
@@ -3182,7 +3241,7 @@ class Agent:
             return ""
         text = (
             "Current workspace files (read-only names, no contents):\n"
-            + json.dumps(names, ensure_ascii=False)
+            + json.dumps(names, ensure_ascii=False, separators=(",", ":"))
             + "\nUse these paths for initial reads; avoid separate directory "
               "listings unless this map is insufficient."
         )

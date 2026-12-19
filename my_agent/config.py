@@ -550,8 +550,11 @@ def load_config() -> Config:
     if errors:
         raise ValueError("; ".join(errors))
     config = Config()
-    # Hardcoded on: every real CLI/TUI session gets an AI-assigned name.
-    config.ai_session_names = True
+    # Enabled by default: every real CLI/TUI session gets an AI-assigned name
+    # unless the explicit local-title opt-in keeps the deterministic first-prompt
+    # title. Legacy AI_SESSION_NAMES remains ignored.
+    config.ai_session_names = (
+        os.getenv("EMBER_LOCAL_SESSION_TITLES", "").strip() != "1")
     if os.getenv("EMBER_SKIP_PERMISSIONS", "").lower() in {"1", "true", "yes", "on"}:
         config.dangerously_skip_permissions = True
         config.autonomy_mode = "auto"
