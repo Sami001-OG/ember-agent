@@ -181,9 +181,33 @@ class SubagentScreen(ModalScreen[None]):
 
     def action_steer_agent(self) -> None:
         manager = self._manager()
-        if manager is None or self._record() is None:
+        record = self._record()
+        if manager is None or record is None:
             return
         target = self.agent_id
+        if record.status in {"done", "failed", "cancelled", "timeout"}:
+            def continue_run(value: str) -> None:
+                if not value:
+                    return
+                from ..activity import AgentLineage
+
+                lineage = AgentLineage(
+                    str(record.parent_id or "root"), None,
+                    record.root_id, max(0, record.depth - 1))
+                manager.run_one(
+                    lineage, value, agent_name=record.agent_name,
+                    session_id=record.id, background=True,
+                    parent_emit=lambda kind, data: self.app._to_app(
+                        self.app._on_event, kind, data),
+                    parent_ask=self.app._thread_ask,
+                    parent_session=getattr(self.app, "session", None))
+                self._refresh_view()
+
+            self.app.push_screen(
+                InputScreen("Continue subagent",
+                            "follow-up prompt (runs in background)"),
+                continue_run)
+            return
 
         def apply(value: str) -> None:
             if value and manager.steer(target, value):
@@ -282,10 +306,13 @@ class SubagentScreen(ModalScreen[None]):
         if data.get("paused"):
             status += " (paused)"
         head = "\n".join([
-            f"subagent · {_one_line(data.get('goal'), 100)}",
-            f"{status} · {data.get('model')} · lineage {lineage} · "
+            f"subagent · {data.get('agent') or 'general'} · "
+            f"{_one_line(data.get('goal'), 100)}",
+            f"{status} · {data.get('model')} · session "
+            f"{data.get('session_id') or data.get('id')} · lineage {lineage} · "
             f"{float(data.get('elapsed') or 0):.1f}s · {data.get('tokens', 0)} tokens · "
             f"cost {cost if cost is not None else 'unknown'}"
+            + (" · background" if data.get("background") else "")
             + (f" · children {len(children)}" if children else "")
             + (f" · {data.get('outcome')}" if data.get("outcome") else "")
             + (f" · checks {data.get('verification')}" if data.get("verification") else ""),

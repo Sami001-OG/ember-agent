@@ -275,12 +275,18 @@ class Config:
     activity_bar: bool = os.getenv("EMBER_ACTIVITY_BAR", "1") not in {"0", "false", "no"}
     # Subagent orchestration: lineage-capped fan-out (0 budgets disable).
     subagent_max_concurrency: int = _int("SUBAGENT_MAX_CONCURRENCY", 3)
-    subagent_max_depth: int = _int("SUBAGENT_MAX_DEPTH", 2)
+    subagent_max_depth: int = _int("SUBAGENT_MAX_DEPTH", 1)
     subagent_timeout: int = _int("SUBAGENT_TIMEOUT", 600)
     subagent_token_budget: int = _int("SUBAGENT_TOKEN_BUDGET", 0)
     subagent_cost_budget: float = _float("SUBAGENT_COST_BUDGET", 0.0)
     activity_retention: int = _int("ACTIVITY_RETENTION", 200)
     notify_command: str = os.getenv("EMBER_NOTIFY_COMMAND", "")
+    # Agent-interface fields: primary agent name/prompt and per-agent allowlist.
+    agent_name: str = os.getenv("EMBER_AGENT", "build").strip().lower() or "build"
+    agent_prompt: str = ""
+    allowed_tools: set[str] = field(default_factory=set)
+    wake_on_subagent: bool = field(default_factory=lambda: os.getenv(
+        "EMBER_WAKE_ON_SUBAGENT", "0").strip().lower() in {"1", "true", "yes", "on"})
     reduced_motion: bool = field(default_factory=lambda: os.getenv(
         "EMBER_REDUCED_MOTION", "").strip().lower() in {"1", "true", "yes", "on"}
         or os.getenv("EMBER_ANIMATIONS", "").strip().lower() in {"0", "off", "none", "false"})

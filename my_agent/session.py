@@ -291,6 +291,13 @@ class Session:
     # have no source; a nonempty title there is treated as manual.
     title_source: str = ""
     title_attempted: bool = False
+    # Agent-interface metadata: child sessions carry their lineage/agent.
+    parent_id: str = ""
+    root_id: str = ""
+    agent: str = ""
+    depth: int = 0
+    kind: str = "main"
+    status: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     created: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated: str = ""
@@ -314,12 +321,20 @@ class Session:
                                                repr=False, compare=False)
 
     @classmethod
-    def new(cls, storage_dir: Path, title: str = "") -> "Session":
+    def new(cls, storage_dir: Path, title: str = "", *,
+            session_id: str | None = None, parent_id: str = "",
+            root_id: str = "", agent: str = "", depth: int = 0,
+            kind: str = "main", status: str = "") -> "Session":
         storage_dir.mkdir(parents=True, exist_ok=True)
-        sid = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        sid = session_id or (datetime.now().strftime("%Y%m%d-%H%M%S")
+                             + "-" + uuid.uuid4().hex[:6])
+        if "/" in sid or "\\" in sid or sid in {".", ".."}:
+            raise ValueError("Invalid session id")
         return cls(id=sid, path=storage_dir / f"{sid}.json", title=title,
                    title_source="manual" if title else "",
-                   title_attempted=bool(title))
+                   title_attempted=bool(title), parent_id=parent_id,
+                   root_id=root_id, agent=agent, depth=max(0, int(depth)),
+                   kind=str(kind or "main"), status=str(status or ""))
 
     @classmethod
     def load(cls, storage_dir: Path, session_id: str) -> "Session":
@@ -410,7 +425,7 @@ class Session:
         return cls.load(storage_dir, rows[0]["id"])
 
     @classmethod
-    def list(cls, storage_dir: Path) -> list[dict[str, str]]:
+    def list(cls, storage_dir: Path, *, include_subagents: bool = False) -> list[dict[str, str]]:
         items = []
         def _mtime(p: Path) -> float:
             log = p.with_suffix(".jsonl")
@@ -427,6 +442,13 @@ class Session:
             except (ValueError, OSError):
                 continue
             if not _is_session(data):
+                continue
+            kind = str(data.get("kind") or "main")
+            legacy_title = str(data.get("title") or "")
+            if not include_subagents and (
+                    kind in {"subagent", "background"} or (
+                        "kind" not in data
+                        and legacy_title.startswith(("sub: ", "background: ")))):
                 continue
             messages = data.get("messages", [])
             extra = []
@@ -767,6 +789,13 @@ class Session:
             "created": self.created, "updated": updated,
             "todos": self.todos, "log_seq": sequence,
         }
+        if (self.parent_id or self.root_id or self.agent
+                or self.kind != "main" or self.depth or self.status):
+            payload.update({
+                "parent_id": self.parent_id, "root_id": self.root_id,
+                "agent": self.agent, "depth": self.depth,
+                "kind": self.kind, "status": self.status,
+            })
         temp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
         try:
             fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

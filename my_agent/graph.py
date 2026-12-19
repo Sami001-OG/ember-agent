@@ -295,6 +295,7 @@ class Agent:
         self.context = ContextManager(config, self.llm)
         self._schema_key: tuple | None = None
         self._schema_cache: list[dict[str, Any]] = []
+        self._pending_steer: list[str] = []
         self.mcp = MCPManager(config.mcp_config, config.workdir, config.max_output,
                               allow_stdio=config.sandbox != "required")
         mcp_enabled = not getattr(config, "_no_mcp", False)
@@ -651,6 +652,7 @@ class Agent:
             ask_user=ask_user, emit=emit, cancelled=cancelled,
             lineage=self.lineage, activity_hub=self.activity_hub,
             subagents=self.subagent_manager,
+            inject_note=lambda text: self._pending_steer.append(str(text)),
         )
         self.hooks.emit("session_start",
                         {"goal": goal[:500], "session": self.session.id}, ctx)
@@ -964,7 +966,11 @@ class Agent:
             nonlocal final_answer_only, ledger_evaluated, direct, aligned_context
             nonlocal repair_tests, repair_tests_passed, explicit_check_request
             applied = False
-            for note in steer() if steer else ():
+            notes = list(steer()) if steer else []
+            if self._pending_steer:
+                notes.extend(self._pending_steer)
+                self._pending_steer.clear()
+            for note in notes:
                 if not str(note).strip():
                     continue
                 repair_tests = None
@@ -1876,10 +1882,12 @@ class Agent:
                         resolved = {}
                 else:
                     tool = get(name)
+                allowed_set = getattr(self.config, "allowed_tools", set()) or set()
                 if model_led and tool is not None and (
                         not tool.available()
                         or ("all" not in self.config.toolsets
                             and tool.toolset not in self.config.toolsets)
+                        or (allowed_set and tool.name not in allowed_set)
                         or (name.startswith("mcp__") and name not in self.mcp.tools)):
                     tool = None
                 self._emit(emit, "tool_start", {
@@ -2853,9 +2861,32 @@ class Agent:
         return str(data.get("error") or "internal tool failure")[:300]
 
     # ------------------------------------------------------------------ #
+    def _subagent_tool_description(self) -> str:
+        """Available subagent agents, filtered by the parent agent's permission."""
+        from .agents import AgentRegistry
+
+        registry = AgentRegistry(self.config)
+        parent = registry.get(getattr(self.config, "agent_name", "build"))
+        allowed = []
+        for definition in registry.subagents(include_hidden=True):
+            if parent is not None and not parent.permits_subagent(definition.name):
+                continue
+            if definition.hidden and parent is not None \
+                    and not parent.permits_subagent(definition.name):
+                continue
+            allowed.append(definition)
+        if not allowed:
+            return "No subagent agents are available to this agent."
+        return "Available subagent agents:\n" + "\n".join(
+            f"- {item.name}: {item.description or 'no description'}"
+            for item in allowed)
+
     def _tool_schemas(self) -> list[dict[str, Any]]:
         """Reuse the stable tool schema list across model steps in a turn."""
+        allowed_tools = frozenset(getattr(self.config, "allowed_tools", set()) or ())
+        agent_name = getattr(self.config, "agent_name", "")
         key = (frozenset(self.config.toolsets),
+               allowed_tools, agent_name,
                getattr(self.config, "tool_catalog_mode", "all"),
                tuple(sorted(self.mcp.tools)),
                registry_revision())
@@ -2868,6 +2899,24 @@ class Agent:
                     if (not (name := schema["function"]["name"]).startswith("mcp__")
                         or name in self.mcp.tools)
                 ]
+            if allowed_tools:
+                self._schema_cache = [
+                    schema for schema in self._schema_cache
+                    if schema["function"]["name"] in allowed_tools
+                ]
+            extra = self._subagent_tool_description()
+            for schema in self._schema_cache:
+                function = schema.get("function") or {}
+                if function.get("name") in {"delegate_task", "delegate_tasks",
+                                            "subagent"}:
+                    function["description"] = (
+                        "Delegate focused work to an independent subagent with its "
+                        "own context window. Use only for independent subtasks "
+                        "that benefit from isolation or parallel execution; simple "
+                        "requests should be handled directly. `model` lets you "
+                        "choose any available provider/model for the child "
+                        "(defaults to the agent config or parent model).\n"
+                        + extra)
         return self._schema_cache
 
     def _workspace_map(self) -> str:
@@ -2930,6 +2979,12 @@ class Agent:
             else:
                 workspace.append("Project instructions (AGENTS.md):\n" + agents_text)
         tools = tools_for(self.config.toolsets)
+        allowed_set = getattr(self.config, "allowed_tools", set()) or set()
+        if allowed_set:
+            tools = [tool for tool in tools if tool.name in allowed_set]
+        agent_prompt = str(getattr(self.config, "agent_prompt", "") or "").strip()
+        if agent_prompt and scan_injection(agent_prompt):
+            agent_prompt = ""
         catalog: list[str] = []
         indexed: set[str] = set()
         if self.config.tool_catalog_mode == "deferred":
@@ -2970,17 +3025,21 @@ class Agent:
         stable_policy = (stable_first and self.config.stable_policy_prefix
                          and (self.config.tokenrouter_stable_policy_prefix
                               or not self.llm.uses_tested_tokenrouter_cache_route()))
+        role_parts = ([f"Agent role ({getattr(self.config, 'agent_name', '')}):\n"
+                       + agent_prompt] if agent_prompt else [])
         if stable_policy:
             # Grow the useful common prefix without adding any text, hiding
             # workspace identity, or moving instructions out of the system role.
-            parts = [SYSTEM_PROMPT, *catalog, verification_policy, autonomy]
+            parts = [SYSTEM_PROMPT, *role_parts, *catalog, verification_policy,
+                     autonomy]
             if aligned:
                 parts.append(snapshot_policy)
             parts.extend((*workspace, CACHE_BOUNDARY))
         else:
             # Keep a breakpoint even when policy reordering is disabled.
-            parts = ([SYSTEM_PROMPT, *catalog, *workspace] if stable_first
-                     else [SYSTEM_PROMPT, *workspace, *catalog])
+            parts = ([SYSTEM_PROMPT, *role_parts, *catalog, *workspace]
+                     if stable_first
+                     else [SYSTEM_PROMPT, *role_parts, *workspace, *catalog])
             parts.extend((CACHE_BOUNDARY, verification_policy))
         if stable_policy and skill_context:
             # The skill list only changes when skills do, so in the stable
@@ -3220,8 +3279,11 @@ class Agent:
             self.config, background_tasks=False,
             workspace_lease_wait=max(self.config.workspace_lease_wait, 300.0))
         child = self.lineage.child()
+        background_dir = Path(self.config.session_dir) / "subagents"
         agent = Agent(quiet_config, session=Session.new(
-            self.config.session_dir, f"background: {prompt[:40]}"),
+            background_dir, f"background: {prompt[:40]}", kind="background",
+            agent="background", parent_id=self.lineage.agent_id,
+            root_id=self.lineage.root_id, depth=child.depth),
             lineage=child, activity_hub=self.activity_hub,
             subagent_manager=self.subagent_manager)
         self.activity_hub.publish("task.started", child, label=prompt[:200],

@@ -66,8 +66,8 @@ EXTRA_HELP = [
     ("/refine [focus]", "Background self-improvement review"),
     ("/moa <prompt>", "Mixture-of-agents prompt"),
     ("/agents", "Show the live subagent roster"),
-    ("/subagents", "Alias for /agents"),
-    ("/agent", "Switch the active agent role (build/plan/explore)"),
+    ("/subagents [list|info <id>|log <id>]", "Inspect child agent sessions"),
+    ("/agent [name|list|show <name>]", "Switch or inspect primary agents"),
     ("/activity [agents|shell|tasks|changes|logs]", "Open the activity panel tab"),
     ("/logs", "Open the diagnostics log viewer"),
     ("/timeline [edit|fork <n>]", "Browse user turns; edit a prompt or fork from a turn"),
@@ -643,7 +643,105 @@ def cmd_agents(app, value):
 
 
 def cmd_agent(app, value):
-    app.action_agent_picker()
+    text = str(value or "").strip()
+    registry = getattr(app, "agent_registry", None)
+    if not text:
+        app.action_agent_picker()
+        return
+    parts = text.split()
+    action = parts[0].lower()
+    if action == "list" and registry is not None:
+        registry.refresh_if_changed()
+        rows = [(item.name, item.mode, item.model or "inherit",
+                 item.description or "") for item in registry.primary()]
+        app._add_table(["agent", "mode", "model", "description"], rows,
+                       "primary agents")
+        return
+    if action in {"show", "info"} and len(parts) > 1 and registry is not None:
+        registry.refresh_if_changed()
+        definition = registry.get(parts[1])
+        if definition is None:
+            app._error(f"unknown agent: {parts[1]}")
+            return
+        data = definition.as_dict()
+        app._add_table(["field", "value"],
+                       [(key, ", ".join(val) if isinstance(val, list) else str(val))
+                        for key, val in data.items() if key != "system_prompt"],
+                       f"agent · {definition.name}")
+        if definition.system_prompt:
+            app._notice(definition.system_prompt[:800], DIM)
+        return
+    if action in {"use", "switch"} and len(parts) > 1:
+        app._apply_agent(parts[1])
+        return
+    app._apply_agent(parts[0])
+
+
+def cmd_subagents(app, value):
+    """Inspect child agent sessions: list, info <id>, log <id> [limit]."""
+    text = str(value or "").strip()
+    manager = getattr(app.agent, "subagent_manager", None)
+    if not text:
+        app.action_activity_tab("agents")
+        return
+    if manager is None:
+        app._error("subagent manager unavailable")
+        return
+    parts = text.split()
+    action = parts[0].lower()
+    records = manager.list()
+    if action in {"list", "ls"}:
+        rows = []
+        for item in records[:40]:
+            token_cost = f"{item.get('tokens', 0)}"
+            if item.get("cost") is not None:
+                token_cost += f" · ${float(item['cost']):.4f}"
+            rows.append((str(item.get("session_id") or item.get("id"))[:12],
+                         str(item.get("agent") or "general"),
+                         str(item.get("status")),
+                         f"{float(item.get('elapsed') or 0):.1f}s",
+                         token_cost,
+                         _one_line(item.get("goal"), 44)))
+        app._add_table(["session", "agent", "status", "elapsed", "tokens",
+                        "goal"], rows, "subagents")
+        return
+    if len(parts) < 2:
+        app._error("usage: /subagents list|info <id>|log <id> [limit]")
+        return
+    needle = parts[1]
+    match = next((item for item in records
+                  if str(item.get("id")) == needle
+                  or str(item.get("session_id")) == needle
+                  or str(item.get("id", "")).startswith(needle)), None)
+    if match is None:
+        app._error(f"no subagent session matches {needle}")
+        return
+    record = manager.get(str(match.get("id"))) or manager._load_record(str(match.get("id")))
+    if action in {"info", "show"}:
+        data = match
+        rows = [(key, str(value)) for key, value in data.items()
+                if key not in {"conversation", "turns", "changed_files"}
+                and not isinstance(value, (list, dict))
+                and value not in {None, ""}]
+        if data.get("changed_files"):
+            rows.append(("changed_files", ", ".join(
+                str(item.get("path")) for item in data["changed_files"][:12])))
+        app._add_table(["field", "value"], rows, f"subagent · {needle}")
+        app.action_open_subagent(str(match.get("id")))
+        return
+    if action == "log":
+        limit = 30
+        if len(parts) > 2 and parts[2].isdigit():
+            limit = max(1, min(200, int(parts[2])))
+        lines = []
+        if record is not None:
+            lines = list(record.conversation[-limit:])
+        for line in lines:
+            app._notice("  " + _one_line(line, 180), DIM)
+        if not lines:
+            app._notice("no log lines for this subagent", DIM)
+        return
+    app._error("usage: /subagents list|info <id>|log <id> [limit]")
 
 
 def cmd_activity(app, value):
@@ -1138,7 +1236,7 @@ HANDLERS = {
     "/subgoal": cmd_subgoal, "/loop": cmd_loop, "/heartbeat": cmd_heartbeat,
     "/cron": cmd_cron, "/learn": cmd_learn, "/review": cmd_review,
     "/refine": cmd_refine, "/moa": cmd_moa, "/agents": cmd_agents,
-    "/subagents": cmd_agents, "/agent": cmd_agent, "/activity": cmd_activity,
+    "/subagents": cmd_subagents, "/agent": cmd_agent, "/activity": cmd_activity,
     "/logs": cmd_logs, "/jobs": cmd_jobs, "/btw": cmd_btw,
     "/timeline": cmd_timeline, "/keymap": cmd_keymap, "/editor": cmd_editor,
     "/vim": cmd_vim, "/copy": cmd_copy, "/statusline": cmd_statusline,

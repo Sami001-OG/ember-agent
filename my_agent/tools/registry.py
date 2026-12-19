@@ -36,6 +36,7 @@ class ToolContext:
     lineage: Any = None
     activity_hub: Any = None
     subagents: Any = None
+    inject_note: Callable[[str], None] | None = None
 
 
 @dataclass

@@ -30,6 +30,7 @@ from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Button, Input, Static
 
+from .agents import AgentRegistry
 from .config import Config, load_config
 from .context import ContextManager
 from .graph import Agent, _progress_note
@@ -732,6 +733,7 @@ class AgentApp(App[None]):
         Binding("ctrl+p", "palette", "Commands", show=False, priority=True),
         Binding("ctrl+l", "model_picker", "Model", show=False),
         Binding("ctrl+g", "agent_picker", "Agent", show=False),
+        Binding("shift+tab", "cycle_agent", "Next agent", show=False),
         Binding("f7", "turn_checks", "Last turn checks", show=False),
         Binding("f8", "verification_modal", "Verification evidence", show=False),
         Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=False),
@@ -762,6 +764,12 @@ class AgentApp(App[None]):
         self._theme_mode = os.getenv("EMBER_THEME", "auto").lower()
         self.theme = self._resolve_theme()
         self.config = config
+        self.agent_registry = AgentRegistry(config)
+        default_agent = self.agent_registry.default_primary()
+        self.config.agent_name = default_agent.name
+        if not self.config.agent_prompt:
+            self.config.agent_prompt = default_agent.system_prompt
+        self._agent_model_before: str | None = None
         # A launch-time endpoint/key belongs only to its original provider.
         self._launch_route = (config.model.partition("/")[0], config.api_key, config.base_url)
         self.session = session or Session.new(config.session_dir)
@@ -1772,6 +1780,8 @@ class AgentApp(App[None]):
                     conversation_lines = [f"  {line}" for line in raw_conversation[-12:]]
                 detail = "\n".join([
                     f"goal: {row.get('goal', '')}",
+                    f"agent: {row.get('agent') or 'general'} · "
+                    f"session {row.get('session_id') or row.get('id')} · "
                     f"model: {row.get('model', '')} · {lineage} · "
                     f"parent {row.get('parent_id') or '—'}",
                     f"status: {row.get('status')} · outcome "
@@ -1788,14 +1798,20 @@ class AgentApp(App[None]):
                     "conversation:",
                     *conversation_lines,
                 ])
+                indent = "  " * max(0, min(4, int(row.get("depth") or 0)))
                 items.append({
                     "id": str(row["id"]), "kind": "agent",
                     "cancellable": row.get("status") in {"queued", "running", "cancelling"},
-                    "label": (f"{'●' if row.get('status') in {'queued', 'running'} else '○'} "
-                              f"{_one_line(row.get('goal'), 52)} · {row.get('status')} · "
+                    "label": (f"{indent}{'●' if row.get('status') in {'queued', 'running'} else '○'} "
+                              f"{row.get('agent') or 'general'} · "
+                              f"{_one_line(row.get('goal'), 44)} · {row.get('status')} · "
                               f"{float(row.get('elapsed') or 0):.1f}s · "
                               f"{row.get('tokens', 0)} tok"),
-                    "detail": detail,
+                    "detail": detail + (
+                        "\nchanged: " + ", ".join(
+                            str(item.get("path")) for item in
+                            (row.get("changed_files") or [])[:8])
+                        if row.get("changed_files") else ""),
                 })
             return items
         if tab == "shell":
@@ -2099,6 +2115,17 @@ class AgentApp(App[None]):
         summary = str(data.get("summary") or "")
         if summary:
             self._last_update_text = summary
+        kind = str(data.get("kind") or "")
+        if data.get("background") and kind in {"done", "failed", "cancelled", "timeout"}:
+            agent = str(data.get("agent") or "subagent")
+            session = str(data.get("session_id") or data.get("agent_id") or "")
+            style = SUCCESS if kind == "done" else WARNING if kind in {"cancelled", "timeout"} else ERROR
+            self._notice(f"subagent {agent} {kind} · {summary}"
+                         + (f" · /subagents log {session[:8]}" if session else ""),
+                         style)
+            if (getattr(self.config, "wake_on_subagent", False)
+                    and kind == "done" and not self._busy):
+                self._submit(f"[subagent result] {agent} finished: {summary}")
         self._activity_signature = None
         self._update_activity_bar()
 
@@ -2683,8 +2710,29 @@ class AgentApp(App[None]):
             return lines, False
         if name == "calculator":
             return [f"= {data.get('result', '?')}"], False
-        if name == "delegate_task":
-            return [_one_line(data.get("answer", ""), 220)], False
+        if name in {"delegate_task", "subagent"}:
+            agent = data.get("agent") or data.get("agent_name") or "general"
+            status = str(data.get("status") or "done")
+            session = data.get("session_id") or data.get("id") or ""
+            model = data.get("model") or ""
+            lines = [f"{agent} · {status}"
+                     + (f" · model {model}" if model else "")
+                     + (f" · session {str(session)[:12]}" if session else "")]
+            changed = data.get("changed_files") or []
+            if isinstance(changed, list) and changed:
+                parts = [f"{str(item.get('path', '')).rsplit('/', 1)[-1]} "
+                         f"+{item.get('added', 0)} −{item.get('removed', 0)}"
+                         for item in changed[:4] if isinstance(item, dict)]
+                if parts:
+                    lines.append("changed: " + ", ".join(parts))
+            if data.get("background") and status == "running":
+                lines.append("running in the background — /subagents list")
+            elif data.get("error"):
+                lines.append(_one_line(data["error"], 220))
+            elif data.get("answer"):
+                lines.append(_one_line(data.get("answer"), 220))
+            failed = status in {"failed", "timeout", "cancelled"} or bool(data.get("error"))
+            return lines, failed
         if name == "todo":
             result = data.get("result")
             if isinstance(result, list):
@@ -3926,22 +3974,83 @@ class AgentApp(App[None]):
         if self._busy:
             self._notice("wait for the current turn to finish", WARNING)
             return
-        items = [
-            ("build", "primary coding agent"),
-            ("plan", "read-only planner"),
-            ("explore", "read-only research"),
-            ("general", "delegation worker"),
-        ]
+        self.agent_registry.refresh_if_changed()
+        items = []
+        for definition in self.agent_registry.primary():
+            model = definition.model or "inherit"
+            items.append((definition.name,
+                          f"{definition.description or 'agent'} · model {model}"
+                          + (" · read-only" if definition.read_only else "")))
         self.push_screen(PickerScreen("agent", items),
                          lambda value: self._apply_agent(value) if value else None)
 
+    def action_cycle_agent(self) -> None:
+        if self._busy or isinstance(self.screen, ModalScreen):
+            return
+        self.agent_registry.refresh_if_changed()
+        names = self.agent_registry.names(mode="primary")
+        if len(names) < 2:
+            self._notice("no other primary agents are configured", DIM)
+            return
+        current = self.config.agent_name or "build"
+        index = names.index(current) if current in names else -1
+        self._apply_agent(names[(index + 1) % len(names)])
+
     def _apply_agent(self, value: str) -> None:
-        self._agent_role = value
-        if value == "plan":
-            self._command("/plan")
-        elif value == "build":
-            self._command("/build")
-        self._notice(f"agent → {value}", SUCCESS)
+        if self._busy:
+            self._notice("wait for the current turn to finish", WARNING)
+            return
+        self.agent_registry.refresh_if_changed()
+        definition = self.agent_registry.get(value)
+        if definition is None or not definition.can_be_primary:
+            self._error(f"unknown primary agent: {value}")
+            return
+        if definition.name == "plan":
+            if not getattr(self, "_plan", False):
+                self._command("/plan")
+            self.config.agent_name = "plan"
+            self._agent_role = "plan"
+        elif definition.name == "build":
+            if getattr(self, "_plan", False):
+                self._command("/build")
+            self.config.agent_name = "build"
+            self._agent_role = "build"
+            self.config.read_only_tools = False
+            self.config.deny_tools = set(self._base_deny)
+            self.config.toolsets = set(definition.toolsets)
+            self.config.allowed_tools = set()
+        else:
+            if getattr(self, "_plan", False):
+                self._command("/build")
+            self.config.agent_name = definition.name
+            self._agent_role = definition.name
+            self.config.read_only_tools = bool(definition.read_only)
+            self.config.deny_tools = set(self._base_deny) | set(definition.tools_deny)
+            self.config.toolsets = set(definition.toolsets)
+            from .tools.registry import tools_for
+
+            available = {tool.name for tool in tools_for(definition.toolsets)}
+            if definition.tools_allow:
+                available &= set(definition.tools_allow)
+            if definition.tools_deny:
+                available -= set(definition.tools_deny)
+            needs_filter = bool(definition.tools_allow or definition.tools_deny)
+            self.config.allowed_tools = available if needs_filter else set()
+        self.config.agent_prompt = definition.system_prompt
+        if definition.model:
+            if self._agent_model_before is None:
+                self._agent_model_before = self.config.model
+            if definition.model != self.config.model:
+                self._apply_model(definition.model)
+        elif self._agent_model_before is not None:
+            previous, self._agent_model_before = self._agent_model_before, None
+            if previous != self.config.model:
+                self._apply_model(previous)
+        if definition.effort:
+            self._apply_effort(definition.effort)
+        self._tool_version = getattr(self, "_tool_version", 0) + 1
+        self.agent._schema_key = None
+        self._notice(f"agent → {definition.name}", SUCCESS)
         self._refresh()
 
     # ------------------------------------------------------------------ #
@@ -4162,8 +4271,14 @@ class AgentApp(App[None]):
     def _suggestion_label(self, command: str) -> Text:
         label = Text(command, no_wrap=True, overflow="ellipsis")
         if getattr(self, "_suggestion_kind", "command") == "file":
+            detail = "attach workspace file"
+            name = command.lstrip("@")
+            registry = getattr(self, "agent_registry", None)
+            definition = registry.get(name) if registry is not None else None
+            if definition is not None and definition.can_be_subagent:
+                detail = f"subagent · {definition.description or 'delegate'}"
             if not self.has_class("narrow"):
-                label.append("  ·  attach workspace file",
+                label.append("  ·  " + detail,
                              style=f"not bold {self.current_theme.variables['secondary-text']}")
             return label
         spec = self.commands.get(command)
@@ -4198,8 +4313,27 @@ class AgentApp(App[None]):
         self._file_cache = (now, found)
         return found
 
+    def _agent_suggestions(self, query: str) -> list[str]:
+        registry = getattr(self, "agent_registry", None)
+        if registry is None:
+            return []
+        try:
+            registry.refresh_if_changed()
+        except Exception:  # noqa: BLE001
+            pass
+        needle = str(query or "").lower()
+        names = []
+        for definition in registry.subagents():
+            if needle and not definition.name.startswith(needle) \
+                    and needle not in definition.name:
+                continue
+            names.append(definition.name)
+        names.sort(key=lambda name: (not name.startswith(needle), len(name)))
+        return ["@" + name for name in names[:6]]
+
     def _file_suggestions(self, query: str) -> list[str]:
         needle = str(query or "").lower()
+        agents = self._agent_suggestions(query)
         matches = []
         for path in self._workspace_files():
             lowered = path.lower()
@@ -4209,7 +4343,8 @@ class AgentApp(App[None]):
                      len(path))
             matches.append((score, path))
         matches.sort(key=lambda item: item[0])
-        return ["@" + path for _, path in matches[:12]]
+        files = ["@" + path for _, path in matches[:12]]
+        return list(dict.fromkeys(agents + files))[:12]
 
     def _render_suggestions(self) -> None:
         view = self._suggestion_view()

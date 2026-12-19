@@ -84,15 +84,19 @@ def _manager_and_lineage(ctx: ToolContext):
     return manager, lineage
 
 
-def delegate_task(ctx: ToolContext, goal: str, model: str = "",
+def delegate_task(ctx: ToolContext, goal: str = "", model: str = "",
                   toolsets: list[str] | None = None,
                   timeout: int = 0, token_budget: int = 0,
-                  cost_budget: float = 0.0, workspace: str = "shared") -> str:
+                  cost_budget: float = 0.0, workspace: str = "",
+                  agent: str = "", agent_name: str = "",
+                  description: str = "", session_id: str = "",
+                  context: str = "", background: bool = False) -> str:
     """Run one focused subagent; returns a structured result.
 
-    The subagent runs with its own session/context window under a child
-    lineage. Its lifecycle and tool events stream to the parent activity
-    hub (and the TUI activity panel) instead of running silently.
+    The subagent runs in its own persisted child session under a child
+    lineage. ``agent`` selects a registered subagent agent definition (e.g.
+    explore/general/custom), ``model`` lets the caller choose any available
+    provider/model route, and ``session_id`` continues an existing child.
     """
     try:
         manager, lineage = _manager_and_lineage(ctx)
@@ -104,21 +108,43 @@ def delegate_task(ctx: ToolContext, goal: str, model: str = "",
             token_budget=int(token_budget or config_budget_tokens),
             cost_budget=float(cost_budget or config_budget_cost),
             workspace=workspace,
-            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled)
+            agent_name=str(agent or agent_name or ""),
+            description=description, session_id=session_id,
+            context=context, background=bool(background),
+            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled,
+            parent_ask=ctx.ask_user, parent_session=ctx.session,
+            parent_inject=ctx.inject_note)
         return json_result(**result)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=f"Delegation failed: {exc}")
+
+
+# OpenCode names this tool `subagent`; keep an explicit alias whose schema
+# and dispatch mirror delegate_task.
+def subagent(ctx: ToolContext, agent: str = "", description: str = "",
+             prompt: str = "", goal: str = "", model: str = "",
+             session_id: str = "", background: bool = False,
+             context: str = "", workspace: str = "",
+             toolsets: list[str] | None = None, timeout: int = 0,
+             token_budget: int = 0, cost_budget: float = 0.0) -> str:
+    return delegate_task(
+        ctx, goal=goal or prompt, agent=agent, agent_name=agent,
+        description=description, model=model, session_id=session_id,
+        background=background, context=context, workspace=workspace,
+        toolsets=toolsets, timeout=timeout, token_budget=token_budget,
+        cost_budget=cost_budget)
 
 
 def delegate_tasks(ctx: ToolContext, tasks: list | None = None,
                    concurrency: int = 0, timeout: int = 0,
                    token_budget: int = 0, cost_budget: float = 0.0,
                    aggregate_token_budget: int = 0,
-                   aggregate_cost_budget: float = 0.0) -> str:
+                   aggregate_cost_budget: float = 0.0,
+                   agent: str = "", context: str = "") -> str:
     """Fan out independent subtasks concurrently and aggregate results.
 
-    Each item is a goal string or an object with goal/model/toolsets/
-    timeout/token_budget/cost_budget/workspace. Results come back in
+    Each item is a goal string or an object with goal/agent/model/toolsets/
+    timeout/token_budget/cost_budget/workspace/context. Results come back in
     input order with per-task status plus aggregate usage.
     """
     try:
@@ -129,7 +155,10 @@ def delegate_tasks(ctx: ToolContext, tasks: list | None = None,
             cost_budget=float(cost_budget or 0.0),
             aggregate_token_budget=int(aggregate_token_budget or 0),
             aggregate_cost_budget=float(aggregate_cost_budget or 0.0),
-            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled)
+            agent_name=agent, context=context,
+            parent_emit=ctx.emit, parent_cancelled=ctx.cancelled,
+            parent_ask=ctx.ask_user, parent_session=ctx.session,
+            parent_inject=ctx.inject_note)
         return json_result(**result)
     except Exception as exc:  # noqa: BLE001
         return json_result(error=f"Fan-out failed: {exc}")
@@ -218,17 +247,40 @@ def register_intel() -> None:
             "tools": {"type": "array", "items": {"type": "string"}}},
          "required": ["action"]}, use_skill, "low", "intel",
     ))
+    delegation_props = {
+        "agent": {"type": "string"},
+        "description": {"type": "string"},
+        "goal": {"type": "string"},
+        "model": {"type": "string"},
+        "toolsets": {"type": "array", "items": {"type": "string"}},
+        "timeout": {"type": "integer"},
+        "token_budget": {"type": "integer"},
+        "cost_budget": {"type": "number"},
+        "workspace": {"type": "string"},
+        "context": {"type": "string"},
+        "session_id": {"type": "string"},
+        "background": {"type": "boolean"},
+    }
+    register(Tool(
+        "subagent", "Delegate work to a registered subagent (agent, "
+        "description, prompt). Use a specific agent type for focused tasks; "
+        "choose any available provider/model with `model` if needed. "
+        "Continues an existing child with session_id; background=true "
+        "returns immediately. workspace: shared|readonly|worktree; "
+        "context: isolated|fork.",
+        {"type": "object", "properties": {
+            **delegation_props,
+            "prompt": {"type": "string"},
+        }, "required": ["prompt"]}, subagent, "medium", "intel",
+    ))
     register(Tool(
         "delegate_task", "Delegate one focused subtask to an independent "
         "subagent with its own context. Use only for independent work that "
         "benefits from isolation; handle simple requests yourself. "
-        "workspace: shared|readonly|worktree. token_budget/cost_budget=0 "
-        "(config default) disables that cap.",
-        {"type": "object", "properties": {
-            "goal": {"type": "string"}, "model": {"type": "string"},
-            "toolsets": {"type": "array", "items": {"type": "string"}},
-            "timeout": {"type": "integer"}, "token_budget": {"type": "integer"},
-            "cost_budget": {"type": "number"}, "workspace": {"type": "string"}},
+        "agent selects the subagent type; model selects any available route; "
+        "session_id continues a child. workspace: shared|readonly|worktree. "
+        "token_budget/cost_budget=0 (config default) disables that cap.",
+        {"type": "object", "properties": delegation_props,
          "required": ["goal"]}, delegate_task, "medium", "intel",
     ))
     register(Tool(
@@ -241,7 +293,8 @@ def register_intel() -> None:
             "concurrency": {"type": "integer"}, "timeout": {"type": "integer"},
             "token_budget": {"type": "integer"}, "cost_budget": {"type": "number"},
             "aggregate_token_budget": {"type": "integer"},
-            "aggregate_cost_budget": {"type": "number"}},
+            "aggregate_cost_budget": {"type": "number"},
+            "agent": {"type": "string"}, "context": {"type": "string"}},
          "required": ["tasks"]}, delegate_tasks, "medium", "intel",
     ))
 
