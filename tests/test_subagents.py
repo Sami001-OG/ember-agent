@@ -7,14 +7,15 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from my_agent.activity import ActivityHub, AgentLineage
 from my_agent.config import Config
-from my_agent.subagents import SubagentManager
+from my_agent.subagents import SubagentManager, SubagentRecord
 from my_agent.tools.builtin import terminal, write_file
-from my_agent.tools.intelligence import delegate_task, delegate_tasks
-from my_agent.tools.registry import ToolContext
+from my_agent.tools.intelligence import delegate_task, delegate_tasks, register_all
+from my_agent.tools.registry import ToolContext, tools_for
 
 
 class FakeAgent:
@@ -112,6 +113,11 @@ class SubagentManagerTests(unittest.TestCase):
                 return True
             time.sleep(0.01)
         return predicate()
+
+    def _write_agent(self, name: str, text: str) -> None:
+        agents = self.root / ".ember" / "agents"
+        agents.mkdir(parents=True, exist_ok=True)
+        (agents / f"{name}.md").write_text(text, encoding="utf-8")
 
     def test_siblings_run_concurrently_under_bounded_semaphore(self) -> None:
         FakeAgent.barrier = threading.Barrier(2)
@@ -495,6 +501,403 @@ class SubagentManagerTests(unittest.TestCase):
             cancelled=lambda: False)
         refused = json.loads(delegate_task(deep, "too deep"))
         self.assertIn("depth", refused["error"])
+
+
+    def test_steering_and_continuation_require_child_ownership(self) -> None:
+        manager = self.manager
+        result_box: dict[str, dict] = {}
+
+        def run_child():
+            result_box["child"] = manager.run_one(
+                self.root_lineage, "wait-cancel owned child")
+
+        thread = threading.Thread(target=run_child)
+        thread.start()
+        self.assertTrue(self._wait_for(lambda: any(
+            r["goal"] == "wait-cancel owned child" and r["status"] == "running"
+            for r in manager.list())))
+        record = next(r for r in manager._records.values()
+                      if r.goal == "wait-cancel owned child")
+        intruder = AgentLineage.root("intruder")
+        hijacked = manager.run_one(intruder, "steal steering",
+                                   session_id=record.id)
+        self.assertFalse(hijacked.get("ok"))
+        self.assertIn("not owned", hijacked.get("error", ""))
+        self.assertEqual(record.steer_queue, [])
+        owned = manager.run_one(self.root_lineage, "owner steering",
+                                session_id=record.id)
+        self.assertTrue(owned.get("ok"))
+        self.assertTrue(owned.get("queued"))
+        self.assertEqual(record.steer_queue, ["owner steering"])
+        self.assertTrue(manager.cancel(record.id))
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result_box["child"]["status"], "cancelled")
+
+        first = manager.run_one(self.root_lineage, "first owned task",
+                                agent_name="general")
+        self.assertEqual(first["status"], "done")
+        created_before = len(FakeAgent.created)
+        stolen = manager.run_one(intruder, "steal continuation",
+                                 agent_name="general",
+                                 session_id=first["session_id"])
+        self.assertFalse(stolen.get("ok"))
+        self.assertIn("not owned", stolen.get("error", ""))
+        self.assertEqual(len(FakeAgent.created), created_before)
+        stored = manager.get(first["session_id"])
+        self.assertEqual(stored.status, "done")
+        self.assertEqual(stored.answer, "answer: first owned task")
+        continued = manager.run_one(self.root_lineage, "second owned task",
+                                    agent_name="general",
+                                    session_id=first["session_id"])
+        self.assertEqual(continued["status"], "done")
+        self.assertEqual(continued["session_id"], first["session_id"])
+
+    def test_path_safety_rejects_traversal_and_unsafe_ids(self) -> None:
+        manager = self.manager
+        records_dir = self.config.session_dir / "subagents"
+        records_dir.mkdir(parents=True, exist_ok=True)
+        base_data = {
+            "id": "escape", "parent_id": "root", "root_id": "root",
+            "depth": 1, "goal": "escaped", "model": "m",
+            "toolsets": ["core"], "status": "done",
+            "answer": "escaped answer", "agent": "general",
+            "session_id": "escape",
+        }
+        (self.config.session_dir / "escape.meta.json").write_text(
+            json.dumps(base_data), encoding="utf-8")
+        absolute_base = self.root / "abs_escape"
+        (self.root / "abs_escape.meta.json").write_text(
+            json.dumps({**base_data, "id": "abs_escape",
+                        "session_id": "abs_escape"}), encoding="utf-8")
+        self.assertIsNone(manager.get_by_session("../escape"))
+        self.assertIsNone(manager.get_by_session(str(absolute_base)))
+        self.assertIsNone(manager._load_record("../escape"))
+        self.assertFalse(manager.run_one(
+            self.root_lineage, "traverse", session_id="../escape").get("ok"))
+        self.assertFalse(manager.run_one(
+            self.root_lineage, "absolute",
+            session_id=str(absolute_base)).get("ok"))
+        # Malicious persisted metadata must not register unsafe ids or sessions.
+        (records_dir / "evil.meta.json").write_text(
+            json.dumps({**base_data, "id": "../evil",
+                        "session_id": "../evil"}), encoding="utf-8")
+        (records_dir / "bad-session.meta.json").write_text(
+            json.dumps({**base_data, "id": "bad-session",
+                        "session_id": "../../outside"}), encoding="utf-8")
+        reloaded = SubagentManager(self.config, hub=ActivityHub(),
+                                   agent_factory=FakeAgent)
+        self.assertIsNone(reloaded.get("../evil"))
+        self.assertNotIn("../evil", {row["id"] for row in reloaded.list()})
+        hydrated = reloaded.get("bad-session")
+        self.assertIsNotNone(hydrated)
+        self.assertEqual(hydrated.session_storage, "bad-session")
+        bad = SubagentRecord(id="../outside-write", parent_id="root",
+                             root_id="root", depth=1, goal="g", model="m",
+                             toolsets=["core"])
+        reloaded._persist_record(bad)
+        reloaded._append_event_file(bad, {"kind": "status", "text": "x"})
+        self.assertFalse(
+            (self.config.session_dir / "outside-write.meta.json").exists())
+        self.assertFalse(
+            (self.config.session_dir / "outside-write.events.jsonl").exists())
+
+    def test_agent_definition_workspace_default_is_preserved(self) -> None:
+        self._write_agent("readonly-worker", (
+            "---\n"
+            "description: Readonly worker\n"
+            "mode: subagent\n"
+            "workspace: readonly\n"
+            "toolsets: core\n"
+            "---\n"
+            "Inspect without editing.\n"))
+        result = self.manager.run_one(
+            self.root_lineage, "inspect repo", agent_name="readonly-worker")
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["workspace"], "readonly")
+        config = FakeAgent.created[-1]["config"]
+        self.assertTrue(config.read_only_tools)
+
+    def test_nested_restrictions_inherit_allow_deny_and_readonly(self) -> None:
+        register_all()
+        self._write_agent("lead", (
+            "---\n"
+            "description: Restricted lead\n"
+            "mode: subagent\n"
+            "toolsets: core, intel\n"
+            "tools_allow: read_file, write_file, terminal, delegate_task, "
+            "delegate_tasks, subagent\n"
+            "tools_deny: write_file, terminal\n"
+            "read_only: true\n"
+            "allowed_subagents: general\n"
+            "---\n"
+            "Restricted lead prompt.\n"))
+        parent = self.manager.run_one(
+            self.root_lineage, "lead task", agent_name="lead")
+        self.assertEqual(parent["status"], "done")
+        parent_record = self.manager.get(parent["id"])
+        parent_lineage = AgentLineage(
+            parent["id"], parent_record.parent_id, parent_record.root_id,
+            parent_record.depth)
+        denied = self.manager.run_one(
+            parent_lineage, "explore secret", agent_name="explore")
+        self.assertFalse(denied.get("ok"))
+        self.assertIn("denies subagent", denied.get("error", ""))
+        child = self.manager.run_one(
+            parent_lineage, "nested task", agent_name="general")
+        self.assertEqual(child["status"], "done")
+        self.assertEqual(child["depth"], 2)
+        config = FakeAgent.created[-1]["config"]
+        self.assertTrue(config.read_only_tools)
+        self.assertIn("write_file", config.deny_tools)
+        self.assertIn("terminal", config.deny_tools)
+        allowed = set(config.allowed_tools)
+        self.assertIn("read_file", allowed)
+        for blocked in ("write_file", "terminal", "web_search", "calculator",
+                        "delegate_task"):
+            self.assertNotIn(blocked, allowed)
+
+    def test_empty_allowlist_intersection_never_becomes_unrestricted(self) -> None:
+        register_all()
+        cfg = replace(self.config, allowed_tools={"memory"})
+        manager = SubagentManager(cfg, hub=self.hub, agent_factory=FakeAgent)
+        result = manager.run_one(
+            self.root_lineage, "no allowed tools", agent_name="explore")
+        self.assertEqual(result["status"], "done")
+        allowed = set(FakeAgent.created[-1]["config"].allowed_tools)
+        self.assertTrue(allowed)
+        self.assertFalse(allowed & {
+            tool.name for tool in tools_for({"core", "web", "intel"})})
+        # A non-empty intersection is preserved verbatim.
+        cfg = replace(self.config, allowed_tools={"read_file"})
+        manager = SubagentManager(cfg, hub=self.hub, agent_factory=FakeAgent)
+        manager.run_one(self.root_lineage, "one tool", agent_name="explore")
+        self.assertEqual(
+            set(FakeAgent.created[-1]["config"].allowed_tools), {"read_file"})
+
+    def test_background_result_enqueued_before_completion_event(self) -> None:
+        order: list[tuple[str, str]] = []
+        lock = threading.Lock()
+        done = threading.Event()
+
+        def inject(note):
+            with lock:
+                order.append(("inject", note))
+
+        def emit(kind, data):
+            event_kind = str((data or {}).get("kind") or "")
+            with lock:
+                order.append(("emit", event_kind))
+            if event_kind == "done":
+                done.set()
+
+        result = self.manager.run_one(
+            self.root_lineage, "ordering job", agent_name="general",
+            background=True, parent_inject=inject, parent_emit=emit)
+        self.assertTrue(result.get("background"))
+        self.assertTrue(done.wait(timeout=5))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(
+                item[0] == "inject" for item in order):
+            time.sleep(0.01)
+        with lock:
+            snapshot = list(order)
+        inject_at = next(i for i, item in enumerate(snapshot)
+                         if item[0] == "inject")
+        done_at = next(i for i, item in enumerate(snapshot)
+                       if item == ("emit", "done"))
+        self.assertLess(inject_at, done_at)
+        self.assertIn("[subagent result]", snapshot[inject_at][1])
+
+
+    def test_active_steering_rechecks_parent_permission_and_depth(self) -> None:
+        manager = self.manager
+        result_box: dict[str, dict] = {}
+
+        def run_child():
+            result_box["child"] = manager.run_one(
+                self.root_lineage, "wait-cancel active restricted child")
+
+        thread = threading.Thread(target=run_child)
+        thread.start()
+        try:
+            self.assertTrue(self._wait_for(lambda: any(
+                r["goal"] == "wait-cancel active restricted child"
+                and r["status"] == "running" for r in manager.list())))
+            record = next(r for r in manager._records.values()
+                          if r.goal == "wait-cancel active restricted child")
+            self._write_agent("strict-parent", (
+                "---\n"
+                "description: Strict parent\n"
+                "mode: primary\n"
+                "allowed_subagents: none\n"
+                "---\n"
+                "No subagents.\n"))
+            manager.config.agent_name = "strict-parent"
+            denied = manager.run_one(
+                self.root_lineage, "denied steer", session_id=record.id)
+            self.assertFalse(denied.get("ok"))
+            self.assertIn("denies subagent", denied.get("error", ""))
+            self.assertEqual(record.steer_queue, [])
+
+            manager.config.agent_name = "build"
+            old_depth = manager.max_depth
+            manager.max_depth = 0
+            try:
+                too_deep = manager.run_one(
+                    self.root_lineage, "deep steer", session_id=record.id)
+            finally:
+                manager.max_depth = old_depth
+            self.assertFalse(too_deep.get("ok"))
+            self.assertIn("depth", too_deep.get("error", ""))
+            self.assertEqual(record.steer_queue, [])
+
+            allowed = manager.run_one(
+                self.root_lineage, "allowed steer", session_id=record.id)
+            self.assertTrue(allowed.get("ok"))
+            self.assertEqual(record.steer_queue, ["allowed steer"])
+        finally:
+            record = next((r for r in manager._records.values()
+                           if r.goal == "wait-cancel active restricted child"),
+                          None)
+            if record is not None:
+                manager.cancel(record.id)
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result_box["child"]["status"], "cancelled")
+
+    def test_finished_continuation_checks_permission_and_depth(self) -> None:
+        manager = self.manager
+        first = manager.run_one(
+            self.root_lineage, "finished restricted task", agent_name="general")
+        self.assertEqual(first["status"], "done")
+        session_id = first["session_id"]
+        record = manager.get(session_id)
+        turns_before = len(record.turns)
+        created_before = len(FakeAgent.created)
+        self._write_agent("strict-parent", (
+            "---\n"
+            "description: Strict parent\n"
+            "mode: primary\n"
+            "allowed_subagents: none\n"
+            "---\n"
+            "No subagents.\n"))
+        manager.config.agent_name = "strict-parent"
+        denied = manager.run_one(
+            self.root_lineage, "resume denied", agent_name="general",
+            session_id=session_id)
+        self.assertFalse(denied.get("ok"))
+        self.assertIn("denies subagent", denied.get("error", ""))
+        self.assertEqual(record.status, "done")
+        self.assertEqual(record.answer, "answer: finished restricted task")
+        self.assertEqual(len(record.turns), turns_before)
+        self.assertEqual(len(FakeAgent.created), created_before)
+
+        manager.config.agent_name = "build"
+        old_depth = manager.max_depth
+        manager.max_depth = 0
+        try:
+            too_deep = manager.run_one(
+                self.root_lineage, "resume too deep", agent_name="general",
+                session_id=session_id)
+        finally:
+            manager.max_depth = old_depth
+        self.assertFalse(too_deep.get("ok"))
+        self.assertIn("depth", too_deep.get("error", ""))
+        self.assertEqual(record.status, "done")
+        self.assertEqual(record.answer, "answer: finished restricted task")
+        self.assertEqual(record.usage.get("prompt_tokens"), 120)
+        self.assertEqual(len(record.turns), turns_before)
+        self.assertEqual(len(FakeAgent.created), created_before)
+
+    def test_resume_keeps_existing_readonly_workspace(self) -> None:
+        first = self.manager.run_one(
+            self.root_lineage, "readonly task", agent_name="general",
+            workspace="readonly")
+        self.assertEqual(first["status"], "done")
+        self.assertEqual(first["workspace"], "readonly")
+        session_id = first["session_id"]
+        second = self.manager.run_one(
+            self.root_lineage, "resume default", agent_name="general",
+            session_id=session_id)
+        self.assertEqual(second["status"], "done")
+        self.assertEqual(second["workspace"], "readonly")
+        self.assertTrue(FakeAgent.created[-1]["config"].read_only_tools)
+        third = self.manager.run_one(
+            self.root_lineage, "resume explicit shared", agent_name="general",
+            workspace="shared", session_id=session_id)
+        self.assertEqual(third["status"], "done")
+        self.assertEqual(third["workspace"], "readonly")
+        self.assertTrue(FakeAgent.created[-1]["config"].read_only_tools)
+
+    def test_fresh_continuation_clears_previous_answer_and_usage_on_error(self) -> None:
+        class FlakyAgent:
+            def __init__(self, config, session=None, lineage=None, hub=None,
+                         manager=None):
+                self.outcome = "complete"
+                self.last_verification = "passed"
+                self.total_usage: dict[str, float] = {}
+
+            def run(self, goal, ask_user=None, emit=None, cancelled=None,
+                    steer=None):
+                if "fail now" in goal:
+                    raise RuntimeError("boom")
+                self.total_usage = {"prompt_tokens": 100,
+                                    "completion_tokens": 20}
+                return "fresh success answer"
+
+            def close(self):
+                pass
+
+        manager = SubagentManager(
+            self.config, hub=self.hub, agent_factory=FlakyAgent)
+        first = manager.run_one(
+            self.root_lineage, "first success", agent_name="general")
+        self.assertEqual(first["status"], "done")
+        self.assertEqual(first["answer"], "fresh success answer")
+        self.assertEqual(first["tokens"], 120)
+        second = manager.run_one(
+            self.root_lineage, "fail now", agent_name="general",
+            session_id=first["session_id"])
+        self.assertEqual(second["status"], "failed")
+        self.assertEqual(second["answer"], "")
+        self.assertEqual(second["usage"], {})
+        self.assertEqual(second["tokens"], 0)
+        self.assertIsNone(second.get("cost"))
+        stored = manager.get(first["session_id"])
+        self.assertEqual(stored.answer, "")
+        self.assertEqual(stored.usage, {})
+
+    def test_ids_are_portable_alphanumeric_dash_underscore(self) -> None:
+        manager = self.manager
+        for bad in ("colon:id", "suffix.meta.json", "suffix.events.jsonl",
+                    "dot.id", "has space", "../escape", "slash/id",
+                    "back\\slash", "unicodé"):
+            result = manager.run_one(
+                self.root_lineage, "bad id", session_id=bad)
+            self.assertFalse(result.get("ok"))
+            self.assertIn("Unknown subagent session", result.get("error", ""))
+        records_dir = self.config.session_dir / "subagents"
+        records_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "parent_id": "root", "root_id": "root", "depth": 1,
+            "goal": "g", "model": "m", "toolsets": ["core"],
+            "status": "done", "answer": "a", "agent": "general",
+        }
+        (records_dir / "colon.meta.json").write_text(
+            json.dumps({**meta, "id": "colon:id", "session_id": "colon:id"}),
+            encoding="utf-8")
+        (records_dir / "safe_id-1.meta.json").write_text(
+            json.dumps({**meta, "id": "safe_id-1",
+                        "session_id": "bad.meta.json"}),
+            encoding="utf-8")
+        reloaded = SubagentManager(
+            self.config, hub=ActivityHub(), agent_factory=FakeAgent)
+        self.assertIsNone(reloaded.get("colon:id"))
+        self.assertNotIn("colon:id", {row["id"] for row in reloaded.list()})
+        hydrated = reloaded.get("safe_id-1")
+        self.assertIsNotNone(hydrated)
+        self.assertEqual(hydrated.session_storage, "safe_id-1")
 
 
 if __name__ == "__main__":

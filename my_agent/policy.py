@@ -340,6 +340,11 @@ class PolicyGate:
         mode = self.config.autonomy_mode
         if tool.name in self.config.deny_tools:
             return Decision(False, args, f"{tool.name} is in DENY_TOOLS")
+        allowed_tools = getattr(self.config, "allowed_tools", None) or ()
+        if allowed_tools and tool.name not in allowed_tools:
+            return Decision(
+                False, args,
+                f"{tool.name} is not allowed by this agent's tool policy")
 
         effects = self._rule_effects(action, targets)
         for target, effect in effects:
@@ -493,6 +498,9 @@ class PolicyGate:
             return "edited arguments are blocked by an approval rule"
         if tool.name in self.config.deny_tools:
             return f"{tool.name} is denied by configuration"
+        allowed_tools = getattr(self.config, "allowed_tools", None) or ()
+        if allowed_tools and tool.name not in allowed_tools:
+            return f"{tool.name} is not allowed by this agent's tool policy"
         return ""
 
     def _shell_allowed(self, command: str) -> bool:

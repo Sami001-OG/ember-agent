@@ -35,7 +35,20 @@ _FORWARDED_KINDS = {"tool_start", "tool_result", "status", "progress",
 _ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 _COMPLETED_STATUSES = {"done", "failed", "cancelled", "timeout"}
 _DELEGATE_TOOLS = {"delegate_task", "delegate_tasks", "subagent"}
+# A truthy allowlist is enforced by the graph/policy; an empty set means
+# "unrestricted".  Use an impossible tool name when an allowlist intersection
+# leaves no tools so restrictive results can never widen back to all tools.
+_NO_TOOLS = frozenset({"__ember_no_tools__"})
 AgentFactory = Callable[..., Any]
+
+
+def _valid_agent_id(agent_id: Any) -> bool:
+    text = str(agent_id or "")
+    if not text:
+        return False
+    return all(("a" <= char <= "z") or ("A" <= char <= "Z")
+               or ("0" <= char <= "9") or char in "_-"
+               for char in text)
 
 
 @dataclass
@@ -226,12 +239,19 @@ class SubagentManager:
 
     # -- persistence --------------------------------------------------- #
     def _meta_path(self, agent_id: str) -> Path:
+        if not _valid_agent_id(agent_id):
+            raise ValueError(f"Invalid subagent id: {agent_id!r}")
         return self._records_dir / f"{agent_id}.meta.json"
 
     def _events_path(self, agent_id: str) -> Path:
+        if not _valid_agent_id(agent_id):
+            raise ValueError(f"Invalid subagent id: {agent_id!r}")
         return self._records_dir / f"{agent_id}.events.jsonl"
 
     def _persist_record(self, record: SubagentRecord) -> None:
+        if not _valid_agent_id(record.id):
+            logger.debug("refusing to persist invalid subagent id: %r", record.id)
+            return
         data = record.as_dict()
         data.update({
             "goal": record.goal, "answer": record.answer,
@@ -253,6 +273,8 @@ class SubagentManager:
             logger.debug("subagent meta persist failed: %s", exc)
 
     def _append_event_file(self, record: SubagentRecord, event: dict[str, Any]) -> None:
+        if not _valid_agent_id(record.id):
+            return
         try:
             self._records_dir.mkdir(parents=True, exist_ok=True)
             path = self._events_path(record.id)
@@ -277,7 +299,7 @@ class SubagentManager:
             except (OSError, ValueError):
                 continue
             agent_id = str(data.get("id") or path.name[:-len(".meta.json")])
-            if agent_id in self._records:
+            if not _valid_agent_id(agent_id) or agent_id in self._records:
                 continue
             self._records[agent_id] = self._hydrate(data, agent_id)
 
@@ -308,7 +330,9 @@ class SubagentManager:
             conversation=[str(item) for item in (data.get("conversation") or [])],
             agent_name=str(data.get("agent") or data.get("agent_name") or "general"),
             description=str(data.get("description") or ""),
-            session_id=str(data.get("session_id") or agent_id),
+            session_id=(str(data.get("session_id") or agent_id)
+                        if _valid_agent_id(data.get("session_id") or agent_id)
+                        else ""),
             background=bool(data.get("background")),
             color=str(data.get("color") or ""),
             turns=list(data.get("turns") or []),
@@ -336,6 +360,8 @@ class SubagentManager:
         return record
 
     def _load_record(self, agent_id: str) -> SubagentRecord | None:
+        if not _valid_agent_id(agent_id):
+            return None
         path = self._meta_path(agent_id)
         if not path.is_file():
             return None
@@ -411,6 +437,17 @@ class SubagentManager:
         model = str(getattr(agent, "_active_model", "") or fallback_model)
         return cost_breakdown(usage, model).get("total")
 
+    @staticmethod
+    def _owns_child(record: SubagentRecord, parent_lineage: AgentLineage) -> bool:
+        if parent_lineage is None or not record.parent_id:
+            return False
+        if record.parent_id != parent_lineage.agent_id:
+            return False
+        if (record.root_id and parent_lineage.root_id
+                and record.root_id != parent_lineage.root_id):
+            return False
+        return True
+
     # -- definition helper --------------------------------------------- #
     def _resolve_definition(self, requested: str, parent_agent: str
                             ) -> tuple[AgentDefinition | None, str]:
@@ -447,7 +484,7 @@ class SubagentManager:
     def run_one(self, parent_lineage: AgentLineage, goal: str, *,
                 model: str = "", toolsets: list[str] | None = None,
                 timeout: float = 0, token_budget: int = 0,
-                cost_budget: float = 0.0, workspace: str = "shared",
+                cost_budget: float = 0.0, workspace: str = "",
                 max_steps: int | None = None,
                 parent_emit: Callable | None = None,
                 parent_cancelled: Callable[[], bool] | None = None,
@@ -464,11 +501,40 @@ class SubagentManager:
             return {"ok": False, "error": "goal is required", "status": "failed"}
         existing: SubagentRecord | None = None
         if session_id:
-            existing = self.get(str(session_id)) or self._load_record(str(session_id))
+            session_key = str(session_id)
+            if not _valid_agent_id(session_key):
+                return {"ok": False, "status": "failed",
+                        "error": (f"Unknown subagent session: "
+                                  f"{scrub(session_key)[:120]}")}
+            existing = self.get(session_key) or self._load_record(session_key)
             if existing is None:
                 return {"ok": False, "status": "failed",
                         "error": f"Unknown subagent session: {session_id}"}
+            if not self._owns_child(existing, parent_lineage):
+                return {"ok": False, "status": "failed",
+                        "error": (f"Subagent session {scrub(session_key)[:100]} "
+                                  "is not owned by this parent"),
+                        "session_id": existing.id}
+        parent_record = self.get(parent_lineage.agent_id)
+        parent_agent_name = (parent_record.agent_name if parent_record is not None
+                             else str(getattr(self.config, "agent_name", "build")
+                                      or "build"))
+        if existing is not None:
+            if not self.can_delegate(parent_lineage):
+                return {"ok": False, "status": "failed",
+                        "error": (f"delegation depth limit reached "
+                                  f"(depth {parent_lineage.depth} >= "
+                                  f"{self.max_depth})"),
+                        "depth": parent_lineage.depth,
+                        "session_id": existing.id}
             if existing.status in _ACTIVE_STATUSES:
+                current, current_problem = self._resolve_definition(
+                    existing.agent_name, parent_agent_name)
+                if current is None:
+                    return {"ok": False, "status": "failed",
+                            "error": current_problem,
+                            "agent": existing.agent_name,
+                            "session_id": existing.id}
                 existing.steer(goal)
                 self.hub.publish("subagent.steered",
                                  AgentLineage(existing.id, existing.parent_id,
@@ -482,27 +548,23 @@ class SubagentManager:
                         "outcome": existing.outcome, "background": existing.background}
             if not agent_name:
                 agent_name = existing.agent_name
-            else:
-                # Follow-up may switch agent only if the new agent is allowed.
-                pass
-        parent_record = self.get(parent_lineage.agent_id)
-        parent_agent_name = (parent_record.agent_name if parent_record is not None
-                             else str(getattr(self.config, "agent_name", "build")
-                                      or "build"))
         requested = str(agent_name or "general").strip().lower().lstrip("@") or "general"
         definition, problem = self._resolve_definition(requested, parent_agent_name)
         if definition is None:
             return {"ok": False, "status": "failed", "error": problem,
                     "agent": requested}
-        if existing is None and not self.can_delegate(parent_lineage):
+        if not self.can_delegate(parent_lineage):
             return {"ok": False, "status": "failed",
                     "error": (f"delegation depth limit reached "
                               f"(depth {parent_lineage.depth} >= {self.max_depth})"),
                     "depth": parent_lineage.depth}
-        mode = str(workspace or definition.workspace or "shared").lower()
-        if mode not in WORKSPACES:
-            return {"ok": False, "error": f"unknown workspace mode: {mode!r}",
+        candidate_mode = str(workspace or definition.workspace or "shared").lower()
+        if candidate_mode not in WORKSPACES:
+            return {"ok": False, "error": f"unknown workspace mode: {candidate_mode!r}",
                     "status": "failed"}
+        mode = ("readonly" if (existing is not None
+                               and existing.workspace == "readonly")
+                else candidate_mode)
         context_mode = str(context or definition.context or "isolated").lower()
         if context_mode not in CONTEXTS:
             return {"ok": False, "status": "failed",
@@ -559,9 +621,12 @@ class SubagentManager:
             record.pause_event = threading.Event()
             record.steer_queue = []
             record.status = "queued"
+            record.answer = ""
             record.error = ""
             record.outcome = ""
             record.verification = ""
+            record.usage = {}
+            record.cost = None
             record.started = time.monotonic()
             record.finished = 0.0
         else:
@@ -652,7 +717,8 @@ class SubagentManager:
             sub_config, workspace_path, error = self._sub_config(
                 base, definition, allowed, mode, record,
                 read_only=(base.read_only_tools or definition.read_only
-                           or mode == "readonly"))
+                           or mode == "readonly"),
+                parent_record=parent_record)
             if error:
                 record.status, record.error = "failed", error
                 return self._settle(record, lineage, parent_emit)
@@ -662,9 +728,11 @@ class SubagentManager:
 
             sub_dir = self._records_dir
             session = None
-            if record.session_id and (sub_dir / f"{record.session_id}.json").is_file():
+            stored_session = (record.session_id
+                              if _valid_agent_id(record.session_id) else "")
+            if stored_session and (sub_dir / f"{stored_session}.json").is_file():
                 try:
-                    session = Session.load(sub_dir, record.session_id)
+                    session = Session.load(sub_dir, stored_session)
                 except (ValueError, OSError):
                     session = None
             if session is None:
@@ -848,6 +916,15 @@ class SubagentManager:
                          tokens=record.tokens, cost=record.cost,
                          elapsed=round(record.elapsed, 3), error=record.error,
                          background=record.background)
+        callback = None
+        if record.background:
+            with self._lock:
+                callback = self._inject_callbacks.pop(record.id, None)
+        if callable(callback):
+            try:
+                callback(self._result_note(record))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("parent inject failed", exc_info=exc)
         if parent_emit is not None:
             try:
                 parent_emit("subagent_event", {
@@ -863,15 +940,6 @@ class SubagentManager:
                 })
             except Exception as exc:  # noqa: BLE001
                 logger.debug("parent emit failed", exc_info=exc)
-        callback = None
-        if record.background:
-            with self._lock:
-                callback = self._inject_callbacks.pop(record.id, None)
-        if callable(callback):
-            try:
-                callback(self._result_note(record))
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("parent inject failed", exc_info=exc)
         self._prune_records()
         return result
 
@@ -884,9 +952,59 @@ class SubagentManager:
         body = record.error or record.answer or "(no answer)"
         return scrub(f"{header}\n{body[:6000]}")
 
+    def _parent_restrictions(self, base: Any,
+                             parent_record: SubagentRecord | None,
+                             *, deferred: bool):
+        """Effective allow/deny/read-only restrictions inherited by a child."""
+        from .tools.registry import tools_for
+
+        registry = AgentRegistry(self.config)
+
+        def _tool_names(toolsets: Any) -> set[str]:
+            names = {tool.name for tool in tools_for(toolsets)}
+            if deferred:
+                names |= {"tool_search", "tool_describe", "dispatch_action"}
+            return names
+
+        allowed = _tool_names(getattr(base, "toolsets", None))
+        denied = set(getattr(base, "deny_tools", set()) or ())
+        read_only = bool(getattr(base, "read_only_tools", False))
+        base_allowed = set(getattr(base, "allowed_tools", set()) or ())
+        if base_allowed:
+            allowed &= base_allowed
+        base_definition = registry.get(
+            str(getattr(base, "agent_name", "") or ""))
+        if base_definition is not None:
+            allowed &= _tool_names(set(base_definition.toolsets))
+            if base_definition.tools_allow:
+                allowed &= set(base_definition.tools_allow)
+            denied |= set(base_definition.tools_deny)
+            read_only = read_only or bool(base_definition.read_only)
+        allowed -= denied
+        chain: list[SubagentRecord] = []
+        cursor = parent_record
+        seen: set[str] = set()
+        while cursor is not None and cursor.id not in seen:
+            seen.add(cursor.id)
+            chain.append(cursor)
+            cursor = self.get(cursor.parent_id) if cursor.parent_id else None
+        for ancestor in reversed(chain):
+            allowed &= _tool_names(set(ancestor.toolsets or []))
+            ancestor_definition = registry.get(ancestor.agent_name)
+            if ancestor_definition is not None:
+                if ancestor_definition.tools_allow:
+                    allowed &= set(ancestor_definition.tools_allow)
+                denied |= set(ancestor_definition.tools_deny)
+                read_only = read_only or bool(ancestor_definition.read_only)
+            if str(ancestor.workspace or "") == "readonly":
+                read_only = True
+            allowed -= denied
+        return allowed, denied, read_only
+
     def _sub_config(self, base: Any, definition: AgentDefinition,
                     allowed: set[str], mode: str, record: SubagentRecord,
-                    *, read_only: bool = False):
+                    *, read_only: bool = False,
+                    parent_record: SubagentRecord | None = None):
         # The parent turn holds the workspace writer lease; a same-process
         # child re-acquiring it would always conflict (existing behaviour,
         # preserved). Worktree mode gives mutating children their own tree.
@@ -905,10 +1023,15 @@ class SubagentManager:
             workspace_path = str(target)
         from .tools.registry import tools_for
 
+        deferred = getattr(base, "tool_catalog_mode", "all") == "deferred"
+        if parent_record is None and record.parent_id:
+            parent_record = self.get(record.parent_id)
+        parent_allowed, parent_denied, parent_read_only = \
+            self._parent_restrictions(base, parent_record, deferred=deferred)
         available = {tool.name for tool in tools_for(allowed)}
-        if getattr(base, "tool_catalog_mode", "all") == "deferred":
+        if deferred:
             available |= {"tool_search", "tool_describe", "dispatch_action"}
-        denied = set(definition.tools_deny)
+        denied = set(definition.tools_deny) | parent_denied
         if not definition.allowed_subagents:
             denied |= _DELEGATE_TOOLS
         if record.depth >= self.max_depth:
@@ -916,19 +1039,22 @@ class SubagentManager:
         allowed_names = available - denied
         if definition.tools_allow:
             allowed_names &= set(definition.tools_allow)
-        parent_allowed = set(getattr(base, "allowed_tools", set()) or ())
-        if parent_allowed:
-            allowed_names &= parent_allowed
+        allowed_names &= parent_allowed
+        if not allowed_names:
+            allowed_names = set(_NO_TOOLS)
+        effective_read_only = bool(
+            read_only or parent_read_only or definition.read_only
+            or mode == "readonly")
         overrides: dict[str, Any] = {
             "toolsets": set(allowed), "background_tasks": False,
             "workspace_lease": False, "_no_mcp": True,
             "agent_name": definition.name,
             "agent_prompt": definition.system_prompt,
-            "allowed_tools": allowed_names,
+            "allowed_tools": set(allowed_names),
         }
         if workdir is not None:
             overrides["workdir"] = workdir
-        if read_only:
+        if effective_read_only:
             overrides["read_only_tools"] = True
         if definition.effort:
             try:

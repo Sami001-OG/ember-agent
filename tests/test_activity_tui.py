@@ -11,17 +11,19 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from my_agent import diagnostics
 from my_agent.activity import AgentLineage
 from my_agent.config import Config
+from my_agent.session import Session
 from my_agent.subagents import SubagentRecord
 from my_agent.tasks import BackgroundTask
 from my_agent.tui import AgentApp
 from my_agent.tools.builtin import apply_patch, patch, write_file
 from my_agent.tools.registry import ToolContext
 from my_agent.ui.subagent_view import SubagentScreen
-from my_agent.ui.widgets import ActivityGroup, ProgressRow
+from my_agent.ui.widgets import ActivityGroup, AnswerBlock, ProgressRow
 
 
 class ActivityTuiTests(unittest.TestCase):
@@ -70,8 +72,11 @@ class ActivityTuiTests(unittest.TestCase):
 
     @staticmethod
     def _seed_agent(app, agent_id="agent-seed", goal="seeded delegation"):
+        lineage = getattr(app.agent, "lineage", None)
+        parent_id = str(getattr(lineage, "agent_id", "") or "root")
+        root_id = str(getattr(lineage, "root_id", "") or parent_id)
         record = SubagentRecord(
-            id=agent_id, parent_id="root", root_id="root", depth=1,
+            id=agent_id, parent_id=parent_id, root_id=root_id, depth=1,
             goal=goal, model=app.config.model, toolsets=["core"],
             status="running")
         app.agent.subagent_manager._records[agent_id] = record
@@ -296,7 +301,9 @@ class ActivityTuiTests(unittest.TestCase):
             app._set_landing(False)
             before = len(app._history)
             app._on_event("subagent_event", {
-                "kind": "tool_start", "agent_id": "a1", "parent_id": "root",
+                "kind": "tool_start", "agent_id": "a1",
+                "parent_id": app.agent.lineage.agent_id,
+                "root_id": app.agent.lineage.root_id,
                 "depth": 1, "goal": "child goal",
                 "summary": "tool: terminal",
                 "data": {"name": "terminal"},
@@ -583,6 +590,224 @@ class ActivityTuiTests(unittest.TestCase):
             await pilot.press("escape")
             await pilot.pause()
             self.assertNotIsInstance(app.screen, SubagentScreen)
+
+        self.run_app(scenario)
+
+    def test_finished_child_continuation_uses_real_callbacks_and_lineage(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app, "finished-child", "initial task")
+            record.status = "done"
+            original_session = app.session
+            app.action_open_subagent(record.id)
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SubagentScreen)
+            calls: list[tuple[tuple, dict]] = []
+
+            def fake_run_one(*args, **kwargs):
+                calls.append((args, kwargs))
+                return {"ok": True, "status": "running", "session_id": record.id,
+                        "background": True}
+
+            with mock.patch.object(app.agent, "inject_note",
+                                   wraps=app.agent.inject_note) as inject, \
+                    mock.patch.object(app.agent.subagent_manager, "run_one",
+                                      side_effect=fake_run_one):
+                await pilot.press("e")
+                await pilot.pause()
+                field = app.screen.query_one("#modal-input")
+                field.value = "continue this work"
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual(len(calls), 1)
+                args, kwargs = calls[0]
+                # A top-level child belongs to the live main-agent lineage, not
+                # a fabricated root/parent tuple.
+                self.assertEqual(args[0], app.agent.lineage)
+                self.assertEqual(kwargs["session_id"], record.id)
+                self.assertEqual(kwargs["agent_name"], record.agent_name)
+                self.assertTrue(kwargs["background"])
+                self.assertEqual(kwargs["parent_ask"], app._thread_ask)
+                self.assertEqual(kwargs["parent_session"], original_session)
+                self.assertTrue(callable(kwargs["parent_emit"]))
+                # The injection callback stays bound to the launching session
+                # even after the agent switches to another session tab.
+                app.agent.session = Session.new(
+                    app.config.session_dir, title="other tab")
+                kwargs["parent_inject"]("child finished")
+                inject.assert_called_once()
+                self.assertEqual(
+                    inject.call_args.kwargs.get("session_id"),
+                    original_session.id)
+            self.assertIn("continuing in background", "\n".join(app._history))
+            # The modal closes so a later routed permission bar is reachable.
+            self.assertNotIsInstance(app.screen, SubagentScreen)
+            answers: list[str] = []
+            worker = threading.Thread(target=lambda: answers.append(
+                app._thread_ask("Permission: Write files\nTool: write_file\n\n{}",
+                                ["a", "d"])))
+            worker.start()
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if app._approval_event is not None:
+                    break
+            await pilot.pause()
+            self.assertIsNotNone(app._approval_event)
+            await pilot.press("a")
+            await pilot.pause()
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(answers, ["a"])
+
+        self.run_app(scenario)
+
+    def test_nested_continuation_uses_actual_parent_record_lineage(self) -> None:
+        async def scenario(app, pilot):
+            parent = self._seed_agent(app, "agent-parent", "parent task")
+            child = SubagentRecord(
+                id="agent-child", parent_id=parent.id, root_id=parent.root_id,
+                depth=2, goal="nested task", model=app.config.model,
+                toolsets=["core"], status="done")
+            app.agent.subagent_manager._records[child.id] = child
+            app.action_open_subagent(child.id)
+            await pilot.pause()
+            captured: dict = {}
+
+            def fake_run_one(lineage, *args, **kwargs):
+                captured["lineage"] = lineage
+                return {"ok": True, "status": "running", "session_id": child.id,
+                        "background": True}
+
+            with mock.patch.object(app.agent.subagent_manager, "run_one",
+                                   side_effect=fake_run_one):
+                await pilot.press("e")
+                await pilot.pause()
+                app.screen.query_one("#modal-input").value = "go deeper"
+                await pilot.press("enter")
+                await pilot.pause()
+            lineage = captured["lineage"]
+            self.assertEqual((lineage.agent_id, lineage.parent_id,
+                              lineage.root_id, lineage.depth),
+                             (parent.id, parent.parent_id, parent.root_id,
+                              parent.depth))
+
+        self.run_app(scenario)
+
+    def test_foreign_child_cannot_steer_or_continue_from_viewer(self) -> None:
+        async def scenario(app, pilot):
+            foreign_root = "foreign-session"
+            parent = SubagentRecord(
+                id="foreign-parent", parent_id=foreign_root,
+                root_id=foreign_root, depth=1, goal="other tab parent",
+                model=app.config.model, toolsets=["core"], status="running")
+            child = SubagentRecord(
+                id="foreign-child", parent_id=parent.id,
+                root_id=foreign_root, depth=2, goal="other tab child",
+                model=app.config.model, toolsets=["core"], status="running")
+            manager = app.agent.subagent_manager
+            manager._records[parent.id] = parent
+            manager._records[child.id] = child
+            app.action_open_subagent(child.id)
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SubagentScreen)
+            # A foreign nested record must not inherit the manager parent as
+            # its continuation lineage.
+            self.assertIsNone(app.screen._parent_lineage(child))
+            with mock.patch.object(manager, "steer", return_value=True) as steer, \
+                    mock.patch.object(manager, "run_one") as run_one, \
+                    mock.patch.object(app.agent, "inject_note") as inject:
+                await pilot.press("e")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, SubagentScreen)
+                steer.assert_not_called()
+                self.assertIn("another session", "\n".join(app._history))
+                child.status = "done"
+                await pilot.press("e")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, SubagentScreen)
+                run_one.assert_not_called()
+                inject.assert_not_called()
+                self.assertIsNone(app.screen._parent_lineage(child))
+
+        self.run_app(scenario)
+
+    def test_continuation_failure_reports_error_notice(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app, "refused-child", "finished task")
+            record.status = "done"
+            app.action_open_subagent(record.id)
+            await pilot.pause()
+            with mock.patch.object(app.agent.subagent_manager, "run_one",
+                                   return_value={"ok": False, "status": "failed",
+                                                 "error": "continuation refused"}):
+                await pilot.press("e")
+                await pilot.pause()
+                app.screen.query_one("#modal-input").value = "try again"
+                await pilot.press("enter")
+                await pilot.pause()
+            self.assertIn("continuation refused", "\n".join(app._history))
+            self.assertIn("continuation refused", self._screen_text(app))
+            self.assertIsInstance(app.screen, SubagentScreen)
+
+        self.run_app(scenario)
+
+    def test_completed_child_replays_persisted_session_and_error(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app, "persisted-child", "replayed goal")
+            record.status = "done"
+            session = Session.new(
+                app.config.session_dir / "subagents", session_id=record.id,
+                parent_id="root", root_id="root", agent="general", depth=1,
+                kind="subagent", status="done")
+            session.messages.append({"role": "user", "content": "replayed goal"})
+            session.messages.append({"role": "assistant",
+                                     "content": "replayed final answer"})
+            session.save()
+            app.action_open_subagent(record.id)
+            await pilot.pause()
+            screen_text = self._screen_text(app)
+            self.assertIn("replayed final answer", screen_text)
+            self.assertNotIn("main › root › root", screen_text)
+            await pilot.press("escape")
+            await pilot.pause()
+            failed = self._seed_agent(app, "failed-child", "failing goal")
+            failed.status = "failed"
+            failed.error = "child exploded"
+            app.action_open_subagent(failed.id)
+            await pilot.pause()
+            self.assertIn("child exploded", self._screen_text(app))
+
+        self.run_app(scenario)
+
+    def test_final_settles_without_leaving_duplicate_live_answer(self) -> None:
+        async def scenario(app, pilot):
+            record = self._seed_agent(app, "stream-child", "stream goal")
+            record.note_event({"kind": "delta", "text": "partial draft"})
+            record.note_event({"kind": "final", "text": "settled answer"})
+            app.action_open_subagent(record.id)
+            await pilot.pause()
+            self.assertEqual(len(list(app.screen.query(AnswerBlock))), 1)
+            self.assertIn("settled answer", self._screen_text(app))
+            self.assertNotIn("partial draft", self._screen_text(app))
+
+        self.run_app(scenario)
+
+    def test_live_subagent_dock_click_opens_agents_panel(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            self._seed_agent(app, "dock-child", "live dock child")
+            app._update_activity_bar()
+            await pilot.pause()
+            dock = app.query_one("#subagent-dock")
+            self.assertTrue(dock.display)
+            await pilot.click("#subagent-dock")
+            await pilot.pause()
+            self.assertTrue(app._activity_open)
+            self.assertEqual(app._activity_tab, "agents")
+            panel = app.query_one("#activity-panel")
+            self.assertTrue(panel.display)
+            self.assertIn("dock-child", str(app._activity_items))
+            await pilot.press("escape")
+            await pilot.pause()
 
         self.run_app(scenario)
 

@@ -85,6 +85,182 @@ class AgentInterfaceTests(unittest.TestCase):
         self.assertFalse(registry.get("explore").can_be_primary)
 
     # -- real primary agent switching ---------------------------------- #
+    def test_startup_plan_agent_applies_read_only_restrictions(self) -> None:
+        cfg = self.config(agent_name="plan", deny_tools={"terminal"},
+                          allowed_tools={"read_file"})
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            self.assertTrue(app._plan)
+            self.assertEqual(app.config.agent_name, "plan")
+            self.assertTrue(app.config.read_only_tools)
+            self.assertIn("write_file", app.config.deny_tools)
+            self.assertIn("terminal", app.config.deny_tools)
+            self.assertEqual(app.config.allowed_tools, {"read_file"})
+            self.assertEqual(app.agent.runtime.autonomy_mode, "plan")
+            self.assertIn("read-only planning mode", app.config.agent_prompt)
+            badge = app._sidebar_text().plain
+            self.assertIn("plan", badge)
+            self.assertIn("read-only", badge)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_startup_custom_agent_applies_definition_restrictions(self) -> None:
+        cfg = self.config(deny_tools={"terminal"}, allowed_tools={"read_file"})
+        project_dir = self.root / ".ember" / "agents"
+        project_dir.mkdir(parents=True)
+        (project_dir / "architect.md").write_text(
+            "---\n"
+            "description: System architect\n"
+            "mode: primary\n"
+            "toolsets: core\n"
+            "tools_allow: read_file, list_directory\n"
+            "tools_deny: write_file\n"
+            "read_only: true\n"
+            "---\n"
+            "Think in systems and produce concise designs.\n", encoding="utf-8")
+        cfg = replace(cfg, agent_name="architect")
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            self.assertFalse(app._plan)
+            self.assertEqual(app.config.agent_name, "architect")
+            self.assertEqual(app.config.agent_prompt,
+                             "Think in systems and produce concise designs.")
+            self.assertTrue(app.config.read_only_tools)
+            self.assertEqual(app.config.toolsets, {"core"})
+            self.assertIn("write_file", app.config.deny_tools)
+            self.assertIn("terminal", app.config.deny_tools)
+            self.assertEqual(app.config.allowed_tools, {"read_file"})
+            badge = app._sidebar_text().plain
+            self.assertIn("architect", badge)
+            self.assertIn("System architect", badge)
+            self.assertIn("read-only", badge)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_agent_cycling_preserves_launch_baseline(self) -> None:
+        cfg = self.config(deny_tools={"terminal"}, allowed_tools={"read_file"})
+        project_dir = self.root / ".ember" / "agents"
+        project_dir.mkdir(parents=True)
+        (project_dir / "architect.md").write_text(
+            "---\n"
+            "description: System architect\n"
+            "mode: primary\n"
+            "toolsets: core\n"
+            "read_only: true\n"
+            "---\n"
+            "Think in systems.\n", encoding="utf-8")
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            baseline = {
+                "deny": set(app._base_deny),
+                "allow": set(app._base_allow),
+                "read_only": bool(app._base_read_only),
+                "toolsets": set(app._base_toolsets),
+            }
+            self.assertEqual(baseline["deny"], {"terminal"})
+            self.assertEqual(baseline["allow"], {"read_file"})
+            app._apply_agent("architect")
+            self.assertEqual(app.config.toolsets, {"core"})
+            self.assertTrue(app.config.read_only_tools)
+            app._command("/plan")
+            self.assertEqual(app.config.toolsets, baseline["toolsets"])
+            self.assertTrue(app.config.read_only_tools)
+            app._command("/build")
+            self.assertEqual(app.config.agent_name, "build")
+            self.assertFalse(app.config.read_only_tools)
+            self.assertEqual(app.config.deny_tools, baseline["deny"])
+            self.assertEqual(app.config.allowed_tools, baseline["allow"])
+            self.assertEqual(app.config.toolsets, baseline["toolsets"])
+            app._apply_agent("plan")
+            app._apply_agent("build")
+            self.assertEqual(app.config.deny_tools, baseline["deny"])
+            self.assertEqual(app.config.allowed_tools, baseline["allow"])
+            self.assertEqual(app.config.read_only_tools, baseline["read_only"])
+            self.assertEqual(app.config.toolsets, baseline["toolsets"])
+            self.assertIn("build", app._sidebar_text().plain)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_disjoint_agent_filters_fail_closed(self) -> None:
+        cfg = self.config(allowed_tools={"read_file"})
+        project_dir = self.root / ".ember" / "agents"
+        project_dir.mkdir(parents=True)
+        (project_dir / "web-only.md").write_text(
+            "---\ndescription: Web agent\nmode: primary\ntoolsets: web\n---\nWeb.\n",
+            encoding="utf-8")
+        (project_dir / "core-fetch.md").write_text(
+            "---\ndescription: Core with web allow\nmode: primary\n"
+            "toolsets: core\ntools_allow: web_fetch\n---\nCore.\n",
+            encoding="utf-8")
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._apply_agent("core-fetch")
+            self.assertEqual(app.config.toolsets, {"core"})
+            self.assertEqual(app.config.allowed_tools, {"__ember_no_tools__"})
+            app._apply_agent("web-only")
+            self.assertEqual(app.config.toolsets, {"web"})
+            self.assertEqual(app.config.allowed_tools, {"__ember_no_tools__"})
+            app._base_toolsets = {"core"}
+            app._apply_agent("web-only")
+            self.assertEqual(app.config.toolsets, set())
+            self.assertEqual(app.config.allowed_tools, {"__ember_no_tools__"})
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
+    def test_session_switch_clears_plan_badge_and_restrictions(self) -> None:
+        cfg = self.config(deny_tools={"terminal"})
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._command("/plan")
+            self.assertTrue(app._plan)
+            self.assertEqual(app.config.agent_name, "plan")
+            app._command("/new")
+            await pilot.pause()
+            self.assertFalse(app._plan)
+            self.assertEqual(app.config.agent_name, "build")
+            self.assertFalse(app.config.read_only_tools)
+            self.assertEqual(app.config.deny_tools, {"terminal"})
+            badge = app._sidebar_text().plain
+            self.assertIn("build", badge)
+            self.assertNotIn("plan", badge)
+
+        async def wrapper():
+            app = AgentApp(cfg)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await scenario(app, pilot)
+
+        asyncio.run(wrapper())
+
     def test_agent_picker_applies_real_primary_definition(self) -> None:
         cfg = self.config()
         project_dir = self.root / ".ember" / "agents"

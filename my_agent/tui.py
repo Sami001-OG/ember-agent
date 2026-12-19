@@ -30,6 +30,7 @@ from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Button, Input, Static
 
+from .activity import AgentLineage
 from .agents import AgentRegistry
 from .config import Config, load_config
 from .context import ContextManager
@@ -775,11 +776,17 @@ class AgentApp(App[None]):
         self._theme_mode = os.getenv("EMBER_THEME", "auto").lower()
         self.theme = self._resolve_theme()
         self.config = config
+        # Capture the launch-time policy before a primary agent narrows it.
+        # Switching back to Build must restore these values, not the previous
+        # agent's restrictions.
+        self._base_deny = set(config.deny_tools)
+        self._base_allow = set(config.allowed_tools)
+        self._base_read_only = bool(config.read_only_tools)
+        self._base_toolsets = set(config.toolsets)
         self.agent_registry = AgentRegistry(config)
         default_agent = self.agent_registry.default_primary()
-        self.config.agent_name = default_agent.name
-        if not self.config.agent_prompt:
-            self.config.agent_prompt = default_agent.system_prompt
+        self._plan = default_agent.name == "plan"
+        self._apply_agent_definition(default_agent, startup=True)
         self._agent_model_before: str | None = None
         # A launch-time endpoint/key belongs only to its original provider.
         self._launch_route = (config.model.partition("/")[0], config.api_key, config.base_url)
@@ -788,15 +795,18 @@ class AgentApp(App[None]):
         self.policy = PolicyGate(config)
         self.agent = Agent(config, session=self.session, memory=self.memory,
                            policy=self.policy)
+        if self._plan:
+            self.agent.runtime.autonomy_mode = "plan"
+        self.agent.runtime.deny_tools = tuple(sorted(self.config.deny_tools))
+        self.agent.runtime.toolsets = tuple(sorted(self.config.toolsets))
         self.cancelled = threading.Event()
         self._approval_event: threading.Event | None = None
+        self._approval_lock = threading.Lock()
         self._approval_value = "d"
         self._approval_deadline = 0.0
         self._approval_warn_timer = None
         self._quit_armed_at: float | None = None
         self._busy = False
-        self._plan = False
-        self._base_deny = set(config.deny_tools)
         self._tools: dict[str, dict[str, Any]] = {}
         self._live: Static | None = None
         self._live_row: AnswerBlock | None = None
@@ -1201,9 +1211,11 @@ class AgentApp(App[None]):
         mode, _ = self._mode()
         provider = self.config.model.partition("/")[0]
         registry = getattr(self, "agent_registry", None)
-        active_agent = (registry.get(getattr(self.config, "agent_name", "build"))
+        agent_name = ("plan" if getattr(self, "_plan", False)
+                      else str(getattr(self.config, "agent_name", "build") or "build"))
+        active_agent = (registry.agents.get(agent_name)
                         if registry is not None else None)
-        agent_line = getattr(self.config, "agent_name", "build") or "build"
+        agent_line = agent_name
         if active_agent is not None and active_agent.description:
             agent_line += f" · {active_agent.description}"
         if getattr(self.config, "read_only_tools", False):
@@ -2183,19 +2195,28 @@ class AgentApp(App[None]):
 
     def _on_subagent_event(self, data: dict[str, Any]) -> None:
         summary = str(data.get("summary") or "")
-        if summary:
+        parent_id = str(data.get("parent_id") or "")
+        own_parent = str(getattr(getattr(self.agent, "lineage", None),
+                                 "agent_id", "") or self.session.id)
+        foreign = bool(parent_id and parent_id != own_parent)
+        if summary and not foreign:
             self._last_update_text = summary
         kind = str(data.get("kind") or "")
         if data.get("background") and kind in {"done", "failed", "cancelled", "timeout"}:
             agent = str(data.get("agent") or "subagent")
             session = str(data.get("session_id") or data.get("agent_id") or "")
             style = SUCCESS if kind == "done" else WARNING if kind in {"cancelled", "timeout"} else ERROR
-            self._notice(f"subagent {agent} {kind} · {summary}"
-                         + (f" · /subagents log {session[:8]}" if session else ""),
-                         style)
-            if (getattr(self.config, "wake_on_subagent", False)
-                    and kind == "done" and not self._busy):
-                self._submit(f"[subagent result] {agent} finished: {summary}")
+            if foreign:
+                # A child from another session may only mark that session
+                # unread; it must not wake or notify the active one.
+                self._mark_session_unread(parent_id)
+            else:
+                self._notice(f"subagent {agent} {kind} · {summary}"
+                             + (f" · /subagents log {session[:8]}" if session else ""),
+                             style)
+                if (getattr(self.config, "wake_on_subagent", False)
+                        and kind == "done" and not self._busy):
+                    self._submit(f"[subagent result] {agent} finished: {summary}")
         self._activity_signature = None
         self._update_activity_bar()
 
@@ -2958,20 +2979,40 @@ class AgentApp(App[None]):
     def _thread_ask(self, question: str, _options: list[str] | None) -> str:
         if threading.get_ident() == getattr(self, "_thread_id", None):
             return "d"
-        done = threading.Event()
-        self._approval_event = done
-        self._approval_value = "d"
-        self._approval_deadline = time.monotonic() + max(
-            1, int(getattr(self.config, "approval_timeout", 300) or 300))
-        displayed = question if question.lstrip().startswith("Permission:") else question[:6000]
-        self._to_app(self._present_permission, displayed,
-                      list(_options or []))
-        finished = done.wait(timeout=getattr(self.config, "approval_timeout", 300))
-        self._to_app(self._clear_permission)
-        if not finished:
-            self._to_app(self._notice, "approval timed out — denied", WARNING)
+        if self._closing or not self._alive.is_set():
             return "d"
-        return self._approval_value
+        # One shared permission bar: serialize concurrent workers so a second
+        # request cannot overwrite the pending event/value of the first.
+        with self._approval_lock:
+            if self._closing or not self._alive.is_set():
+                return "d"
+            done = threading.Event()
+            self._approval_event = done
+            self._approval_value = "d"
+            timeout = max(1, int(getattr(self.config, "approval_timeout", 300)
+                                 or 300))
+            deadline = time.monotonic() + timeout
+            self._approval_deadline = deadline
+            displayed = question if question.lstrip().startswith("Permission:") else question[:6000]
+            self._to_app(self._present_permission, displayed,
+                          list(_options or []))
+            finished = False
+            while not self._closing and self._alive.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if done.wait(timeout=min(remaining, 0.25)):
+                    finished = True
+                    break
+            value = self._approval_value
+            self._to_app(self._clear_permission)
+            if self._closing or not self._alive.is_set():
+                return "d"
+            if not finished:
+                self._to_app(self._notice, "approval timed out — denied",
+                             WARNING)
+                return "d"
+            return value
 
     def _present_permission(self, question: str,
                             options: list[str] | None = None) -> None:
@@ -3287,6 +3328,9 @@ class AgentApp(App[None]):
         self.session = session
         self._unread_sessions.discard(session.id)
         self.agent.session = session
+        # The root agent identity is the session id, so a switched session
+        # cannot inherit or wake with another session's child lineage.
+        self.agent.lineage = AgentLineage.root(session.id)
         self.agent.task_state = TaskState(
             self.config.session_dir / "task_state.sqlite", session.id)
         self.agent.total_usage = {}
@@ -3321,10 +3365,16 @@ class AgentApp(App[None]):
             self._resolve_permission("d")
         if self._plan:
             self._plan = False
-            self.config.read_only_tools = False
-            self.config.deny_tools = set(self._base_deny)
+            registry = getattr(self, "agent_registry", None)
+            definition = registry.get("build") if registry is not None else None
+            if definition is not None:
+                self._apply_agent_definition(definition)
+            else:
+                self.config.read_only_tools = False
+                self.config.deny_tools = set(self._base_deny)
             self.agent.runtime.autonomy_mode = self.config.autonomy_mode
             self.agent.runtime.deny_tools = tuple(sorted(self.config.deny_tools))
+            self.agent.runtime.toolsets = tuple(sorted(self.config.toolsets))
         self._agent_role = ""
         self._ctx_percent = self._initial_context()
         view = self._view()
@@ -4059,6 +4109,64 @@ class AgentApp(App[None]):
         index = names.index(current) if current in names else -1
         self._apply_agent(names[(index + 1) % len(names)])
 
+    def _agent_allowlist(self, definition, toolsets: set[str]) -> set[str]:
+        """Effective allow-list for an agent's toolsets, never fail-open."""
+        from .tools.registry import tools_for
+
+        if not toolsets:
+            return {"__ember_no_tools__"}
+        base = set(self._base_allow)
+        allow = set(definition.tools_allow)
+        deny = set(definition.tools_deny)
+        if not allow and not deny:
+            if not base or "all" in toolsets:
+                return base
+            available = {tool.name for tool in tools_for(toolsets)}
+            effective = base & available
+            return effective or {"__ember_no_tools__"}
+        available = {tool.name for tool in tools_for(toolsets)}
+        effective = (available & allow) if allow else set(available)
+        if base:
+            effective &= base
+        effective -= deny
+        return effective or {"__ember_no_tools__"}
+
+    def _apply_agent_definition(self, definition, *, startup: bool = False) -> None:
+        """Apply a primary definition relative to the launch-time policy.
+
+        Build and Plan are the shipped defaults, so they keep the TUI's
+        baseline toolsets. Custom definitions narrow them. Deny/allow/read-only
+        are always rebuilt from the baseline, which keeps repeated agent
+        switches from accumulating another agent's restrictions.
+        """
+        from .tools.registry import all_tools
+
+        if not all_tools():
+            from .tools.intelligence import register_all
+            register_all()
+        plan_mode = definition.name == "plan"
+        baseline_toolsets = set(self._base_toolsets)
+        if definition.source == "builtin" and definition.name in {"build", "plan"}:
+            toolsets = baseline_toolsets
+        else:
+            toolsets = set(definition.toolsets)
+            if baseline_toolsets and "all" not in baseline_toolsets:
+                toolsets &= baseline_toolsets
+        read_only = (bool(self._base_read_only) or bool(definition.read_only)
+                     or plan_mode)
+        deny = set(self._base_deny) | set(definition.tools_deny)
+        if plan_mode or definition.read_only:
+            deny |= {tool.name for tool in all_tools() if not tool.read_only}
+        self.config.agent_name = definition.name
+        if definition.system_prompt:
+            self.config.agent_prompt = definition.system_prompt
+        elif not startup:
+            self.config.agent_prompt = ""
+        self.config.read_only_tools = read_only
+        self.config.toolsets = toolsets
+        self.config.deny_tools = deny
+        self.config.allowed_tools = self._agent_allowlist(definition, toolsets)
+
     def _apply_agent(self, value: str) -> None:
         if self._busy:
             self._notice("wait for the current turn to finish", WARNING)
@@ -4068,38 +4176,14 @@ class AgentApp(App[None]):
         if definition is None or not definition.can_be_primary:
             self._error(f"unknown primary agent: {value}")
             return
-        if definition.name == "plan":
-            if not getattr(self, "_plan", False):
-                self._command("/plan")
-            self.config.agent_name = "plan"
-            self._agent_role = "plan"
-        elif definition.name == "build":
-            if getattr(self, "_plan", False):
-                self._command("/build")
-            self.config.agent_name = "build"
-            self._agent_role = "build"
-            self.config.read_only_tools = False
-            self.config.deny_tools = set(self._base_deny)
-            self.config.toolsets = set(definition.toolsets)
-            self.config.allowed_tools = set()
-        else:
-            if getattr(self, "_plan", False):
-                self._command("/build")
-            self.config.agent_name = definition.name
-            self._agent_role = definition.name
-            self.config.read_only_tools = bool(definition.read_only)
-            self.config.deny_tools = set(self._base_deny) | set(definition.tools_deny)
-            self.config.toolsets = set(definition.toolsets)
-            from .tools.registry import tools_for
-
-            available = {tool.name for tool in tools_for(definition.toolsets)}
-            if definition.tools_allow:
-                available &= set(definition.tools_allow)
-            if definition.tools_deny:
-                available -= set(definition.tools_deny)
-            needs_filter = bool(definition.tools_allow or definition.tools_deny)
-            self.config.allowed_tools = available if needs_filter else set()
-        self.config.agent_prompt = definition.system_prompt
+        self._apply_agent_definition(definition)
+        self._plan = definition.name == "plan"
+        self._agent_role = definition.name
+        runtime = getattr(self.agent, "runtime", None)
+        if runtime is not None:
+            runtime.autonomy_mode = "plan" if self._plan else self.config.autonomy_mode
+            runtime.deny_tools = tuple(sorted(self.config.deny_tools))
+            runtime.toolsets = tuple(sorted(self.config.toolsets))
         if definition.model:
             if self._agent_model_before is None:
                 self._agent_model_before = self.config.model

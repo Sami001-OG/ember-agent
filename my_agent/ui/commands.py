@@ -324,17 +324,23 @@ def cmd_plan(app, value):
             app._notice("wait for the current turn to finish", WARNING)
             return
         from ..tools.registry import all_tools
-        app._plan = True
-        app.config.agent_name = "plan"
         registry = getattr(app, "agent_registry", None)
         definition = registry.get("plan") if registry is not None else None
-        app.config.agent_prompt = definition.system_prompt if definition else ""
-        app.config.read_only_tools = True
-        app.config.deny_tools = app._base_deny | {
-            tool.name for tool in all_tools() if not tool.read_only
-        }
+        apply_definition = getattr(app, "_apply_agent_definition", None)
+        app._plan = True
+        app._agent_role = "plan"
+        if definition is not None and callable(apply_definition):
+            apply_definition(definition)
+        else:
+            app.config.agent_name = "plan"
+            app.config.agent_prompt = definition.system_prompt if definition else ""
+            app.config.read_only_tools = True
+            app.config.deny_tools = app._base_deny | {
+                tool.name for tool in all_tools() if not tool.read_only
+            }
         app.agent.runtime.autonomy_mode = "plan"
         app.agent.runtime.deny_tools = tuple(sorted(app.config.deny_tools))
+        app.agent.runtime.toolsets = tuple(sorted(app.config.toolsets))
         app._notice("plan mode — read-only tools enabled", WARNING)
         app._refresh()
 
@@ -342,16 +348,22 @@ def cmd_build(app, value):
         if app._busy:
             app._notice("wait for the current turn to finish", WARNING)
             return
-        app._plan = False
-        app.config.agent_name = "build"
         registry = getattr(app, "agent_registry", None)
         definition = registry.get("build") if registry is not None else None
-        app.config.agent_prompt = definition.system_prompt if definition else ""
-        app.config.read_only_tools = False
-        app.config.deny_tools = set(app._base_deny)
-        app.config.allowed_tools = set()
+        apply_definition = getattr(app, "_apply_agent_definition", None)
+        app._plan = False
+        app._agent_role = "build"
+        if definition is not None and callable(apply_definition):
+            apply_definition(definition)
+        else:
+            app.config.agent_name = "build"
+            app.config.agent_prompt = definition.system_prompt if definition else ""
+            app.config.read_only_tools = False
+            app.config.deny_tools = set(app._base_deny)
+            app.config.allowed_tools = set()
         app.agent.runtime.autonomy_mode = app.config.autonomy_mode
         app.agent.runtime.deny_tools = tuple(sorted(app.config.deny_tools))
+        app.agent.runtime.toolsets = tuple(sorted(app.config.toolsets))
         app._notice("build mode — all tools enabled", SUCCESS)
         app._refresh()
 

@@ -10,8 +10,10 @@ stopping it.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -85,6 +87,8 @@ class SubagentScreen(ModalScreen[None]):
         self._reasoning_text = ""
         self._head_text = ""
         self._loaded = False
+        self._fallback_done = False
+        self._shown_error = ""
 
     # -- plumbing ------------------------------------------------------ #
     def _manager(self):
@@ -175,33 +179,137 @@ class SubagentScreen(ModalScreen[None]):
 
     def action_cancel_agent(self) -> None:
         manager = self._manager()
+        record = self._record()
+        if record is not None and not self._owns_record(record):
+            self.app._error("subagent belongs to another session")
+            return
         if manager is not None and manager.cancel(self.agent_id):
             self._refresh_view()
             self.app._notice(f"subagent {self.agent_id[:8]} stopping", DIM)
+
+    def _active_owner(self) -> str:
+        session = getattr(self.app, "session", None)
+        owner = str(getattr(session, "id", "") or "")
+        lineage = getattr(getattr(self.app, "agent", None), "lineage", None)
+        root = str(getattr(lineage, "root_id", "") or "")
+        if owner and root and owner != root:
+            return ""
+        return owner or root
+
+    def _owns_record(self, record) -> bool:
+        owner = self._active_owner()
+        root_id = str(getattr(record, "root_id", "") or "")
+        return bool(owner and root_id and root_id == owner)
+
+    def _parent_lineage(self, record):
+        """Resolve the real parent lineage for an owned continuation.
+
+        Prefer an actual parent record (nested delegation); otherwise use the
+        live main-agent lineage. Foreign records or unknown owners are
+        rejected instead of fabricating a root/depth lineage.
+        """
+        from ..activity import AgentLineage
+
+        if not self._owns_record(record):
+            return None
+        manager = self._manager()
+        parent_id = str(record.parent_id or "")
+        if manager is not None and parent_id:
+            parent = manager.get(parent_id)
+            if parent is not None and parent.id != record.id:
+                if str(parent.root_id or "") != str(record.root_id or ""):
+                    return None
+                return AgentLineage(parent.id, parent.parent_id,
+                                    parent.root_id, parent.depth)
+        lineage = getattr(getattr(self.app, "agent", None), "lineage", None)
+        if (isinstance(lineage, AgentLineage)
+                and str(lineage.root_id or "") == str(record.root_id or "")):
+            return lineage
+        return None
+
+    def _lineage_label(self, record) -> str:
+        manager = self._manager()
+        parts: list[str] = []
+        seen: set[str] = set()
+        parent_id = record.parent_id
+        while parent_id and len(parts) < 6:
+            pid = str(parent_id)
+            if pid in seen or pid == record.id:
+                break
+            seen.add(pid)
+            label = pid[:8]
+            if label not in parts:
+                parts.append(label)
+            parent = manager.get(pid) if manager is not None else None
+            parent_id = parent.parent_id if parent is not None else None
+        root_id = str(record.root_id or "")
+        if root_id and root_id != record.id:
+            label = root_id[:8]
+            if label not in parts:
+                parts.append(label)
+        parts.reverse()
+        return "main" + (" › " + " › ".join(parts) if parts else "")
 
     def action_steer_agent(self) -> None:
         manager = self._manager()
         record = self._record()
         if manager is None or record is None:
             return
+        if not self._owns_record(record):
+            self.app._error("subagent belongs to another session")
+            return
         target = self.agent_id
         if record.status in {"done", "failed", "cancelled", "timeout"}:
             def continue_run(value: str) -> None:
                 if not value:
                     return
-                from ..activity import AgentLineage
-
-                lineage = AgentLineage(
-                    str(record.parent_id or "root"), None,
-                    record.root_id, max(0, record.depth - 1))
-                manager.run_one(
-                    lineage, value, agent_name=record.agent_name,
-                    session_id=record.id, background=True,
-                    parent_emit=lambda kind, data: self.app._to_app(
-                        self.app._on_event, kind, data),
-                    parent_ask=self.app._thread_ask,
-                    parent_session=getattr(self.app, "session", None))
-                self._refresh_view()
+                if not self._owns_record(record):
+                    self.app._error("subagent belongs to another session")
+                    self._refresh_view()
+                    return
+                lineage = self._parent_lineage(record)
+                if lineage is None:
+                    self.app._error(
+                        "cannot continue subagent without a matching parent session")
+                    self._refresh_view()
+                    return
+                parent_session = getattr(self.app, "session", None)
+                agent = getattr(self.app, "agent", None)
+                parent_inject = None
+                if agent is not None:
+                    owner = self._active_owner()
+                    binder = getattr(agent, "_session_inject_note", None)
+                    if callable(binder) and owner:
+                        parent_inject = binder(owner)
+                try:
+                    result = manager.run_one(
+                        lineage, value, agent_name=record.agent_name,
+                        session_id=record.id, background=True,
+                        parent_emit=lambda kind, data: self.app._to_app(
+                            self.app._on_event, kind, data),
+                        parent_ask=self.app._thread_ask,
+                        parent_session=parent_session,
+                        parent_inject=parent_inject)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("subagent continuation failed", exc_info=exc)
+                    message = (f"could not continue subagent: "
+                               f"{type(exc).__name__}: {exc}")
+                    self.app._error(message)
+                    self._mount_error_notice(message)
+                    return
+                if not result.get("ok"):
+                    message = ("could not continue subagent: "
+                               + str(result.get("error")
+                                     or result.get("status") or "failed"))
+                    self.app._error(message)
+                    self._refresh_view()
+                    self._mount_error_notice(message)
+                    return
+                self.app._notice(
+                    f"subagent {record.id[:8]} continuing in background", DIM)
+                # Leave the modal so routed permission prompts on the main
+                # screen can receive a/y/d while the continuation works.
+                self.action_close_view()
 
             self.app.push_screen(
                 InputScreen("Continue subagent",
@@ -224,13 +332,20 @@ class SubagentScreen(ModalScreen[None]):
         manager = self._manager()
         if record is None or manager is None:
             return
+        if not self._owns_record(record):
+            self.app._error("subagent belongs to another session")
+            return
         paused = not record.paused
         if manager.pause(self.agent_id, paused):
             self._refresh_view()
 
     def action_stop_subtree(self) -> None:
         manager = self._manager()
+        record = self._record()
         if manager is None:
+            return
+        if record is not None and not self._owns_record(record):
+            self.app._error("subagent belongs to another session")
             return
         count = manager.stop_subtree(self.agent_id)
         if count:
@@ -257,6 +372,8 @@ class SubagentScreen(ModalScreen[None]):
         self._live_text = ""
         self._reasoning_row = None
         self._reasoning_text = ""
+        self._fallback_done = False
+        self._shown_error = ""
         record = self._record()
         try:
             view = self._transcript()
@@ -295,9 +412,7 @@ class SubagentScreen(ModalScreen[None]):
                 head_widget.update(text)
             return
         data = record.as_dict()
-        lineage = "main › " + (" › ".join(
-            str(part)[:8] for part in (data.get("root_id"), data.get("parent_id"))
-            if part and str(part) != str(data.get("id"))))
+        lineage = self._lineage_label(record)
         cost = data.get("cost")
         manager = self._manager()
         children = [row for row in manager.list()
@@ -330,23 +445,121 @@ class SubagentScreen(ModalScreen[None]):
             self._reset_transcript()
         fresh = [event for event in events
                  if int(event.get("seq") or 0) > self._last_seq]
-        if not fresh:
+        if fresh:
+            was_bottom = view.scroll_y >= view.max_scroll_y - 1
+            for event in fresh:
+                try:
+                    self._render_event(event)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("subagent view render failed", exc_info=exc)
+                self._last_seq = max(self._last_seq, int(event.get("seq") or 0))
+            self._rendered = len(events)
+            if was_bottom:
+                self.call_after_refresh(lambda: view.scroll_end(animate=False))
+        elif (not events and not self._fallback_done
+              and record.status in {"done", "failed", "cancelled", "timeout"}):
+            # Persisted child sessions may predate or lack structured events;
+            # replay the durable child session transcript instead of showing
+            # only the goal header.
+            self._fallback_done = True
+            fallback = self._fallback_events(record)
+            if fallback:
+                for event in fallback:
+                    try:
+                        self._render_event(event)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("subagent replay render failed", exc_info=exc)
+                self.call_after_refresh(lambda: view.scroll_end(animate=False))
+        self._show_record_error(record, events)
+
+    def _fallback_events(self, record) -> list[dict[str, Any]]:
+        """Replay a completed child's persisted session as display events."""
+        from ..session import Session
+
+        session_dir = Path(getattr(self.app.config, "session_dir", "")) / "subagents"
+        try:
+            session = Session.load(session_dir, record.session_storage)
+        except (OSError, ValueError):
+            if record.answer.strip():
+                return [{"kind": "final", "text": record.answer}]
+            return []
+        events: list[dict[str, Any]] = []
+        calls: dict[str, dict[str, Any]] = {}
+        for message in session.messages:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "")
+            content = str(message.get("content") or "")
+            if role == "user":
+                if content.strip() and content.strip() != record.goal.strip():
+                    events.append({"kind": "user", "text": content})
+                continue
+            if role == "assistant":
+                reasoning = str(message.get("reasoning") or "")
+                if reasoning.strip():
+                    events.append({"kind": "thought", "text": reasoning})
+                tool_calls = message.get("tool_calls") or []
+                if isinstance(tool_calls, list) and tool_calls:
+                    for call in tool_calls:
+                        if not isinstance(call, dict):
+                            continue
+                        function = call.get("function") or {}
+                        if not isinstance(function, dict):
+                            function = {}
+                        name = str(function.get("name") or "tool")
+                        try:
+                            args = json.loads(function.get("arguments") or "{}")
+                        except (TypeError, ValueError):
+                            args = {}
+                        if not isinstance(args, dict):
+                            args = {}
+                        call_id = str(call.get("id") or name)
+                        calls[call_id] = {"name": name, "args": args}
+                        events.append({"kind": "tool_start", "id": call_id,
+                                       "name": name, "args": args})
+                elif content.strip():
+                    events.append({"kind": "final", "text": content})
+                continue
+            if role == "tool":
+                call_id = str(message.get("tool_call_id") or "")
+                info = calls.pop(call_id, {})
+                events.append({"kind": "tool_result", "id": call_id,
+                               "name": info.get("name") or "tool",
+                               "result": content})
+        if not events and record.answer.strip():
+            events.append({"kind": "final", "text": record.answer})
+        return events
+
+    def _mount_error_notice(self, text: str) -> None:
+        content = Text()
+        content.append("! ", style="bold")
+        content.append(_one_line(text, 500))
+        self._mount(Static(content, classes="error", markup=False))
+
+    def _show_record_error(self, record, events: list[dict[str, Any]]) -> None:
+        """Surface a failed child's error when no error event was recorded."""
+        error = str(getattr(record, "error", "") or "").strip()
+        if not error or error == self._shown_error:
             return
-        was_bottom = view.scroll_y >= view.max_scroll_y - 1
-        for event in fresh:
-            try:
-                self._render_event(event)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("subagent view render failed", exc_info=exc)
-            self._last_seq = max(self._last_seq, int(event.get("seq") or 0))
-        self._rendered = len(events)
-        if was_bottom:
-            self.call_after_refresh(lambda: view.scroll_end(animate=False))
+        if record.status not in {"failed", "cancelled", "timeout"}:
+            return
+        if any(str(event.get("kind") or "") == "error"
+               and str(event.get("text") or "").strip() for event in events):
+            self._shown_error = error
+            return
+        self._shown_error = error
+        self._mount_error_notice(error)
 
     def _render_event(self, event: dict[str, Any]) -> None:
         kind = str(event.get("kind") or "")
         text = str(event.get("text") or "")
         app = self.app
+        if kind == "user":
+            if text.strip():
+                self._clear_live()
+                self._finish_reasoning_row()
+                self._mount(UserMessage(text))
+            return
         if kind == "delta":
             if text:
                 self._live_text = (self._live_text + text)[-16000:]
@@ -420,12 +633,9 @@ class SubagentScreen(ModalScreen[None]):
             self._finish_reasoning_row()
             return
         if kind == "final":
-            self._clear_live(remove_row=False)
-            if self._live_row is not None:
-                self._live_row.remove()
-            self._live = None
-            self._live_row = None
-            self._live_text = ""
+            # Drop the streaming preview row; otherwise the partial answer
+            # stays above the settled Markdown answer.
+            self._clear_live()
             if text.strip():
                 self._mount(AnswerBlock(text))
             return
