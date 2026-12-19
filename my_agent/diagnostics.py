@@ -172,6 +172,41 @@ def count_log_lines(path: Path | str | None = None) -> int:
         return 0
 
 
+def create_diagnostic_bundle(config: Any, destination: Path | str) -> Path:
+    """Write a privacy-safe zip: environment, safe config subset, log tail."""
+    import json as _json
+    import platform
+    import time as _time
+    import zipfile
+
+    target = Path(destination).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    safe_fields = (
+        "model", "llm_transport", "responses_cache_mode", "log_level",
+        "http_log_level", "reasoning_effort_auto", "reasoning_effort_adaptive",
+        "autonomy_mode", "max_steps", "max_tokens", "context_window",
+        "tool_catalog_mode", "sandbox", "stream",
+        "subagent_max_concurrency", "subagent_max_depth", "notify_command",
+        "statusline",
+    )
+    summary = {
+        "created": _time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "config": {name: str(getattr(config, name, "")) for name in safe_fields},
+    }
+    log_path = log_path_for(config)
+    lines = read_recent_logs(log_path, limit=3000)
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("summary.json", _json.dumps(summary, indent=2))
+        archive.writestr("logs/ember.log", "\n".join(lines) + "\n")
+    try:
+        target.chmod(0o600)
+    except OSError:
+        pass
+    return target
+
+
 def read_recent_logs(path: Path | str | None = None, *, limit: int = 80,
                      max_chars: int = 30_000) -> list[str]:
     """Return the newest redacted log lines (bounded) for the log viewer."""

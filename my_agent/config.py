@@ -50,9 +50,10 @@ def _path(name: str, default: Path | str) -> Path:
 
 @dataclass
 class Config:
-    # Model: "provider/model". Only the two bundled NVIDIA NIM routes are
-    # available without connecting a provider. Other routes require an explicit
-    # `/connect` or custom endpoint and are validated before inference.
+    # Model: "provider/model". Only the bundled routes (the two NVIDIA NIM
+    # models and the free OpenCode Zen DeepSeek 1214) are available without
+    # connecting a provider; a provider key is still required. Other routes
+    # require an explicit `/connect` or custom endpoint.
     model: str = os.getenv("LLM_MODEL", DEFAULT_MODEL)
     api_key: str | None = os.getenv("LLM_API_KEY") or None
     base_url: str | None = os.getenv("LLM_BASE_URL") or None
@@ -279,6 +280,19 @@ class Config:
     subagent_token_budget: int = _int("SUBAGENT_TOKEN_BUDGET", 0)
     subagent_cost_budget: float = _float("SUBAGENT_COST_BUDGET", 0.0)
     activity_retention: int = _int("ACTIVITY_RETENTION", 200)
+    notify_command: str = os.getenv("EMBER_NOTIFY_COMMAND", "")
+    reduced_motion: bool = field(default_factory=lambda: os.getenv(
+        "EMBER_REDUCED_MOTION", "").strip().lower() in {"1", "true", "yes", "on"}
+        or os.getenv("EMBER_ANIMATIONS", "").strip().lower() in {"0", "off", "none", "false"})
+    keymap_file: Path = _path(
+        "EMBER_KEYMAP_FILE", Path.home() / ".config" / "ember" / "keymap.json")
+    statusline: str = os.getenv(
+        "EMBER_STATUSLINE", "tokens,percent,cost,mode,branch,sandbox")
+    mouse_selection: bool = field(default_factory=lambda: os.getenv(
+        "EMBER_MOUSE_SELECTION", "1").strip().lower()
+        not in {"0", "false", "no", "off"})
+    screen_reader: bool = field(default_factory=lambda: os.getenv(
+        "EMBER_SCREEN_READER", "0").strip().lower() in {"1", "true", "yes", "on"})
 
     # Context window management
     context_window: int = _int("CONTEXT_WINDOW", 0)  # 0 = infer from model

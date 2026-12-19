@@ -640,6 +640,20 @@ class GapTests(unittest.TestCase):
         self.assertEqual(llm._payload([], [], False)["reasoning_effort"], "low")
         self.assertEqual(sanitize_effort("xhigh", "tokenrouter"), "max")
         self.assertEqual(sanitize_effort("high", "openai"), "high")
+        llm.close()
+
+        cfg1214 = self.config(
+            model="opencode-zen/deepseek-v4.1-flash-free",
+            reasoning_effort="low", reasoning_effort_auto=False)
+        llm1214 = LLM(cfg1214)
+        try:
+            self.assertEqual(llm1214.base_url, "https://opencode.ai/zen/v1")
+            self.assertEqual(llm1214.provider, "opencode-zen")
+            self.assertEqual(llm1214.model_name, "deepseek-v4.1-flash-free")
+            self.assertEqual(llm1214._payload([], [], False)["reasoning_effort"],
+                             "low")
+        finally:
+            llm1214.close()
 
     def test_reasoning_is_harness_only_in_provider_payload(self) -> None:
         from my_agent.llm import LLM

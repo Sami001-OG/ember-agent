@@ -634,7 +634,9 @@ class TUIIntegrationTests(unittest.TestCase):
                 "result": '{"error": "command failed"}'})
             await pilot.pause()
             first = app.query(ActivityGroup).last()
-            self.assertFalse(first.expanded)
+            # Failures auto-expand their group so the error evidence is
+            # visible without hunting for the toggle.
+            self.assertTrue(first.expanded)
             self.assertIn("1 command", first.summary.render().plain)
             self.assertIn("1 failed", first.summary.render().plain)
 

@@ -39,7 +39,7 @@ class FakeAgent:
             FakeAgent.created.append({
                 "config": config, "lineage": lineage, "session": session})
 
-    def run(self, goal, ask_user=None, emit=None, cancelled=None):
+    def run(self, goal, ask_user=None, emit=None, cancelled=None, steer=None):
         with FakeAgent.lock:
             FakeAgent.current += 1
             FakeAgent.peak = max(FakeAgent.peak, FakeAgent.current)
@@ -329,7 +329,7 @@ class SubagentManagerTests(unittest.TestCase):
                 self.outcome, self.last_verification = "complete", "passed"
                 self.total_usage: dict[str, float] = {}
 
-            def run(self, goal, ask_user=None, emit=None, cancelled=None):
+            def run(self, goal, ask_user=None, emit=None, cancelled=None, steer=None):
                 if goal.startswith("parent"):
                     child = self.manager.run_one(
                         self.lineage, "child job", timeout=20,

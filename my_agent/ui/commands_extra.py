@@ -8,7 +8,9 @@ import logging
 logger = logging.getLogger(__name__)
 
 import getpass
+import os
 import re
+import time
 from pathlib import Path
 
 from .. import __version__
@@ -63,10 +65,24 @@ EXTRA_HELP = [
     ("/review [instructions]", "Background reviewer subagent"),
     ("/refine [focus]", "Background self-improvement review"),
     ("/moa <prompt>", "Mixture-of-agents prompt"),
-    ("/agents", "Show active agents and tasks"),
+    ("/agents", "Show the live subagent roster"),
     ("/subagents", "Alias for /agents"),
-    ("/activity [agents|shell|tasks|logs]", "Open the activity panel tab"),
+    ("/agent", "Switch the active agent role (build/plan/explore)"),
+    ("/activity [agents|shell|tasks|changes|logs]", "Open the activity panel tab"),
     ("/logs", "Open the diagnostics log viewer"),
+    ("/timeline [edit|fork <n>]", "Browse user turns; edit a prompt or fork from a turn"),
+    ("/keymap [list|reset|set <action> <key>]", "View or remap keyboard shortcuts"),
+    ("/editor", "Edit the prompt in $VISUAL/$EDITOR (Ctrl+E)"),
+    ("/vim [on|off]", "Toggle basic Vim normal/insert editing in the composer"),
+    ("/copy [last|code]", "Copy the last reply or its last code block to clipboard"),
+    ("/statusline [items|all|reset]", "Choose footer status items: tokens, percent, cost, mode, branch, elapsed"),
+    ("/attach <path>", "Attach a workspace file reference (@path) to the prompt"),
+    ("/theme [name|list]", "Browse themes with live preview or set one"),
+    ("/animations [on|off]", "Toggle reduced motion (flame animation)"),
+    ("/a11y [on|off]", "Accessibility mode: high contrast, no animations"),
+    ("/terminal-setup", "Show terminal key and Alt-key setup hints"),
+    ("/feedback [path]", "Create a redacted diagnostics ZIP for bug reports"),
+    ("/share [path]", "Export a redacted HTML transcript to share locally"),
     ("/btw <question>", "Side question without changing the transcript"),
     ("/steer <text>", "Inject guidance into the active turn"),
     ("/followup <text>", "Queue a follow-up prompt"),
@@ -568,8 +584,43 @@ def cmd_learn(app, value):
 
 
 def cmd_review(app, value):
-    _background_goal(app, f"Independently review the recent work. {value} "
-                     "Report findings with file references.", "review")
+    """Diff-aware review: include current changes and submit as a turn."""
+    gather = getattr(app, "_git_diff_sections", None)
+    sections = {}
+    if callable(gather):
+        try:
+            sections = gather()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("review diff gather failed", exc_info=exc)
+    if not sections:
+        try:
+            sections = app._diff_sections()
+        except Exception:  # noqa: BLE001
+            sections = {}
+    parts = [
+        "Independently review the recent changes for correctness bugs, "
+        "security issues, regressions, and missed edge cases. Report concise "
+        "findings with file references; do not modify files unless asked.",
+    ]
+    if value:
+        parts.append(f"Focus: {value}")
+    if sections:
+        budget = 24000
+        parts.append("Current diff:")
+        for path in sorted(sections):
+            diff = str(sections[path])
+            if budget <= 0:
+                parts.append("... diff truncated ...")
+                break
+            chunk = diff[:budget]
+            budget -= len(chunk)
+            parts.append(f"--- {path} ---\n{chunk}")
+    prompt = "\n\n".join(parts)
+    if app._busy:
+        app._queue.append(prompt)
+        app._notice(f"review queued ({len(app._queue)})", DIM)
+        return
+    app._submit(prompt)
 
 
 def cmd_refine(app, value):
@@ -587,13 +638,18 @@ def cmd_moa(app, value):
 
 
 def cmd_agents(app, value):
+    """Show the live subagent roster in the activity dock."""
+    app.action_activity_tab("agents")
+
+
+def cmd_agent(app, value):
     app.action_agent_picker()
 
 
 def cmd_activity(app, value):
     tab = (value or "agents").strip().lower()
-    if tab not in {"agents", "shell", "tasks", "logs"}:
-        app._error("usage: /activity [agents|shell|tasks|logs]")
+    if tab not in {"agents", "shell", "tasks", "changes", "logs"}:
+        app._error("usage: /activity [agents|shell|tasks|changes|logs]")
         return
     app.action_activity_tab(tab)
 
@@ -622,15 +678,40 @@ def cmd_btw(app, value):
         return
     import threading
 
+    from ..llm import LLM
+    from ..sanitize import repair_tool_pairs
+
     def ask() -> None:
+        llm = None
         try:
-            messages = [{"role": "system", "content": "Answer briefly from the conversation."}]
-            messages.extend(dict(m) for m in app.session.messages[-20:])
-            messages.append({"role": "user", "content": value})
-            response = app.agent.llm.ask(messages, [], None)
-            app.call_from_thread(app._notice, f"btw: {response.content.strip()[:600]}", SUCCESS)
+            history = [dict(message) for message in app.session.messages[-20:]
+                       if isinstance(message, dict)
+                       and message.get("role") in {"user", "assistant", "tool"}]
+            # Repair dangling assistant tool calls before sending a slice
+            # of the transcript; raw slices can start mid-tool-batch and
+            # providers reject orphan tool rows.
+            history = repair_tool_pairs(history)
+            messages = [
+                {"role": "system",
+                 "content": "Answer briefly from the conversation."},
+                *history,
+                {"role": "user", "content": value},
+            ]
+            # Own client instance: /btw can run while a turn is streaming
+            # and must not race the primary LLM's request state.
+            llm = LLM(app.config)
+            response = llm.ask(messages, [], None)
+            app._to_app(app._notice,
+                        f"btw: {response.content.strip()[:600]}", SUCCESS)
         except Exception as exc:  # noqa: BLE001
-            app.call_from_thread(app._error, f"btw failed: {type(exc).__name__}: {exc}")
+            app._to_app(app._error,
+                        f"btw failed: {type(exc).__name__}: {exc}")
+        finally:
+            if llm is not None:
+                try:
+                    llm.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     threading.Thread(target=ask, daemon=True).start()
     app._notice("btw running in the background…", DIM)
@@ -687,14 +768,250 @@ def cmd_search(app, value):
 
 
 def cmd_theme(app, value):
-    mode = value.lower() if value else "auto"
-    if mode not in {"dark", "light", "auto"}:
-        app._error("theme must be dark, light or auto")
+    mode = value.strip().lower()
+    if not mode:
+        app.action_theme_picker()
         return
-    app._theme_mode = mode
-    app.theme = app._resolve_theme()
+    if mode in {"list", "gallery", "choose", "picker"}:
+        app.action_theme_picker()
+        return
+    if mode in {"dark", "light", "auto", "ember", "ember-light", "contrast",
+                "high-contrast", "ember-contrast"}:
+        app._theme_mode = mode
+        app.theme = app._resolve_theme()
+        app._refresh()
+        app._notice(f"theme → {mode} ({app.theme})", SUCCESS)
+        return
+    app._error("theme must be dark, light, auto, ember, ember-light, "
+               "contrast, or no argument to browse themes")
+
+
+def cmd_timeline(app, value):
+    text = str(value or "").strip()
+    if not text:
+        app.action_timeline()
+        return
+    parts = text.split()
+    action = parts[0].lower()
+    if action in {"edit", "fork"} and len(parts) > 1:
+        try:
+            position = int(parts[1]) - 1
+        except ValueError:
+            app._error("usage: /timeline [edit|fork <n>]")
+            return
+        entries = app._timeline_entries()
+        if not 0 <= position < len(entries):
+            app._error("no user turn with that number")
+            return
+        app._handle_timeline(f"{action}:{entries[position][0]}")
+        return
+    app.action_timeline()
+
+
+def cmd_keymap(app, value):
+    text = str(value or "").strip()
+    if not text or text == "list":
+        rows = []
+        for key, binding in getattr(app, "_bindings", []):
+            if binding.action:
+                original = binding.key
+                rows.append((binding.action, original, binding.description or ""))
+        app._add_table(["action", "key", "description"],
+                       [(a, k, d) for a, k, d in rows], "keymap")
+        app._notice("use /keymap set <action> <key> · /keymap reset",
+                    DIM)
+        return
+    parts = text.split(None, 2)
+    if parts[0] == "reset":
+        app.reset_keymap()
+        app._notice("keymap reset to defaults", SUCCESS)
+        return
+    if parts[0] == "set" and len(parts) >= 3:
+        action, key = parts[1], parts[2]
+        if app.set_keymap(action, key):
+            app._notice(f"keymap: {action} → {key}", SUCCESS)
+        else:
+            app._error("unknown action; use /keymap list")
+        return
+    app._error("usage: /keymap [list|reset|set <action> <key>]")
+
+
+def cmd_editor(app, value):
+    app.action_open_editor()
+
+
+def cmd_vim(app, value):
+    level = str(value or "").strip().lower()
+    if level in {"on", "true", "1", "enable"}:
+        app._vim_mode = True
+        app._vim_normal = True
+    elif level in {"off", "false", "0", "disable"}:
+        app._vim_mode = False
+        app._vim_normal = False
+    elif level:
+        app._error("usage: /vim [on|off]")
+        return
+    if app._vim_mode:
+        app._notice("vim mode on — insert/normal (Esc for normal)", SUCCESS)
+    else:
+        app._notice("vim mode off", SUCCESS)
+
+
+def cmd_copy(app, value):
+    what = str(value or "last").strip().lower()
+    if what not in {"last", "code", "block"}:
+        app._error("usage: /copy [last|code]")
+        return
+    app.copy_last_reply(what)
+
+
+def cmd_statusline(app, value):
+    text = str(value or "").strip().lower()
+    allowed = ["tokens", "percent", "cost", "mode", "branch", "elapsed",
+               "sandbox"]
+    if not text or text in {"list", "status"}:
+        app._add_table(
+            ["item", "enabled"],
+            [(item, "yes" if item in app._statusline_items else "no")
+             for item in allowed], "statusline")
+        app._notice("usage: /statusline <items|all|reset> "
+                    "(comma-separated)", DIM)
+        return
+    if text == "reset":
+        app._statusline_items = list(allowed)
+    elif text == "all":
+        app._statusline_items = list(allowed)
+    else:
+        wanted = [item.strip() for item in text.split(",") if item.strip()]
+        unknown = [item for item in wanted if item not in allowed]
+        if unknown:
+            app._error("unknown statusline item(s): " + ", ".join(unknown))
+            return
+        app._statusline_items = wanted
     app._refresh()
-    app._notice(f"theme → {mode} ({app.theme})", SUCCESS)
+    app._notice("statusline → " + ",".join(app._statusline_items), SUCCESS)
+
+
+def cmd_attach(app, value):
+    from ..tools.common import safe_path
+
+    raw = str(value or "").strip()
+    if not raw:
+        app._error("usage: /attach <path>")
+        return
+    try:
+        target = safe_path(app.config.workdir, raw)
+    except ValueError as exc:
+        app._error(str(exc))
+        return
+    if not target.is_file():
+        app._error(f"file not found: {raw}")
+        return
+    relative = str(target.relative_to(app.config.workdir)).replace("\\", "/")
+    if " " in relative:
+        app._error("attached paths cannot contain spaces; move or rename the file")
+        return
+    if "@" + relative not in app._attachments:
+        app._attachments.append("@" + relative)
+    composer = app.query_one("#prompt")
+    current = composer.value
+    addition = "@" + relative
+    composer.value = (current + (" " if current and not current.endswith(" ") else "")
+                      + addition)
+    lines = composer.value.split("\n")
+    composer.cursor_location = (len(lines) - 1, len(lines[-1]))
+    app._notice(f"attached {relative}", SUCCESS)
+
+
+def cmd_share(app, value):
+    raw = str(value or "").strip()
+    if raw:
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = app.config.workdir / target
+    else:
+        target = (app.config.session_dir / "shared" /
+                  f"ember-{app.session.id}.html")
+    try:
+        count = export_html(app.session, target, True)
+    except Exception as exc:  # noqa: BLE001
+        app._error(f"could not export shareable transcript: {exc}")
+        return
+    app._notice(f"shareable transcript → {target} ({count} entries, redacted)",
+                SUCCESS)
+
+
+def cmd_feedback(app, value):
+    from ..diagnostics import create_diagnostic_bundle
+
+    raw = str(value or "").strip()
+    target = (Path(raw) if raw else
+              app.config.session_dir / "feedback" /
+              f"ember-diagnostics-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+    try:
+        path = create_diagnostic_bundle(app.config, target)
+    except Exception as exc:  # noqa: BLE001
+        app._error(f"could not create diagnostics bundle: {exc}")
+        return
+    app._notice(f"diagnostics bundle → {path} (redacted)", SUCCESS)
+
+
+def cmd_animations(app, value):
+    level = str(value or "").strip().lower()
+    if level in {"off", "on"}:
+        enabled = level == "on"
+        app.config.reduced_motion = not enabled
+    else:
+        enabled = not getattr(app.config, "reduced_motion", False)
+        app.config.reduced_motion = not enabled
+    try:
+        app.animation_level = "full" if enabled else "none"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("animation toggle failed", exc_info=exc)
+    app._notice(f"animations {'on' if enabled else 'off'}", SUCCESS)
+
+
+def cmd_accessibility(app, value):
+    level = str(value or "").strip().lower()
+    if level in {"on", "off"}:
+        enabled = level == "on"
+    else:
+        enabled = not (getattr(app.config, "screen_reader", False)
+                       and getattr(app.config, "reduced_motion", False))
+    app.config.screen_reader = enabled
+    app.config.reduced_motion = enabled
+    try:
+        app.animation_level = "none" if enabled else "full"
+    except Exception:  # noqa: BLE001
+        pass
+    if enabled:
+        app._theme_mode = "contrast"
+        app.theme = "ember-contrast"
+    else:
+        app._theme_mode = "auto"
+        app.theme = app._resolve_theme()
+    app.set_class(enabled, "screen-reader")
+    app._refresh()
+    app._notice(f"accessibility mode {'on' if enabled else 'off'}", SUCCESS)
+
+
+def cmd_terminal_setup(app, value):
+    import shutil as _shutil
+    import sys as _sys
+
+    rows = [
+        ("terminal", os.getenv("TERM", "unknown")),
+        ("termux", "yes" if _shutil.which("termux-setup-storage") else "no"),
+        ("tmux", "yes" if os.getenv("TMUX") else "no"),
+        ("darwin option=meta", "set 'Use Option as Meta Key' in Terminal "
+                               "settings for Alt shortcuts" if _sys.platform == "darwin"
+         else "not applicable"),
+        ("tmux alt keys", "add `setw -g xterm-keys on` so Alt+1..5 arrive"
+         if os.getenv("TMUX") else "not inside tmux"),
+    ]
+    app._add_table(["field", "value"], rows, "terminal setup")
+    app._notice("Ctrl+J works in every terminal; Alt+... needs terminal support",
+                DIM)
 
 
 def cmd_stats(app, value):
@@ -821,8 +1138,13 @@ HANDLERS = {
     "/subgoal": cmd_subgoal, "/loop": cmd_loop, "/heartbeat": cmd_heartbeat,
     "/cron": cmd_cron, "/learn": cmd_learn, "/review": cmd_review,
     "/refine": cmd_refine, "/moa": cmd_moa, "/agents": cmd_agents,
-    "/subagents": cmd_agents, "/activity": cmd_activity,
+    "/subagents": cmd_agents, "/agent": cmd_agent, "/activity": cmd_activity,
     "/logs": cmd_logs, "/jobs": cmd_jobs, "/btw": cmd_btw,
+    "/timeline": cmd_timeline, "/keymap": cmd_keymap, "/editor": cmd_editor,
+    "/vim": cmd_vim, "/copy": cmd_copy, "/statusline": cmd_statusline,
+    "/attach": cmd_attach, "/feedback": cmd_feedback, "/share": cmd_share,
+    "/animations": cmd_animations, "/a11y": cmd_accessibility,
+    "/terminal-setup": cmd_terminal_setup,
     "/steer": cmd_steer, "/followup": cmd_followup,
     "/format": cmd_format,
     "/mini": cmd_mini,

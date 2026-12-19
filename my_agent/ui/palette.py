@@ -103,11 +103,43 @@ class CommandPaletteScreen(_ListScreen):
         Binding("enter", "choose", "Run", show=False, priority=True),
     ]
 
-    def __init__(self, extra: list[tuple[str, str]] | None = None) -> None:
+    def __init__(self, extra: list[tuple[str, str]] | None = None,
+                 actions: list[tuple[str, str]] | None = None) -> None:
         super().__init__()
         self.extra = extra or []
+        self.actions = actions or []
         self.rows: list[tuple[str, str]] = []
         self.selected = 0
+
+    _CATEGORY_HINTS = (
+        ("session", ("new", "clear", "sessions", "resume", "tab", "fork",
+                     "rename", "name", "title", "save", "export", "timeline")),
+        ("model", ("model", "models", "effort", "think", "fast", "mode",
+                   "plan", "build", "agent", "agents", "connect",
+                   "disconnect", "custom-model", "theme", "statusline",
+                   "footer", "mini", "vim", "keymap", "editor")),
+        ("work", ("diff", "undo", "redo", "rewind", "stash", "queue", "goal",
+                  "task", "bg", "worktree", "trajectory", "review", "format",
+                  "init", "context", "compact", "usage", "stats", "insights")),
+        ("tools", ("tools", "skills", "skill", "mcp", "plugins", "toolsets",
+                   "reload", "harness", "memory", "images", "attach", "jobs",
+                   "activities", "activity", "logs", "search", "copy",
+                   "feedback", "debug", "config", "timeout")),
+    )
+
+    @classmethod
+    def _category(cls, value: str) -> str:
+        name = value.split(" ", 1)[0].lstrip("/").lower()
+        for category, names in cls._CATEGORY_HINTS:
+            if name in names:
+                return category
+        return "other" if not value.startswith("action:") else "action"
+
+    @staticmethod
+    def _display(value: str) -> str:
+        if value.startswith("action:"):
+            return "action · " + value.split(":", 1)[1].replace("_", " ")
+        return value
 
     def compose(self):
         with Vertical(id="palette"):
@@ -122,14 +154,33 @@ class CommandPaletteScreen(_ListScreen):
 
     def _filter(self, query: str) -> None:
         needle = query.strip().lstrip("/").lower()
-        entries = list(COMMAND_HELP) + self.extra
-        self.rows = [(cmd, desc) for cmd, desc in entries
-                     if not needle or needle in cmd.lower() or needle in desc.lower()]
+        entries = ([(cmd, desc) for cmd, desc in list(COMMAND_HELP) + self.extra]
+                   + [("action:" + method, desc)
+                      for method, desc in self.actions])
         if needle:
+            def searchable(entry):
+                value, desc = entry
+                return f"{self._display(value)} {desc} {self._category(value)}".lower()
+            matched = [(value, desc) for value, desc in entries
+                       if needle in searchable((value, desc))]
+            if not matched:
+                # Fuzzy fallback only when no direct substring matches, so
+                # precise filtering (e.g. custom /demo) stays predictable.
+                matched = [(value, desc) for value, desc in entries
+                           if _fuzzy(needle, searchable((value, desc)))]
             def rank(entry):
-                name = entry[0].split()[0].lstrip("/").lower()
-                return (name != needle, not name.startswith(needle), needle not in name)
-            self.rows.sort(key=rank)
+                value = entry[0]
+                shown = self._display(value).lower()
+                name = shown.split(" ", 1)[0].lstrip("/")
+                return (not name.startswith(needle),
+                        name != needle,
+                        needle not in name,
+                        needle not in shown,
+                        len(shown))
+            matched.sort(key=rank)
+            self.rows = matched
+        else:
+            self.rows = entries
         self.selected = max(0, min(self.selected, max(0, len(self.rows) - 1)))
         view = self.query_one("#palette-list", VerticalScroll)
         view.remove_children()
@@ -137,7 +188,10 @@ class CommandPaletteScreen(_ListScreen):
             view.mount(Static("No matches. Try a shorter search.", markup=False))
         secondary = self._secondary
         for index, (cmd, desc) in enumerate(self.rows):
-            row = Static(_picker_label(cmd, desc, secondary), classes="palette-row", markup=False)
+            display = self._display(cmd)
+            category = self._category(cmd)
+            row = Static(_picker_label(display, f"{category} · {desc}", secondary),
+                         classes="palette-row", markup=False)
             if index == self.selected:
                 row.add_class("selected")
             view.mount(row)
@@ -229,7 +283,8 @@ class PickerScreen(_ListScreen):
                  items: list[tuple[str, str]] | None = None,
                  initial_query: str = "",
                  label_for: Callable[[str], str] | None = None,
-                 *, empty_text: str = "No options available") -> None:
+                 *, empty_text: str = "No options available",
+                 on_highlight: Callable[[str], None] | None = None) -> None:
         super().__init__()
         self.title_text = title
         self.items: list[tuple[str, str]] = list(items or [])
@@ -238,6 +293,7 @@ class PickerScreen(_ListScreen):
         self.initial_query = initial_query
         self.label_for = label_for
         self.empty_text = empty_text
+        self.on_highlight = on_highlight
 
     def compose(self):
         with Vertical(id="picker"):
@@ -322,6 +378,11 @@ class PickerScreen(_ListScreen):
         row = view.children[self.selected]
         row.add_class("selected")
         view.scroll_to_widget(row, animate=False)
+        if self.on_highlight is not None and self.rows:
+            try:
+                self.on_highlight(self.rows[self.selected][0])
+            except Exception:  # noqa: BLE001
+                pass
 
     def action_choose(self) -> None:
         if self.rows:

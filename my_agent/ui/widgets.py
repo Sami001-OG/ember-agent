@@ -14,6 +14,7 @@ from typing import Any
 
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.binding import Binding
 from textual.widgets import Markdown, Static, TextArea
 
@@ -93,15 +94,16 @@ class WaitRow(Horizontal):
 
     def update_elapsed(self, seconds: int, last: str = "", *, model_wait: bool = False) -> None:
         if last.startswith(("Retrying model", "Stopping")):
-            label = _one_line(last, 70)
+            label = _one_line(last, 70) + " · Esc to stop"
         elif model_wait:
-            label = f"No new model output · {seconds}s"
+            label = f"No new model output · {seconds}s · Esc to stop"
             if last.startswith("Receiving "):
                 label += f" · last: {_one_line(last, 60)}"
         else:
             label = f"still working · {seconds}s"
             if last:
                 label += f" · {_one_line(last, 70)}"
+            label += " · Esc to stop"
         self.text.update(label)
 
 
@@ -467,7 +469,100 @@ class Composer(TextArea):
     BINDINGS = [
         Binding("enter", "submit_prompt", "Send", show=False, priority=True),
         Binding("ctrl+j", "insert_newline", "Newline", show=False),
+        Binding("shift+enter", "insert_newline", "Newline", show=False),
+        Binding("alt+enter", "insert_newline", "Newline", show=False),
     ]
+
+    async def _on_key(self, event) -> None:
+        app = self.app
+        if (event.key in {"question_mark", "?"}
+                or getattr(event, "character", None) == "?") \
+                and not self.text.strip() \
+                and not isinstance(app.screen, ModalScreen):
+            handler = getattr(app, "action_shortcuts", None)
+            if callable(handler):
+                handler()
+                event.stop()
+                return
+        if (getattr(app, "_vim_mode", False)
+                and getattr(app, "_vim_normal", False)
+                and getattr(app, "_approval_event", None) is None
+                and self._vim_key(event)):
+            event.stop()
+            try:
+                event.prevent_default()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        await super()._on_key(event)
+
+    def _vim_key(self, event) -> bool:
+        app = self.app
+        key = event.key
+        lines = self.text.split("\n") if self.text else [""]
+        row, col = self.cursor_location
+        row = max(0, min(row, len(lines) - 1))
+        line = lines[row]
+        col = max(0, min(col, len(line)))
+        if key == "i":
+            app._vim_normal = False
+            return True
+        if key == "a":
+            app._vim_normal = False
+            self.cursor_location = (row, min(len(line), col + 1))
+            return True
+        if key == "o":
+            self.text = self.text + ("\n" if self.text else "") + "\n"
+            new_lines = self.text.split("\n")
+            self.cursor_location = (len(new_lines) - 1, 0)
+            app._vim_normal = False
+            return True
+        if key in {"h", "left"}:
+            self.cursor_location = (row, max(0, col - 1))
+            return True
+        if key in {"l", "right"}:
+            self.cursor_location = (row, min(len(line), col + 1))
+            return True
+        if key in {"j", "down"}:
+            new_row = min(len(lines) - 1, row + 1)
+            self.cursor_location = (new_row, min(col, len(lines[new_row])))
+            return True
+        if key in {"k", "up"}:
+            new_row = max(0, row - 1)
+            self.cursor_location = (new_row, min(col, len(lines[new_row])))
+            return True
+        if key in {"0", "home"}:
+            self.cursor_location = (row, 0)
+            return True
+        if key in {"$", "end"}:
+            self.cursor_location = (row, len(line))
+            return True
+        if key in {"w", "b"}:
+            import re as _re
+            positions = [m.start() for m in _re.finditer(r"\w+", line)]
+            if key == "w":
+                target = next((p for p in positions if p > col), len(line))
+            else:
+                target = next((p for p in reversed(positions) if p < col), 0)
+            self.cursor_location = (row, target)
+            return True
+        if key in {"x", "delete"}:
+            if line:
+                new_line = line[:col] + line[col + 1:]
+                lines[row] = new_line
+                self.text = "\n".join(lines)
+                self.cursor_location = (row, min(col, len(new_line)))
+            return True
+        if key == "G":
+            last = len(lines) - 1
+            self.cursor_location = (last, min(col, len(lines[last])))
+            return True
+        # Consume printable keys in normal mode so they never insert text;
+        # leave control shortcuts (ctrl+p, ctrl+r, ...) to the app.
+        if "+" in key or key in {"enter", "tab", "shift+tab", "escape",
+                                  "pageup", "pagedown"}:
+            return False
+        return len(key) == 1 or key == "space"
 
     def action_submit_prompt(self) -> None:
         app = self.app

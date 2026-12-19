@@ -353,6 +353,22 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(direct["source"], "unknown")
         self.assertIsNone(direct["total"])
 
+        # The 1214 free build is $0/$0 on OpenCode Zen only: neither
+        # TokenRouter nor DeepSeek-direct serves that route.
+        free1214 = cost_breakdown(
+            {"prompt_tokens": 1000, "cached_tokens": 400,
+             "completion_tokens": 100},
+            "opencode-zen/deepseek-v4.1-flash-free")
+        self.assertTrue(free1214["known"])
+        self.assertEqual(free1214["total"], 0.0)
+        self.assertEqual(free1214["source"], "estimated")
+        for wrong_route in ("deepseek/deepseek-v4.1-flash-free",
+                            "tokenrouter/deepseek/deepseek-v4.1-flash-1214-free"):
+            wrong = cost_breakdown(
+                {"prompt_tokens": 1000, "completion_tokens": 100}, wrong_route)
+            self.assertEqual(wrong["source"], "unknown", wrong_route)
+            self.assertIsNone(wrong["total"], wrong_route)
+
     def test_unknown_price_stays_explicitly_unknown(self) -> None:
         from my_agent.pricing import cost_breakdown, format_cost
 

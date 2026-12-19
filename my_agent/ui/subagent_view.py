@@ -21,6 +21,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
+from .palette import InputScreen
 from .theme import DIM, _one_line
 from .widgets import AnswerBlock, ProgressRow, ThoughtRow, ToolCard, UserMessage
 
@@ -39,6 +40,10 @@ class SubagentScreen(ModalScreen[None]):
         Binding("right", "next_sibling", "Next subagent", show=False, priority=True),
         Binding("ctrl+d", "cancel_agent", "Interrupt subagent", show=False, priority=True),
         Binding("delete", "cancel_agent", "Interrupt subagent", show=False, priority=True),
+        Binding("x", "cancel_agent", "Interrupt subagent", show=False, priority=True),
+        Binding("shift+x", "stop_subtree", "Stop subtree", show=False, priority=True),
+        Binding("e", "steer_agent", "Steer subagent", show=False, priority=True),
+        Binding("p", "toggle_pause", "Pause/resume subagent", show=False, priority=True),
         Binding("pageup", "page_up", "Scroll up", show=False, priority=True),
         Binding("pagedown", "page_down", "Scroll down", show=False, priority=True),
     ]
@@ -93,7 +98,8 @@ class SubagentScreen(ModalScreen[None]):
         yield Vertical(
             Static("", id="subagent-head", markup=False),
             VerticalScroll(id="subagent-transcript"),
-            Static("↑ parent · ←/→ siblings · ↓ child · Ctrl+D interrupt · Esc back",
+            Static("↑ parent · ←/→ siblings · ↓ child · E steer · P pause · "
+                   "X subtree stop · Ctrl+D/Del/x interrupt · Esc back",
                    id="subagent-foot", markup=False),
             id="subagent-shell",
         )
@@ -173,6 +179,41 @@ class SubagentScreen(ModalScreen[None]):
             self._refresh_view()
             self.app._notice(f"subagent {self.agent_id[:8]} stopping", DIM)
 
+    def action_steer_agent(self) -> None:
+        manager = self._manager()
+        if manager is None or self._record() is None:
+            return
+        target = self.agent_id
+
+        def apply(value: str) -> None:
+            if value and manager.steer(target, value):
+                self._refresh_view()
+                self.app._notice("guidance queued for the next tool boundary",
+                                 DIM)
+
+        self.app.push_screen(
+            InputScreen("Steer subagent", "guidance for the next tool boundary"),
+            apply)
+
+    def action_toggle_pause(self) -> None:
+        record = self._record()
+        manager = self._manager()
+        if record is None or manager is None:
+            return
+        paused = not record.paused
+        if manager.pause(self.agent_id, paused):
+            self._refresh_view()
+
+    def action_stop_subtree(self) -> None:
+        manager = self._manager()
+        if manager is None:
+            return
+        count = manager.stop_subtree(self.agent_id)
+        if count:
+            self._refresh_view()
+            self.app._notice(f"stopping {count} agent(s) in this subtree",
+                             DIM)
+
     def action_page_up(self) -> None:
         self.query_one("#subagent-transcript", VerticalScroll).scroll_page_up(animate=False)
 
@@ -234,11 +275,18 @@ class SubagentScreen(ModalScreen[None]):
             str(part)[:8] for part in (data.get("root_id"), data.get("parent_id"))
             if part and str(part) != str(data.get("id"))))
         cost = data.get("cost")
+        manager = self._manager()
+        children = [row for row in manager.list()
+                    if row.get("parent_id") == self.agent_id] if manager else []
+        status = data.get("status") or ""
+        if data.get("paused"):
+            status += " (paused)"
         head = "\n".join([
             f"subagent · {_one_line(data.get('goal'), 100)}",
-            f"{data.get('status')} · {data.get('model')} · lineage {lineage} · "
+            f"{status} · {data.get('model')} · lineage {lineage} · "
             f"{float(data.get('elapsed') or 0):.1f}s · {data.get('tokens', 0)} tokens · "
             f"cost {cost if cost is not None else 'unknown'}"
+            + (f" · children {len(children)}" if children else "")
             + (f" · {data.get('outcome')}" if data.get("outcome") else "")
             + (f" · checks {data.get('verification')}" if data.get("verification") else ""),
         ])

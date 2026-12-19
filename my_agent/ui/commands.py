@@ -20,6 +20,8 @@ from ..tasks import TaskCapacityError
 from ..tools.registry import tools_for
 from .commands_extra import EXTRA_HELP, HANDLERS as EXTRA_HANDLERS
 from ..ui.widgets import Composer
+from textual.screen import ModalScreen
+
 from .palette import PickerScreen
 from .registry import CommandRegistry
 from .theme import COMMAND_HELP, COMMANDS, DIM, SUCCESS, TEXT, WARNING, _one_line, _relative
@@ -43,9 +45,11 @@ ARG_PROMPTS = {
 def cmd_help(app, value):
     query = value.strip().lower().lstrip("/")
     if query == "keys":
-        rows = [("Enter", "Send"), ("Ctrl+J", "New line")]
-        rows.extend((binding.key.title(), binding.description)
-                    for binding in app.BINDINGS if binding.description)
+        rows = (app.shortcut_rows()
+                if hasattr(app, "shortcut_rows") else
+                [("Ctrl+J", "New line")] + list(
+                    (binding.key.title(), binding.description)
+                    for binding in app.BINDINGS if binding.description))
         app._add_table(["key", "action"], rows, "keyboard shortcuts")
         return
     registry = getattr(app, "commands", COMMAND_REGISTRY)
@@ -165,7 +169,8 @@ def cmd_models(app, value):
         app._add_table(
             ["provider", "model", "state", "mark", "source", "freshness", "auth"],
             rows, "models")
-        app._notice("Only bundled Nemotron models are available until /connect "
+        app._notice("Only bundled models (Nemotron and the free OpenCode Zen "
+                    "DeepSeek 1214) are available until /connect "
                     "or /custom-model adds a provider.", DIM)
 
 def cmd_connect(app, value):
@@ -565,6 +570,12 @@ def cmd_rewind(app, value):
         app._refresh_transcript()
 
 def cmd_diff(app, value):
+        if isinstance(app.screen, ModalScreen):
+            return
+        viewer = getattr(app, "action_diff_viewer", None)
+        if callable(viewer) and not value:
+            viewer()
+            return
         from ..ui.diff_view import DiffScreen
 
         sections = app._diff_sections() if not value else {}
@@ -598,15 +609,46 @@ def cmd_stash(app, value):
             app._notice("no stashed drafts")
 
 def cmd_queue(app, value):
-        if value == "clear":
+        text = str(value or "").strip()
+        if text == "clear":
             app._queue.clear()
             app._notice("queue cleared", SUCCESS)
-        else:
-            app._add_table(["#", "prompt"],
-                            [(str(i + 1), _one_line(item, 70))
-                             for i, item in enumerate(app._queue)], "queued prompts")
-            if not app._queue:
-                app._notice("queue is empty")
+            return
+        if text.startswith("delete "):
+            try:
+                index = int(text.split(None, 1)[1]) - 1
+                if 0 <= index < len(app._queue):
+                    dropped = app._queue.pop(index)
+                    app._notice(
+                        f"removed queued prompt: {_one_line(dropped, 60)}", DIM)
+                else:
+                    app._error("no queued prompt with that number")
+            except ValueError:
+                app._error("usage: /queue delete <n>")
+            return
+        if text.startswith("edit "):
+            try:
+                index = int(text.split(None, 1)[1]) - 1
+                if 0 <= index < len(app._queue):
+                    prompt = app._queue.pop(index)
+                    composer = app.query_one("#prompt", Composer)
+                    composer.value = prompt
+                    composer.focus()
+                    app._notice("queued prompt moved to the composer", SUCCESS)
+                else:
+                    app._error("no queued prompt with that number")
+            except ValueError:
+                app._error("usage: /queue edit <n>")
+            return
+        if not text and getattr(app, "_queue", None):
+            # Interactive queue panel: Enter edits, D deletes, Esc closes.
+            app.show_queue_screen()
+            return
+        app._add_table(["#", "prompt"],
+                        [(str(i + 1), _one_line(item, 70))
+                         for i, item in enumerate(app._queue)], "queued prompts")
+        if not app._queue:
+            app._notice("queue is empty")
 
 def cmd_jobs(app, value):
         stats = app.agent.worker_pool.snapshot()
@@ -620,33 +662,100 @@ def cmd_jobs(app, value):
         )
 
 def cmd_tab(app, value):
-        if app._busy and value.split()[0:1] in (["new"], ["close"], ["next"]):
+        parts = str(value or "").split()
+        action = parts[0].lower() if parts else "list"
+        if app._busy and action in {"new", "close", "next", "n", "prev", "p",
+                                    "reopen", "archive"}:
             app._notice("wait for the current turn to finish", WARNING)
             return
-        if value == "new":
-            if app._busy:
-                app._notice("wait for the current turn to finish", WARNING)
-                return
+        if action == "new":
             new_session = Session.new(app.config.session_dir)
             app.sessions.append(new_session)
             app.session_index = len(app.sessions) - 1
             app._activate_session(new_session)
-        elif value in {"next", "n"}:
+        elif action in {"next", "n"}:
             app.action_tab_next()
-        elif value in {"close", "c"}:
+        elif action in {"prev", "p", "previous"}:
+            if len(app.sessions) < 2:
+                return
+            app.session_index = (app.session_index - 1) % len(app.sessions)
+            app._activate_session(app.sessions[app.session_index])
+        elif action in {"close", "c"}:
             if len(app.sessions) <= 1:
                 app._notice("cannot close the last session", WARNING)
             else:
-                app.sessions.pop(app.session_index)
+                closed = app.sessions.pop(app.session_index)
+                try:
+                    closed.save()
+                except Exception as exc:  # noqa: BLE001
+                    app._notice(f"could not save closed tab: {exc}", WARNING)
+                app._closed_tabs.append(closed.id)
+                del app._closed_tabs[:-20]
                 app.session_index = min(app.session_index, len(app.sessions) - 1)
                 app._activate_session(app.sessions[app.session_index])
+                app._notice(f"closed {closed.id} · /tab reopen restores it", DIM)
+        elif action == "reopen":
+            if not app._closed_tabs:
+                app._notice("no recently closed tabs", DIM)
+                return
+            session_id = app._closed_tabs.pop()
+            try:
+                session = Session.load(app.config.session_dir, session_id)
+            except (ValueError, OSError) as exc:
+                app._error(f"could not reopen {session_id}: {exc}")
+                return
+            if session.id in app._archived_sessions:
+                app._archived_sessions.discard(session.id)
+                app._save_tab_meta()
+            app._activate_session(session)
+            app._notice(f"reopened {session.display_title}", SUCCESS)
+        elif action == "pin":
+            current = app.session.id
+            if current in app._pinned_sessions:
+                app._pinned_sessions.discard(current)
+                app._notice(f"unpinned {current}", DIM)
+            else:
+                app._pinned_sessions.add(current)
+                app._notice(f"pinned {current}", SUCCESS)
+            app._save_tab_meta()
+        elif action == "archive":
+            archived = app.session.id
+            app._archived_sessions.add(archived)
+            app._save_tab_meta()
+            if len(app.sessions) > 1:
+                app.sessions.pop(app.session_index)
+                app.session_index = min(app.session_index,
+                                        len(app.sessions) - 1)
+                app._activate_session(app.sessions[app.session_index])
+            else:
+                new_session = Session.new(app.config.session_dir)
+                app.sessions = [new_session]
+                app.session_index = 0
+                app._activate_session(new_session)
+            app._notice(f"archived {archived} (hidden from session lists)",
+                        SUCCESS)
+        elif action == "unarchive" and len(parts) > 1:
+            target = parts[1]
+            if target in app._archived_sessions:
+                app._archived_sessions.discard(target)
+                app._save_tab_meta()
+                app._notice(f"unarchived {target}", SUCCESS)
+            else:
+                app._notice(f"{target} is not archived", DIM)
         else:
             rows = [
-                (("*" if i == app.session_index else " ") + str(i + 1),
+                ((("*" if i == app.session_index else " ")
+                  + ("!" if session.id in app._unread_sessions else " ")
+                  + ("★" if session.id in app._pinned_sessions else " ")
+                  + str(i + 1)),
                  session.id, str(len(session.messages)))
                 for i, session in enumerate(app.sessions)
             ]
-            app._add_table(["#", "session", "messages"], rows, "sessions")
+            app._add_table(["#", "session", "messages"], rows, "tabs")
+            if app._closed_tabs:
+                app._notice(
+                    f"{len(app._closed_tabs)} closed tab(s) — /tab reopen",
+                    DIM)
 
 def cmd_usage(app, value):
         by_model = dict(getattr(app.agent, "usage_by_model", {}) or {})
@@ -711,8 +820,13 @@ def cmd_bg(app, value):
         elif app.agent.tasks is None:
             app._error("background tasks are disabled")
         else:
+            origin = app.session.id
+
+            def done(_status: str, _error: str) -> None:
+                app._to_app(app._mark_session_unread, origin)
+
             try:
-                task_id = app.agent.tasks.submit(value)
+                task_id = app.agent.tasks.submit(value, on_done=done)
             except TaskCapacityError as exc:
                 app._error(str(exc))
                 return

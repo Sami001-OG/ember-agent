@@ -88,6 +88,43 @@ THEME_LIGHT = Theme(
     },
 )
 
+THEME_HIGH_CONTRAST = Theme(
+    name="ember-contrast",
+    primary="#FF9A3C",
+    secondary="#C9C0B0",
+    accent="#FF9A3C",
+    foreground="#FFFFFF",
+    background="#000000",
+    surface="#000000",
+    panel="#1E1A14",
+    success="#7BF58E",
+    warning="#FFE066",
+    error="#FF6B6B",
+    dark=True,
+    variables={
+        "border": "#6B5D4A",
+        "border2": "#4A4034",
+        "muted": "#C8BEB0",
+        "selection": "#2A241B",
+        "surface2": "#12100C",
+        "surface3": "#1A1610",
+        "prompt-fill": "#12100C",
+        "user-fill": "#1F1A12",
+        "prompt-accent": "#FFC46B",
+        "secondary-text": "#EDE6DA",
+        "heading": "#FFD39E",
+        "progress-ink": "#FFFFFF",
+        "info": "#8FD3FF",
+        "accent2": "#D79A55",
+    },
+)
+
+THEMES = {
+    "ember": (THEME, "warm amber dark"),
+    "ember-light": (THEME_LIGHT, "warm light"),
+    "ember-contrast": (THEME_HIGH_CONTRAST, "high contrast"),
+}
+
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 COMMANDS = [

@@ -10,8 +10,10 @@ logger = logging.getLogger(__name__)
 import difflib
 import json
 import os
+import re
 import threading
 import time
+from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -59,9 +61,11 @@ from .ui.widgets import (ActivityBar, ActivityGroup, ActivityPanel,
 from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
                          SelectionListView, SessionDialogScreen)
 from .ui.subagent_view import SubagentScreen
+from .ui.overlays import QueueScreen, ShortcutsScreen, TimelineScreen
 from .ui.theme import (
     ACCENT, DETAIL_KEYS, DIM, ERROR, FAINT, SUCCESS,
-    THEME, THEME_LIGHT, TITLES, WARNING, _one_line, _plural,
+    THEME, THEME_HIGH_CONTRAST, THEME_LIGHT, THEMES, TITLES, WARNING,
+    _one_line, _plural,
 )
 
 # --------------------------------------------------------------------------- #
@@ -733,7 +737,8 @@ class AgentApp(App[None]):
         Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=False),
         Binding("alt+up", "prompt_history(-1)", "Previous prompt", show=False),
         Binding("alt+down", "prompt_history(1)", "Next prompt", show=False),
-        Binding("ctrl+r", "session_picker", "Sessions", show=False, priority=True),
+        Binding("ctrl+r", "history_or_sessions", "History / sessions", show=False, priority=True),
+        Binding("ctrl+e", "open_editor", "Edit prompt in $EDITOR", show=False),
         Binding("ctrl+f", "search_next", "Find", show=False),
         Binding("ctrl+m", "toggle_mini", "Mini mode", show=False),
         Binding("f6", "toggle_mini", "Mini mode", show=False),
@@ -753,6 +758,7 @@ class AgentApp(App[None]):
                          tool_catalog_mode="all", compaction_llm_summary=False)
         self.register_theme(THEME)
         self.register_theme(THEME_LIGHT)
+        self.register_theme(THEME_HIGH_CONTRAST)
         self._theme_mode = os.getenv("EMBER_THEME", "auto").lower()
         self.theme = self._resolve_theme()
         self.config = config
@@ -766,6 +772,9 @@ class AgentApp(App[None]):
         self.cancelled = threading.Event()
         self._approval_event: threading.Event | None = None
         self._approval_value = "d"
+        self._approval_deadline = 0.0
+        self._approval_warn_timer = None
+        self._quit_armed_at: float | None = None
         self._busy = False
         self._plan = False
         self._base_deny = set(config.deny_tools)
@@ -793,6 +802,8 @@ class AgentApp(App[None]):
         self._suggestions: list[str] = []
         self._suggestion_rows: list[Static] = []
         self._suggestion_index = 0
+        self._suggestion_kind = "command"
+        self._file_cache: tuple[float, list[str]] = (0.0, [])
         self._show_thinking = True
         self._queue: list[str] = BoundedList(64)
         self._steer_inbox: list[str] = BoundedList(64)
@@ -840,6 +851,36 @@ class AgentApp(App[None]):
         self._activity_log_baseline: tuple[int, int] | None = None
         self._activity_log_at = 0.0
         self._activity_detail_text = ""
+        self.busy_mode = "queue"
+        self._vim_mode = False
+        self._vim_normal = False
+        self._last_escape_at = 0.0
+        self._statusline_items = [
+            item.strip().lower()
+            for item in str(getattr(
+                config, "statusline", "tokens,percent,cost,mode,branch,sandbox")
+                or "tokens,percent,cost,mode,branch,sandbox").split(",")
+            if item.strip()
+        ]
+        self._branch_cache: tuple[float, str] = (0.0, "")
+        self._turn_started: float | None = None
+        self._turn_usage_start: dict[str, float] = {}
+        self._attachments: list[str] = []
+        self._closed_tabs: list[str] = []
+        self._pinned_sessions: set[str] = set()
+        self._archived_sessions: set[str] = set()
+        self._unread_sessions: set[str] = set()
+        self._load_tab_meta()
+        self._keymap_overrides: dict[str, str] = {}
+        self._load_keymap()
+        self._apply_reduced_motion()
+        self.ALLOW_SELECT = bool(getattr(config, "mouse_selection", True))
+        if getattr(config, "screen_reader", False):
+            try:
+                self.animation_level = "none"
+            except Exception:  # noqa: BLE001
+                pass
+            self.set_class(True, "screen-reader")
 
     def _begin_async(self) -> int:
         """Mint a token for a background task; newer work invalidates older."""
@@ -903,10 +944,12 @@ class AgentApp(App[None]):
 
     def _resolve_theme(self) -> str:
         mode = getattr(self, "_theme_mode", "auto")
-        if mode == "dark":
+        if mode in {"dark", "ember"}:
             return "ember"
-        if mode == "light":
+        if mode in {"light", "ember-light"}:
             return "ember-light"
+        if mode in {"contrast", "high-contrast", "ember-contrast"}:
+            return "ember-contrast"
         colorfgbg = os.getenv("COLORFGBG", "")
         if colorfgbg:
             try:
@@ -916,6 +959,105 @@ class AgentApp(App[None]):
             except ValueError:
                 pass
         return "ember"
+
+    # ------------------------------------------------------------------ #
+    # Keymap / motion / statusline configuration
+    # ------------------------------------------------------------------ #
+    def _load_keymap(self) -> None:
+        if not hasattr(self, "_base_keymap"):
+            self._base_keymap = {
+                key: list(bindings)
+                for key, bindings in self._bindings.key_to_bindings.items()
+            }
+        overrides: dict[str, str] = {}
+        path = getattr(self.config, "keymap_file", None)
+        if path is not None:
+            try:
+                import json as _json
+                data = _json.loads(Path(path).expanduser().read_text(
+                    encoding="utf-8"))
+                if isinstance(data, dict):
+                    overrides = {str(k): str(v) for k, v in data.items()
+                                 if isinstance(k, str) and isinstance(v, str)}
+            except (OSError, ValueError, TypeError):
+                overrides = {}
+        self._keymap_overrides = overrides
+        self._apply_keymap()
+
+    def _apply_keymap(self) -> None:
+        base = getattr(self, "_base_keymap", None)
+        if base is None:
+            return
+        from copy import copy as _copy
+
+        self._bindings.key_to_bindings = {
+            key: [_copy(binding) for binding in bindings]
+            for key, bindings in base.items()
+        }
+        for action, key in self._keymap_overrides.items():
+            removed: list[Any] = []
+            for existing_key, bindings in list(
+                    self._bindings.key_to_bindings.items()):
+                keep = []
+                for binding in bindings:
+                    if binding.action == action:
+                        removed.append(binding)
+                    else:
+                        keep.append(binding)
+                if keep:
+                    self._bindings.key_to_bindings[existing_key] = keep
+                else:
+                    self._bindings.key_to_bindings.pop(existing_key, None)
+            if not removed or key.lower() in {"none", "off", ""}:
+                continue
+            source = removed[0]
+            self._bindings._add_binding(Binding(
+                key, source.action, source.description, show=False,
+                priority=source.priority))
+
+    def save_keymap(self) -> Path:
+        import json as _json
+
+        path = Path(getattr(self.config, "keymap_file",
+                            Path.home() / ".config/ember/keymap.json")).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_json.dumps(self._keymap_overrides, indent=2,
+                                    sort_keys=True), encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        return path
+
+    def set_keymap(self, action: str, key: str) -> bool:
+        actions = {binding.action for _, binding in self._bindings
+                   if binding.action}
+        target = str(action or "").strip()
+        if target not in actions:
+            return False
+        self._keymap_overrides[target] = str(key or "").strip()
+        self._apply_keymap()
+        self.save_keymap()
+        return True
+
+    def reset_keymap(self) -> None:
+        self._keymap_overrides = {}
+        self._apply_keymap()
+        try:
+            path = Path(getattr(self.config, "keymap_file",
+                                Path.home() / ".config/ember/keymap.json")).expanduser()
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+    def _apply_reduced_motion(self) -> None:
+        if not getattr(self.config, "reduced_motion", False):
+            return
+        try:
+            self.animation_level = "none"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("reduced motion unavailable", exc_info=exc)
 
     def on_mount(self) -> None:
         self.title = "Ember"
@@ -984,6 +1126,52 @@ class AgentApp(App[None]):
 
     def _effort_label(self) -> str:
         return self.config.effort_mode
+
+    def _footer_mode_label(self) -> str:
+        if self._plan:
+            return "plan"
+        if getattr(self.config, "dangerously_skip_permissions", False):
+            return "yolo"
+        return self.config.autonomy_mode
+
+    def _live_elapsed_label(self) -> str:
+        if not self._busy or self._turn_started is None:
+            return ""
+        elapsed = max(0.0, time.monotonic() - self._turn_started)
+        label = f"{int(elapsed)}s"
+        if self._show_turn_metrics and elapsed >= 1.0:
+            usage = getattr(self.agent, "total_usage", {}) or {}
+            start = getattr(self, "_turn_usage_start", {}) or {}
+            tokens = 0
+            for key in ("prompt_tokens", "completion_tokens"):
+                try:
+                    tokens += max(0, int(float(usage.get(key, 0))
+                                       - float(start.get(key, 0))))
+                except (TypeError, ValueError):
+                    pass
+            if tokens > 0:
+                label += f" · {int(tokens / elapsed)} tok/s"
+        return label
+
+    def _branch_label(self) -> str:
+        now = time.monotonic()
+        cached_at, value = getattr(self, "_branch_cache", (0.0, ""))
+        if now - cached_at < 5.0:
+            return value
+        import subprocess
+
+        branch = ""
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=self.config.workdir, capture_output=True, text=True,
+                timeout=2)
+            if proc.returncode == 0:
+                branch = proc.stdout.strip()[:40]
+        except Exception:  # noqa: BLE001
+            branch = ""
+        self._branch_cache = (now, branch)
+        return branch
 
     def _sidebar_text(self) -> Text:
         text = Text(no_wrap=False)
@@ -1055,15 +1243,46 @@ class AgentApp(App[None]):
             )
         tokens, percent, cost = (
             self._context_label(), self._context_percent_label(), self._cost_label())
-        usage = sep.join((tokens, percent, cost))
+        mode_label = self._footer_mode_label()
+        sandbox_label = ""
+        sandbox_mode = str(getattr(self.config, "sandbox", "auto") or "auto")
+        if sandbox_mode != "auto":
+            sandbox_label = f"sbx:{sandbox_mode}"
+        available_items = [
+            ("tokens", tokens), ("percent", percent), ("cost", cost),
+            ("mode", mode_label), ("branch", self._branch_label() or ""),
+            ("sandbox", sandbox_label),
+        ]
+        if self._busy:
+            available_items.append(("elapsed", self._live_elapsed_label()))
+        wanted = [item for item in getattr(self, "_statusline_items", [])
+                  if item]
+        selected = [(key, value) for key, value in available_items
+                    if key in wanted and value != ""]
+        if (self._show_turn_metrics and self._busy
+                and all(key != "elapsed" for key, _ in selected)):
+            selected.append(("elapsed", self._live_elapsed_label()))
+        if not selected:
+            selected = [("tokens", tokens)]
+        usage = sep.join(value for _, value in selected)
         # Reserve the same number of rows throughout a turn at a given width.
         split = width < 68
         model_width = max(1, width - cell_len(sep + effort + ("" if split else sep + usage)))
         model = _fit_label(model, model_width)
         if split and cell_len(usage) > width:
-            usage = sep.join((tokens.split()[0], percent, cost))
+            if any(key == "tokens" for key, _ in selected):
+                selected = [
+                    ("tokens", tokens.split()[0]) if key == "tokens" else (key, value)
+                    for key, value in selected
+                ]
+                usage = sep.join(value for _, value in selected)
+            while cell_len(usage) > width and len(selected) > 3:
+                selected.pop()
+                usage = sep.join(value for _, value in selected)
             if cell_len(usage) > width:
-                usage = " ".join((tokens.split()[0], percent, cost))
+                usage = " ".join(value for _, value in selected)
+            if cell_len(usage) > width:
+                usage = sep.join(value for _, value in selected[:3])
         return Text.assemble(
             (model, model_style), (sep, muted), (effort, secondary),
             ("\n" if split else sep, muted), (usage, secondary),
@@ -1257,6 +1476,12 @@ class AgentApp(App[None]):
                             detail.append("  ·  ", style=theme.variables["muted"])
                         detail.append(key, style=f"bold {theme.primary}")
                         detail.append(f" {action}")
+                    tips = ("? shortcuts", "@file attach", "!cmd shell",
+                            "/timeline edits", "Ctrl+P palette")
+                    if detail:
+                        detail.append("  ·  ", style=theme.variables["muted"])
+                    detail.append("tip: " + tips[int(time.monotonic() // 15) % len(tips)],
+                                  style=theme.variables["muted"])
                 notice = self.query_one("#landing-detail", Static)
                 notice.update(detail)
                 notice.set_class(bool(detail), "has-notice")
@@ -2186,6 +2411,47 @@ class AgentApp(App[None]):
             sections[relative] = "\n".join(scrub(line) for line in lines[:80])
         return sections
 
+    def _git_diff_sections(self) -> dict[str, str]:
+        from .gitdiff import run as git_diff
+
+        output, ok = git_diff(self.config.workdir, "all")
+        if not ok or not output or output == "(no changes)":
+            return {}
+        sections: dict[str, str] = {}
+        current = ""
+        buffer: list[str] = []
+
+        def flush() -> None:
+            if current and buffer:
+                sections[current] = "\n".join(
+                    scrub(line) for line in buffer[:200])
+
+        for line in output.splitlines():
+            if line.startswith("diff --git "):
+                flush()
+                buffer = [line]
+                parts = line.split(" b/", 1)
+                current = parts[1] if len(parts) > 1 else line[11:]
+            elif current:
+                buffer.append(line)
+        flush()
+        return sections
+
+    def action_diff_viewer(self) -> None:
+        from .ui.diff_view import DiffScreen
+
+        step = self._diff_sections()
+        git = self._git_diff_sections()
+        sources: dict[str, dict[str, str]] = {}
+        if step:
+            sources["step"] = step
+        if git:
+            sources["git"] = git
+        if not sources:
+            self._notice("no changes to review", DIM)
+            return
+        self.push_screen(DiffScreen({}, "diff", sources=sources))
+
     def _add_diff(self) -> None:
         snaps = self.agent.step_snapshots
         if not snaps:
@@ -2503,6 +2769,12 @@ class AgentApp(App[None]):
             info["card"].set_class(True, "expanded")
             if isinstance(group, ActivityGroup):
                 group.mark_error()
+                # A failure must be readable without hunting: expand the
+                # enclosing group so the error and its evidence are visible.
+                if not group.expanded:
+                    group.set_expanded(True)
+                info["card"].set_class(True, "expanded")
+                info["card"].tool_toggle.update("−")
         elif isinstance(group, ActivityGroup) and group.expanded:
             info["card"].set_class(True, "expanded")
             info["card"].tool_toggle.update("−")
@@ -2545,12 +2817,37 @@ class AgentApp(App[None]):
             # The app unmounted between the check and the call.
             return
 
+    def _notify_event(self, event: str) -> None:
+        """Attention signal: terminal bell plus optional user command."""
+        try:
+            self.bell()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("bell failed", exc_info=exc)
+        command = str(getattr(self.config, "notify_command", "")
+                      or os.getenv("EMBER_NOTIFY_COMMAND", "")).strip()
+        if not command:
+            return
+
+        def run() -> None:
+            import subprocess
+            try:
+                from .security import sandbox_env
+                subprocess.run(command.replace("{event}", event), shell=True,
+                               timeout=5, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=sandbox_env())
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("notify command failed", exc_info=exc)
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _thread_ask(self, question: str, _options: list[str] | None) -> str:
         if threading.get_ident() == getattr(self, "_thread_id", None):
             return "d"
         done = threading.Event()
         self._approval_event = done
         self._approval_value = "d"
+        self._approval_deadline = time.monotonic() + max(
+            1, int(getattr(self.config, "approval_timeout", 300) or 300))
         displayed = question if question.lstrip().startswith("Permission:") else question[:6000]
         self._to_app(self._present_permission, displayed,
                       list(_options or []))
@@ -2572,7 +2869,34 @@ class AgentApp(App[None]):
             bar.query_one("#permission-json", Input).focus()
         bar.show_bar()
         self.query_one("#prompt", Composer).disabled = True
+        self._notify_event("approval")
+        self._schedule_approval_warning()
         self._refresh()
+
+    def _schedule_approval_warning(self) -> None:
+        self._cancel_approval_warning()
+        timeout = max(1, int(getattr(self.config, "approval_timeout", 300) or 300))
+        delay = max(1.0, timeout - 30.0)
+        if delay < timeout:
+            self._approval_warn_timer = self.set_timer(
+                delay, self._warn_approval_expiring)
+
+    def _cancel_approval_warning(self) -> None:
+        timer = getattr(self, "_approval_warn_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("approval timer stop failed", exc_info=exc)
+        self._approval_warn_timer = None
+
+    def _warn_approval_expiring(self) -> None:
+        self._approval_warn_timer = None
+        if self._approval_event is None:
+            return
+        self._notify_event("approval-expiring")
+        self._notice("approval request expires in 30s — press a/y/d",
+                     WARNING)
 
     def _resolve_permission(self, value: str) -> None:
         event = self._approval_event
@@ -2585,6 +2909,7 @@ class AgentApp(App[None]):
             return
         self._approval_value = value or "d"
         self._approval_event = None
+        self._cancel_approval_warning()
         bar.hide_bar()
         prompt = self.query_one("#prompt", Composer)
         prompt.disabled = False
@@ -2610,6 +2935,7 @@ class AgentApp(App[None]):
 
     def _clear_permission(self) -> None:
         self._approval_event = None
+        self._cancel_approval_warning()
         if isinstance(self.screen, ApprovalReviewScreen):
             self.screen.dismiss(None)
         try:
@@ -2739,6 +3065,12 @@ class AgentApp(App[None]):
 
     def _begin_work(self, label: str) -> None:
         self._busy = True
+        self._turn_started = time.monotonic()
+        self._turn_usage_start = {
+            key: value for key, value in
+            (getattr(self.agent, "total_usage", {}) or {}).items()
+            if isinstance(value, (int, float))
+        }
         self._reasoning_row = None
         self._reasoning_text = ""
         self._reasoning_streamed = False
@@ -2772,7 +3104,10 @@ class AgentApp(App[None]):
             self._to_app(self._done)
 
     def _done(self) -> None:
+        was_busy = self._busy
         self._busy = False
+        self._turn_started = None
+        self._turn_usage_start = {}
         self._steer_inbox.clear()
         if self._approval_event is not None:
             self._resolve_permission("d")
@@ -2787,8 +3122,45 @@ class AgentApp(App[None]):
         self._refresh()
         if self.focused is None:
             self.query_one("#prompt", Composer).focus()
+        if was_busy:
+            self._notify_event("turn-complete")
         if self._queue:
             self._submit(self._queue.pop(0))
+
+    def _tab_meta_path(self) -> Path:
+        return Path(self.config.session_dir) / "tabs.json"
+
+    def _load_tab_meta(self) -> None:
+        try:
+            data = json.loads(self._tab_meta_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self._pinned_sessions = {str(item) for item in data.get("pinned", [])
+                                 if item}
+        self._archived_sessions = {str(item) for item in data.get("archived", [])
+                                   if item}
+
+    def _save_tab_meta(self) -> None:
+        try:
+            path = self._tab_meta_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                "pinned": sorted(self._pinned_sessions),
+                "archived": sorted(self._archived_sessions),
+            }, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.debug("tab meta save failed", exc_info=exc)
+
+    def _visible_session_rows(self) -> list[dict[str, Any]]:
+        rows = Session.list(self.config.session_dir)
+        return [row for row in rows
+                if str(row.get("id")) not in self._archived_sessions]
+
+    def _mark_session_unread(self, session_id: str) -> None:
+        if session_id != self.session.id:
+            self._unread_sessions.add(str(session_id))
 
     def _activate_session(self, session: Session) -> None:
         existing = next((i for i, item in enumerate(self.sessions)
@@ -2802,6 +3174,7 @@ class AgentApp(App[None]):
         from .todo import TodoList
 
         self.session = session
+        self._unread_sessions.discard(session.id)
         self.agent.session = session
         self.agent.task_state = TaskState(
             self.config.session_dir / "task_state.sqlite", session.id)
@@ -2861,6 +3234,17 @@ class AgentApp(App[None]):
         self._handle_text(event.value)
 
     def _handle_text(self, text: str) -> None:
+        if (self._suggestions
+                and getattr(self, "_suggestion_kind", "command") == "file"):
+            chosen = self._suggestions[self._suggestion_index]
+            replaced = re.sub(r"@[^\s@]*$", lambda _match: chosen, text, count=1)
+            prompt = self.query_one("#prompt", Composer)
+            prompt.value = replaced
+            lines = replaced.split("\n")
+            prompt.cursor_location = (len(lines) - 1, len(lines[-1]))
+            self._hide_suggestions()
+            prompt.focus()
+            return
         if self._suggestions and text.startswith("/") and " " not in text:
             self._execute_slash(self._suggestions[self._suggestion_index])
             return
@@ -2911,9 +3295,13 @@ class AgentApp(App[None]):
         if not command:
             self._notice("usage: !<command>", DIM)
             return
+        if self._plan or self.config.read_only_tools:
+            self._error("local shell denied: read-only plan mode (/build to leave)")
+            return
         from .dangerous import detect as detect_dangerous
         from .safety import hardline
         from .security import analyze
+        from .tools.registry import ToolContext, get as get_tool
 
         blocked = hardline(command)
         if blocked:
@@ -2927,6 +3315,14 @@ class AgentApp(App[None]):
         if detect_dangerous(command):
             self._notice("dangerous local command — denied", WARNING)
             return
+        terminal_tool = get_tool("terminal")
+        if terminal_tool is not None:
+            decision = self.policy.check(
+                terminal_tool, {"command": command},
+                ToolContext(config=self.config, ask_user=None))
+            if not decision.allowed:
+                self._error(f"local shell denied: {decision.reason}")
+                return
         self.run_worker(lambda: self._run_local_shell(command), thread=True)
 
     def _run_local_shell(self, command: str) -> None:
@@ -2934,7 +3330,10 @@ class AgentApp(App[None]):
             from .tools.builtin import terminal
             from .tools.registry import ToolContext
             result = json.loads(terminal(
-                ToolContext(config=self.config, cancelled=lambda: self._closing),
+                ToolContext(
+                    config=self.config, cancelled=lambda: self._closing,
+                    lineage=getattr(self.agent, "lineage", None),
+                    activity_hub=getattr(self.agent, "activity_hub", None)),
                 command))
             if result.get("error"):
                 self._to_app(self._error, str(result["error"]))
@@ -2949,12 +3348,165 @@ class AgentApp(App[None]):
             self._to_app(self._error,
                          f"local shell failed: {type(exc).__name__}: {exc}")
 
+    def shortcut_rows(self) -> list[tuple[str, str]]:
+        rows: list[tuple[str, str]] = [
+            ("Enter", "Send prompt"),
+            ("Ctrl+J / Shift+Enter / Alt+Enter", "Insert newline"),
+            ("Tab / Shift+Tab", "Cycle autocomplete suggestion"),
+            ("Esc", "Stop turn, close panel or clear suggestions"),
+            ("Esc Esc", "Timeline: edit or fork a previous turn"),
+            ("?", "Show keyboard shortcuts"),
+        ]
+        rows.extend((binding.key.title(), binding.description)
+                    for binding in self.BINDINGS if binding.description)
+        rows.extend([
+            ("Ctrl+R", "Prompt history search (Sessions when history is empty)"),
+            ("Ctrl+E", "Edit prompt in $EDITOR"),
+            ("Activity bar", "←/→ cycle tabs · Enter/Space toggle tab"),
+            ("Activity panel", "↑/↓ select · Enter open agent · Del cancel · Esc close"),
+            ("Agents view", "↑ parent · ←/→ siblings · ↓ first child · "
+                            "Ctrl+D/Del interrupt · E steer · P pause · X stop subtree"),
+            ("Palette / pickers", "↑/↓ select · Enter choose · Esc close"),
+            ("Session dialog", "N new · R rename · D delete · Enter open"),
+            ("Permission bar", "A allow · Y always · D/Del deny · E edit · V review"),
+            ("Clarify question", "↑/↓ select · Enter choose · 1-9 option · Esc skip"),
+        ])
+        return rows
+
+    def action_shortcuts(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.push_screen(ShortcutsScreen(self.shortcut_rows()))
+
+    def _theme_choices(self) -> list[tuple[str, str]]:
+        return [(name, description)
+                for name, (theme, description) in THEMES.items()
+                if theme is not None]
+
+    def _preview_theme(self, name: str) -> None:
+        if name in THEMES:
+            self.theme = name
+            self._theme_mode = name
+            self._refresh()
+
+    def action_theme_picker(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        current = self.theme if self.theme in THEMES else "ember"
+        items = self._theme_choices()
+
+        def finished(name: str) -> None:
+            if name:
+                self._apply_theme_choice(name)
+            else:
+                # Escape restores the theme that was active before browsing.
+                self._preview_theme(current)
+
+        self.push_screen(
+            PickerScreen("Themes — live preview", items,
+                         on_highlight=self._preview_theme),
+            finished)
+
+    def _apply_theme_choice(self, name: str) -> None:
+        if not name:
+            return
+        self._preview_theme(name)
+        self._notice(f"theme → {name}", SUCCESS)
+
+    def action_open_editor(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        import shlex
+        import subprocess
+        import tempfile
+
+        editor = os.getenv("VISUAL") or os.getenv("EDITOR") or "vi"
+        try:
+            prompt = self.query_one("#prompt", Composer)
+        except Exception:  # noqa: BLE001
+            return
+        draft = prompt.value
+        fd, name = tempfile.mkstemp(prefix="ember-prompt-", suffix=".md")
+        os.close(fd)
+        path = Path(name)
+        try:
+            path.write_text(draft, encoding="utf-8")
+            try:
+                with self.suspend():
+                    subprocess.run([*shlex.split(editor), str(path)],
+                                   check=False)
+            except Exception as exc:  # noqa: BLE001
+                self._error(f"editor failed: {type(exc).__name__}: {exc}")
+                return
+            edited = path.read_text(encoding="utf-8")
+            if edited != draft:
+                prompt.value = edited
+                lines = edited.split("\n")
+                prompt.cursor_location = (len(lines) - 1, len(lines[-1]))
+                self._notice("prompt updated from editor", SUCCESS)
+        except OSError as exc:
+            self._error(f"editor failed: {exc}")
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def copy_to_clipboard(self, text: str, label: str = "text") -> bool:
+        from .clipboard import copy_text
+
+        method = copy_text(text)
+        if method:
+            self._notice(f"copied {label} to clipboard ({method})", SUCCESS)
+            return True
+        self._notice(f"could not copy {label} to clipboard", WARNING)
+        return False
+
+    def copy_last_reply(self, what: str = "last") -> bool:
+        content = ""
+        for message in reversed(self.session.messages):
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            candidate = str(message.get("content") or "")
+            if candidate.strip():
+                content = candidate
+                break
+        if not content:
+            self._notice("no saved assistant reply to copy", DIM)
+            return False
+        if what.lower() in {"code", "block"}:
+            import re as _re
+            blocks = _re.findall(r"```[^\n]*\n(.*?)```", content, _re.S)
+            if not blocks:
+                self._notice("reply has no fenced code block", DIM)
+                return False
+            content = blocks[-1].rstrip("\n")
+            return self.copy_to_clipboard(content, "code block")
+        return self.copy_to_clipboard(content, "last reply")
+
     def action_palette(self) -> None:
         if isinstance(self.screen, ModalScreen):
             return
         extras = [(name, command.description or "custom command")
                   for name, command in self.custom_commands.items()]
-        self.push_screen(CommandPaletteScreen(extras), self._run_selected_command)
+        actions = [
+            ("action_toggle_activity", "Toggle the bottom activity panel"),
+            ("action_theme_picker", "Browse themes with live preview"),
+            ("action_timeline", "Edit a previous prompt or fork from a turn"),
+            ("action_open_editor", "Edit the current prompt in $EDITOR"),
+            ("action_shortcuts", "Show the keyboard shortcut reference"),
+            ("action_history_search", "Search prompt history"),
+            ("action_toggle_sidebar", "Toggle the sidebar"),
+            ("action_session_picker", "Open a saved session"),
+            ("action_model_picker", "Choose a model"),
+            ("action_toggle_thinking", "Show or hide thinking rows"),
+            ("action_toggle_mini", "Toggle mini mode"),
+            ("show_queue_screen", "Inspect queued prompts"),
+            ("action_diff_viewer", "Open the interactive diff viewer"),
+            ("action_verification_modal", "Show the last turn's verification evidence"),
+        ]
+        self.push_screen(CommandPaletteScreen(extras, actions=actions),
+                         self._run_selected_command)
 
     def action_toggle_thinking(self) -> None:
         self._show_thinking = not self._show_thinking
@@ -3038,7 +3590,7 @@ class AgentApp(App[None]):
 
     def action_session_dialog(self) -> None:
         rows = [(row["id"], row["title"], row["messages"])
-                for row in Session.list(self.config.session_dir)]
+                for row in self._visible_session_rows()]
         self.push_screen(SessionDialogScreen(rows, self.session.id,
                                             empty_text=self._no_sessions()),
                          self._handle_session_dialog)
@@ -3097,7 +3649,7 @@ class AgentApp(App[None]):
             self.session_index = min(self.session_index,
                                      max(0, len(self.sessions) - 1))
             if session.id == self.session.id:
-                remaining = Session.list(self.config.session_dir)
+                remaining = self._visible_session_rows()
                 if remaining:
                     try:
                         self._resume_session(remaining[0]["id"])
@@ -3392,12 +3944,148 @@ class AgentApp(App[None]):
         self._notice(f"agent → {value}", SUCCESS)
         self._refresh()
 
+    # ------------------------------------------------------------------ #
+    # Queue panel
+    # ------------------------------------------------------------------ #
+    def show_queue_screen(self) -> None:
+        if not self._queue:
+            self._notice("queue is empty", DIM)
+            return
+        self.push_screen(QueueScreen(list(self._queue)),
+                         self._handle_queue_choice)
+
+    def _handle_queue_choice(self, choice: str) -> None:
+        if not choice:
+            return
+        action, _, raw = choice.partition(":")
+        try:
+            index = int(raw)
+        except ValueError:
+            return
+        if not 0 <= index < len(self._queue):
+            return
+        if action == "edit":
+            prompt = self._queue.pop(index)
+            composer = self.query_one("#prompt", Composer)
+            composer.value = prompt
+            composer.focus()
+            self._notice("queued prompt moved to the composer", SUCCESS)
+        elif action == "delete":
+            dropped = self._queue.pop(index)
+            self._notice(
+                f"removed queued prompt: {_one_line(dropped, 60)}", DIM)
+        self._refresh()
+
+    # ------------------------------------------------------------------ #
+    # Timeline / edit / fork
+    # ------------------------------------------------------------------ #
+    def _timeline_entries(self) -> list[tuple[int, str]]:
+        entries: list[tuple[int, str]] = []
+        for index, message in enumerate(self.session.messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = str(message.get("content") or "")
+            if not content.strip() or content.startswith((
+                    "CONVERSATION SUMMARY:", "[steer]", "VERIFICATION",
+                    "ACCEPTANCE CHECK", "STEP BUDGET")):
+                continue
+            entries.append((index, content))
+        return entries[-100:]
+
+    def action_timeline(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        entries = self._timeline_entries()
+        if not entries:
+            self._notice("no user turns to browse yet", DIM)
+            return
+        self.push_screen(TimelineScreen(entries), self._handle_timeline)
+
+    def _handle_timeline(self, choice: str) -> None:
+        if not choice:
+            return
+        action, _, raw = choice.partition(":")
+        entries = self._timeline_entries()
+        try:
+            index = int(raw)
+        except ValueError:
+            return
+        position = next((i for i, (message_index, _prompt) in enumerate(entries)
+                         if message_index == index), None)
+        if position is None:
+            self._notice("that turn is no longer in the session", WARNING)
+            return
+        message_index, prompt = entries[position]
+        if action == "edit":
+            composer = self.query_one("#prompt", Composer)
+            composer.value = prompt
+            composer.focus()
+            self._notice(
+                f"loaded turn {position + 1} into the composer for editing",
+                SUCCESS)
+            return
+        if action == "fork":
+            if self._busy:
+                self._notice("wait for the current turn to finish", WARNING)
+                return
+            self._fork_session_at(message_index, position + 1)
+
+    def _fork_session_at(self, message_index: int, turn_number: int) -> None:
+        source = self.session
+        new = Session.new(self.config.session_dir,
+                          title=f"Fork of {source.display_title.split(' · ', 1)[0][:44]} · turn {turn_number}")
+        keep = source.messages[:message_index]
+        new.messages = [dict(message) for message in keep if isinstance(message, dict)]
+        turn_ids = {str(message.get("ui_turn")) for message in new.messages
+                    if message.get("ui_turn")}
+        try:
+            new.set_ui_turns([receipt for receipt in source.ui_turns()
+                              if str(receipt.get("id")) in turn_ids])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("fork receipt copy failed", exc_info=exc)
+        new.save()
+        self.sessions.append(new)
+        self.session_index = len(self.sessions) - 1
+        self._activate_session(new)
+        self._notice(
+            f"forked from before turn {turn_number} → {new.id}", SUCCESS)
+
+    def action_history_or_sessions(self) -> None:
+        """Ctrl+R searches prompt history; falls back to sessions picker."""
+        if self._prompt_history:
+            self.action_history_search()
+        else:
+            self.action_session_picker()
+
+    def action_history_search(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        if not self._prompt_history:
+            self._notice("prompt history is empty", DIM)
+            return
+        items = [(str(prompt), "") for prompt in reversed(list(self._prompt_history))]
+
+        def apply(value: str) -> None:
+            if not value:
+                return
+            composer = self.query_one("#prompt", Composer)
+            composer.value = value
+            composer.cursor_location = (len(value.split("\n")) - 1,
+                                        len(value.split("\n")[-1]))
+            composer.focus()
+
+        self.push_screen(PickerScreen("Prompt history", items),
+                         apply)
+
     def action_session_picker(self) -> None:
         if isinstance(self.screen, ModalScreen):
             return
-        rows = Session.list(self.config.session_dir)
+        rows = self._visible_session_rows()
         titles = {row["id"]: row["title"] for row in rows}
-        items = [(row["id"], f"{row['messages']} msgs") for row in rows]
+        items = [(row["id"], f"{row['messages']} msgs"
+                  + (" · pinned" if row["id"] in self._pinned_sessions else "")
+                  + (" · unread" if row["id"] in self._unread_sessions else ""))
+                 for row in rows]
         self.push_screen(PickerScreen("Sessions", items, label_for=titles.__getitem__,
                                       empty_text=self._no_sessions()),
                          lambda value: self._resume_session(value) if value else None)
@@ -3412,6 +4100,9 @@ class AgentApp(App[None]):
         except (ValueError, OSError) as exc:
             self._error(scrub(str(exc)))
             return
+        if session.id in self._archived_sessions:
+            self._archived_sessions.discard(session.id)
+            self._save_tab_meta()
         self._activate_session(session)
         self._notice(f"resumed {session.display_title}", SUCCESS)
 
@@ -3463,18 +4154,62 @@ class AgentApp(App[None]):
         self._suggestions = []
         self._suggestion_rows = []
         self._suggestion_index = 0
+        self._suggestion_kind = "command"
         view = self._suggestion_view()
         if view is not None:
             view.remove_class("visible")
 
     def _suggestion_label(self, command: str) -> Text:
         label = Text(command, no_wrap=True, overflow="ellipsis")
+        if getattr(self, "_suggestion_kind", "command") == "file":
+            if not self.has_class("narrow"):
+                label.append("  ·  attach workspace file",
+                             style=f"not bold {self.current_theme.variables['secondary-text']}")
+            return label
         spec = self.commands.get(command)
         if not self.has_class("narrow") and spec and spec.description:
             gap = " " * max(2, 17 - cell_len(command))
             label.append(gap + spec.description,
                          style=f"not bold {self.current_theme.variables['secondary-text']}")
         return label
+
+    def _workspace_files(self) -> list[str]:
+        now = time.monotonic()
+        cached_at, files = getattr(self, "_file_cache", (0.0, []))
+        if now - cached_at < 5.0 and files:
+            return files
+        from .gitignore import iter_files
+
+        found: list[str] = []
+        try:
+            for path in iter_files(self.config.workdir):
+                if len(found) >= 5000:
+                    break
+                try:
+                    relative = str(path.relative_to(self.config.workdir)).replace(os.sep, "/")
+                except ValueError:
+                    continue
+                if " " in relative or is_sensitive(path) or is_control(path):
+                    continue
+                found.append(relative)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("file suggestions unavailable", exc_info=exc)
+            found = []
+        self._file_cache = (now, found)
+        return found
+
+    def _file_suggestions(self, query: str) -> list[str]:
+        needle = str(query or "").lower()
+        matches = []
+        for path in self._workspace_files():
+            lowered = path.lower()
+            if needle and needle not in lowered:
+                continue
+            score = (not lowered.startswith(needle), lowered.count("/"),
+                     len(path))
+            matches.append((score, path))
+        matches.sort(key=lambda item: item[0])
+        return ["@" + path for _, path in matches[:12]]
 
     def _render_suggestions(self) -> None:
         view = self._suggestion_view()
@@ -3515,6 +4250,14 @@ class AgentApp(App[None]):
         """Share argument prompts without clearing drafts on palette selection."""
         if not command:
             return
+        if command.startswith("action:"):
+            method = getattr(self, command.split(":", 1)[1], None)
+            if callable(method):
+                try:
+                    method()
+                except Exception as exc:  # noqa: BLE001
+                    self._error(f"action failed: {type(exc).__name__}: {exc}")
+            return
         if command == "/resume":
             self.action_session_dialog()
             return
@@ -3536,12 +4279,23 @@ class AgentApp(App[None]):
         self._on_value_changed(event.value)
 
     def _on_value_changed(self, value: str) -> None:
+        value = str(value or "")
         if value.startswith("/") and not any(char.isspace() for char in value):
+            self._suggestion_kind = "command"
             self._suggestions = [
                 name for name in self.commands.names() if name.startswith(value.lower())
             ]
             self._suggestion_index = 0
             if self._suggestions:
+                self._render_suggestions()
+                return
+        match = re.search(r"(?:^|\s)@([^\s@]*)$", value)
+        if match:
+            files = self._file_suggestions(match.group(1))
+            if files:
+                self._suggestion_kind = "file"
+                self._suggestions = files
+                self._suggestion_index = 0
                 self._render_suggestions()
                 return
         self._hide_suggestions()
@@ -3557,6 +4311,17 @@ class AgentApp(App[None]):
         except Exception as exc:  # noqa: BLE001
             logger.debug("swallowed exception", exc_info=exc)
             pass
+        if (event.key in {"question_mark", "?"}
+                or getattr(event, "character", None) == "?") and not isinstance(
+                self.screen, ModalScreen):
+            try:
+                prompt = self.query_one("#prompt", Composer)
+                if self.focused is prompt and not prompt.value.strip():
+                    self.action_shortcuts()
+                    event.stop()
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("shortcut overlay failed", exc_info=exc)
         if self._suggestions:
             if event.key in {"down", "tab"}:
                 self._move_suggestion(1)
@@ -3617,10 +4382,58 @@ class AgentApp(App[None]):
             logger.debug("swallowed exception", exc_info=exc)
             pass
 
+    def action_quit(self) -> None:
+        """Double-press quit guard; first press interrupts a running turn."""
+        now = time.monotonic()
+        if self._busy and not self.cancelled.is_set():
+            self.cancelled.set()
+            self._last_update_text = "Stopping after the current operation…"
+            self._wait_second = -1
+            self._quit_armed_at = now
+            self._notice("interrupting — press Ctrl+C again to exit", WARNING)
+            self._update_run_indicator()
+            self._update_wait()
+            self._refresh()
+            return
+        armed = self._quit_armed_at
+        if armed is not None and now - armed <= 3.0:
+            self._quit_armed_at = None
+            if self._queue:
+                self._notice(f"{len(self._queue)} queued prompt(s) discarded",
+                             WARNING)
+            self.exit()
+            return
+        self._quit_armed_at = now
+        if self._queue:
+            self._notice(
+                f"{len(self._queue)} queued prompt(s) will be discarded — "
+                "press Ctrl+C again to exit", WARNING)
+        elif self._busy:
+            self._notice("turn stopping — press Ctrl+C again to exit", WARNING)
+        else:
+            self._notice("press Ctrl+C again to exit", DIM)
+
+        def disarm() -> None:
+            if self._quit_armed_at == now:
+                self._quit_armed_at = None
+
+        self.set_timer(3.0, disarm)
+
     def action_interrupt(self) -> bool:
         # Priority bindings run before modal bindings. Let the modal own Escape.
         if isinstance(self.screen, ModalScreen):
             return False
+        if getattr(self, "_vim_mode", False) and not self._vim_normal:
+            try:
+                prompt = self.query_one("#prompt", Composer)
+            except Exception:  # noqa: BLE001
+                prompt = None
+            if prompt is not None and self.focused is prompt and not self._busy:
+                self._vim_normal = True
+                row, col = prompt.cursor_location
+                if col > 0:
+                    prompt.cursor_location = (row, col - 1)
+                return True
         try:
             bar = self.query_one("#effort", EffortBar)
             if bar.has_class("visible"):
@@ -3645,6 +4458,18 @@ class AgentApp(App[None]):
             self.action_activity_close()
             return True
         if not self._busy:
+            try:
+                prompt = self.query_one("#prompt", Composer)
+            except Exception:  # noqa: BLE001
+                prompt = None
+            if (prompt is not None and self.focused is prompt
+                    and not prompt.value.strip()):
+                now = time.monotonic()
+                if now - getattr(self, "_last_escape_at", 0.0) <= 0.6:
+                    self._last_escape_at = 0.0
+                    self.action_timeline()
+                else:
+                    self._last_escape_at = now
             return True
         self.cancelled.set()
         self._last_update_text = "Stopping after the current operation…"

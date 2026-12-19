@@ -326,6 +326,16 @@ class EffortCatalogTests(unittest.TestCase):
         self._write({free: ["none"]})
         self.assertEqual(levels_for(self.config, "tokenrouter", free), set())
 
+    def test_opencode_zen_free_1214_offline_levels(self) -> None:
+        # Zen's /models lists the free 1214 build at low/high/max; the
+        # verified offline table carries it before any catalog fetch.
+        self.assertEqual(
+            levels_for(self.config, "opencode-zen", "deepseek-v4.1-flash-free"),
+            {"low", "high", "max"})
+        # The verified table is route-gated, like the NIM/DeepSeek tables.
+        self.assertIsNone(
+            levels_for(self.config, "openrouter", "deepseek-v4.1-flash-free"))
+
     def test_exact_levels_outrank_family_and_global_matches(self) -> None:
         # A global exact entry beats a provider-scoped family entry.
         self._write_full({

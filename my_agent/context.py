@@ -41,6 +41,7 @@ MODEL_WINDOWS: dict[str, int] = {
     "gemini-2": 1_000_000,
     "llama-3.3": 128_000,
     "deepseek/deepseek-v4.1": 1_048_576,
+    "deepseek-v4.1-flash-free": 200_000,
 }
 
 

@@ -70,13 +70,18 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertIn("nim", ids)
         self.assertNotIn("nvidia", ids)
 
-    def test_only_bundled_nemotron_models_are_default(self) -> None:
+    def test_only_bundled_models_are_default(self) -> None:
         choices = ModelCatalog(self.config).choices()
         self.assertEqual(
             {choice.model for choice in choices},
             {"nim/nvidia/nemotron-3.5-lightning-30b-a3b",
-             "nim/nvidia/nemotron-3-ultra-550b-a55b"})
+             "nim/nvidia/nemotron-3-ultra-550b-a55b",
+             "opencode-zen/deepseek-v4.1-flash-free"})
         self.assertTrue(all(choice.source == "bundled" for choice in choices))
+        free = next(choice for choice in choices
+                    if choice.provider == "opencode-zen")
+        self.assertEqual(free.name, "deepseek-v4.1-flash-free")
+        self.assertEqual(free.provider, "opencode-zen")
         current = [choice for choice in choices if choice.current]
         self.assertTrue(current)
         self.assertTrue(current[0].key_set)
@@ -193,6 +198,10 @@ class ModelCatalogTests(unittest.TestCase):
         catalog = ModelCatalog(self.config)
         self.assertEqual(catalog.configured().model,
                          "nim/nvidia/nemotron-3.5-lightning-30b-a3b")
+        # The bundled free OpenCode Zen 1214 model resolves without /connect.
+        self.assertEqual(
+            catalog.configured("opencode-zen/deepseek-v4.1-flash-free").model,
+            "opencode-zen/deepseek-v4.1-flash-free")
         with self.assertRaisesRegex(ValueError, "not available"):
             catalog.configured("openai/gpt-4.1")
         from dataclasses import replace

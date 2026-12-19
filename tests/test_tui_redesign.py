@@ -672,7 +672,7 @@ class RedesignTests(unittest.TestCase):
             await pilot.pause()
             await pilot.pause()
             group = app.query_one(ActivityGroup)
-            self.assertFalse(group.expanded)
+            self.assertTrue(group.expanded)
             self.assertTrue(group.has_class("has-errors"))
             self.assertTrue(group.summary.render().plain.startswith("1 failed · "))
             self.assertGreaterEqual(group.summary.region.width, len("1 failed"))

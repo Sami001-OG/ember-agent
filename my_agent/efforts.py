@@ -71,6 +71,10 @@ _VERIFIED_LEVELS: dict[str, dict[str, frozenset[str]]] = {
         "deepseek-v4-pro": _DEEPSEEK_DIRECT,
         "deepseek/deepseek-v4-pro": _DEEPSEEK_DIRECT,
     },
+    # OpenCode Zen's own /models lists the free 1214 build at low/high/max.
+    "opencode": {
+        "deepseek-v4.1-flash-free": frozenset(("low", "high", "max")),
+    },
 }
 
 # The verified TokenRouter free route rejects "none" even when a catalog

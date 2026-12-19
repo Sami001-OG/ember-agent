@@ -14,6 +14,8 @@ from typing import Any
 _RATES: dict[tuple[str, str], tuple[float, float | None, float]] = {
     ("tokenrouter", "deepseek/deepseek-v4.1-flash-1017-free"): (0, 0, 0),
     ("tokenrouter", "deepseek/deepseek-v4.1-flash-1017"): (0.075, None, 0.30),
+    # DeepSeek V4.1 Flash 1214 (free) is served by OpenCode Zen, not TokenRouter.
+    ("opencode-zen", "deepseek-v4.1-flash-free"): (0, 0, 0),
     ("deepseek", "deepseek-chat"): (0.27, None, 1.10),
     ("deepseek", "deepseek-reasoner"): (0.55, None, 2.19),
     ("openai", "gpt-4.1"): (2.00, None, 8.00),

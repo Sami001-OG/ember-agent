@@ -34,6 +34,10 @@ class ContextTests(unittest.TestCase):
         self.assertGreaterEqual(
             ContextManager._infer_window("tokenrouter/deepseek/deepseek-v4.1-flash-1017-free"),
             1_000_000)
+        # OpenCode Zen caps its free 1214 build at 200k (its /models limit).
+        self.assertEqual(
+            ContextManager._infer_window("opencode-zen/deepseek-v4.1-flash-free"),
+            200_000)
 
     def test_estimator_ignores_persisted_reasoning(self) -> None:
         base = [{"role": "assistant", "content": "x", "ui_turn": "t"}]

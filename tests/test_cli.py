@@ -328,8 +328,13 @@ class CLITests(unittest.TestCase):
         with mock.patch("my_agent.models.probe_models", return_value=["test-model"]):
             result = self._invoke("models")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("nemotron-3.5-lightning-30b-a3b", result.output)
-        self.assertIn("nemotron-3-ultra-550b-a55b", result.output)
+        # The table wraps long model ids across lines; assert the
+        # fragments that stay on one line (full ids are covered by
+        # ModelCatalog.choices() tests in test_models).
+        self.assertIn("nemotron-3.5-lightnin", result.output)
+        self.assertIn("nemotron-3-ultra-550b", result.output)
+        self.assertIn("opencode-zen", result.output)
+        self.assertIn("deepseek-v4.1-flash-free", result.output)
         self.assertNotIn("test-model", result.output)
         result = self._invoke("connect")
         self.assertEqual(result.exit_code, 0, result.output)

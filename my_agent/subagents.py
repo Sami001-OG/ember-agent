@@ -55,6 +55,8 @@ class SubagentRecord:
     # render this agent exactly like the main agent, live or on replay.
     events: list[dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    steer_queue: list[str] = field(default_factory=list, repr=False)
     token_budget: int = 0
     cost_budget: float = 0.0
     permit_held: bool = False
@@ -86,6 +88,24 @@ class SubagentRecord:
         with self._lock:
             return list(self.events)
 
+    def steer(self, text: str) -> None:
+        clean = scrub(str(text or "").strip())[:2000]
+        if not clean:
+            return
+        with self._lock:
+            self.steer_queue.append(clean)
+            del self.steer_queue[:-20]
+
+    def drain_steer(self) -> list[str]:
+        with self._lock:
+            notes = list(self.steer_queue)
+            self.steer_queue.clear()
+            return notes
+
+    @property
+    def paused(self) -> bool:
+        return self.pause_event.is_set()
+
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
             conversation = list(self.conversation)
@@ -101,6 +121,7 @@ class SubagentRecord:
                       if isinstance(v, (int, float))},
             "tokens": self.tokens, "cost": self.cost,
             "elapsed": round(self.elapsed, 3),
+            "paused": self.paused,
             "conversation": conversation[-40:],
             "ok": self.status == "done",
         }
@@ -344,6 +365,15 @@ class SubagentManager:
                 return False
 
             def cancelled() -> bool:
+                # Pause holds the agent at its next check point without
+                # consuming a cancellation; cancel always wins.
+                while record.pause_event.is_set() and not record.cancel_event.is_set():
+                    if deadline and time.monotonic() >= deadline:
+                        break
+                    if (parent_cancelled and parent_cancelled()) or (
+                            aggregate_exceeded is not None and aggregate_exceeded()):
+                        break
+                    time.sleep(0.05)
                 return bool(record.cancel_event.is_set()
                             or (parent_cancelled and parent_cancelled())
                             or (deadline and time.monotonic() >= deadline)
@@ -369,7 +399,9 @@ class SubagentManager:
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("parent emit failed", exc_info=exc)
 
-            answer = agent.run(goal, ask_user=None, emit=emit, cancelled=cancelled)
+            answer = agent.run(goal, ask_user=None, emit=emit,
+                               cancelled=cancelled,
+                               steer=record.drain_steer)
             record.answer = str(answer or "")
             record.outcome = str(getattr(agent, "outcome", "") or "")
             record.verification = str(getattr(agent, "last_verification", "") or "")
@@ -652,6 +684,50 @@ class SubagentManager:
             record.id, record.parent_id, record.root_id, record.depth),
             label=record.goal[:200])
         return True
+
+    def steer(self, agent_id: str, text: str) -> bool:
+        with self._lock:
+            record = self._records.get(agent_id)
+        if record is None or record.status not in {"queued", "running", "cancelling"}:
+            return False
+        record.steer(text)
+        self.hub.publish("subagent.steered", AgentLineage(
+            record.id, record.parent_id, record.root_id, record.depth),
+            label=scrub(str(text))[:200])
+        return True
+
+    def pause(self, agent_id: str, paused: bool = True) -> bool:
+        with self._lock:
+            record = self._records.get(agent_id)
+        if record is None or record.status not in {"queued", "running", "cancelling"}:
+            return False
+        if paused:
+            record.pause_event.set()
+        else:
+            record.pause_event.clear()
+        self.hub.publish("subagent.paused" if paused else "subagent.resumed",
+                         AgentLineage(record.id, record.parent_id,
+                                      record.root_id, record.depth),
+                         label=record.goal[:200])
+        return True
+
+    def stop_subtree(self, agent_id: str) -> int:
+        """Cancel one agent and every descendant spawned under it."""
+        with self._lock:
+            records = list(self._records.values())
+        ids = {agent_id}
+        changed = True
+        while changed:
+            changed = False
+            for record in records:
+                if record.parent_id in ids and record.id not in ids:
+                    ids.add(record.id)
+                    changed = True
+        cancelled = 0
+        for target in ids:
+            if self.cancel(target):
+                cancelled += 1
+        return cancelled
 
     def get(self, agent_id: str) -> SubagentRecord | None:
         with self._lock:
