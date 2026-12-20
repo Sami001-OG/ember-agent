@@ -8,6 +8,7 @@ import fnmatch
 import operator
 import re
 import shlex
+import sqlite3
 import time
 import sys
 import uuid
@@ -1103,11 +1104,28 @@ def project_context(ctx: ToolContext, query: str = "", limit: int = 8,
     """Compact project overview plus files relevant to the current task."""
     from ..project_index import ProjectIndex
 
-    index = ProjectIndex(ctx.config.session_dir / "project_index.sqlite",
-                         ctx.config.workdir)
-    stats = index.build(force=bool(rebuild))
-    return json_result(indexed=stats, overview=index.overview(),
-                       relevant=index.relevant(query, int(limit or 8)))
+    if limit is None or limit == "":
+        limit_value = 8
+    elif isinstance(limit, bool):
+        return json_result(error="limit must be an integer")
+    elif isinstance(limit, int):
+        limit_value = limit or 8
+    elif isinstance(limit, str):
+        try:
+            limit_value = int(limit)
+        except (TypeError, ValueError):
+            return json_result(error="limit must be an integer")
+    else:
+        return json_result(error="limit must be an integer")
+    try:
+        index = ProjectIndex(ctx.config.session_dir / "project_index.sqlite",
+                             ctx.config.workdir)
+        stats = index.build(force=bool(rebuild))
+        overview = index.overview()
+        relevant = index.relevant(query, limit_value)
+    except (sqlite3.Error, OSError):
+        return json_result(error="project index unavailable")
+    return json_result(indexed=stats, overview=overview, relevant=relevant)
 
 
 def verify(ctx: ToolContext, final: bool = False, summary: str = "") -> str:

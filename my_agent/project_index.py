@@ -12,10 +12,12 @@ import json
 from contextlib import closing
 import re
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
 
 from .gitignore import IgnoreMatcher, iter_files
+from .safety import is_control, is_sensitive
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -69,6 +71,10 @@ class ProjectIndex:
                 raise
 
     @staticmethod
+    def _protected(path: Path) -> bool:
+        return is_sensitive(path) or is_control(path)
+
+    @staticmethod
     def _parse(path: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
         try:
             tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
@@ -102,11 +108,16 @@ class ProjectIndex:
         current: dict[str, tuple[int, int]] = {}
         for path in iter_files(self.root, IgnoreMatcher(self.root), "*.py"):
             try:
-                stat = path.stat()
+                info = path.lstat()
             except OSError:
                 continue
-            current[path.relative_to(self.root).as_posix()] = (
-                stat.st_mtime_ns, stat.st_size)
+            if not stat.S_ISREG(info.st_mode) or self._protected(path):
+                continue
+            try:
+                rel = path.relative_to(self.root).as_posix()
+            except ValueError:
+                continue
+            current[rel] = (info.st_mtime_ns, info.st_size)
         with closing(self._connect()) as conn:
             existing = {
                 path: (mtime_ns, size)
@@ -125,6 +136,7 @@ class ProjectIndex:
                 root_key, rel, mtime_ns / 1_000_000_000, mtime_ns, size,
                 json.dumps(symbols), json.dumps(imports), int(entrypoint)))
             updated += 1
+        # Newly protected files are absent from current, just like deleted files.
         removed = existing.keys() - current.keys()
         if pending or removed:
             with closing(self._connect()) as conn:
@@ -143,9 +155,11 @@ class ProjectIndex:
 
     def _rows(self) -> list[tuple[str, str, str, int]]:
         with closing(self._connect()) as conn:
-            return list(conn.execute(
+            rows = list(conn.execute(
                 "SELECT path, symbols, imports, entrypoint FROM files WHERE root=?",
                 (str(self.root),)))
+        return [row for row in rows
+                if not self._protected(self.root / row[0])]
 
     def overview(self) -> dict[str, Any]:
         rows = self._rows()
