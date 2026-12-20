@@ -3219,9 +3219,10 @@ class AgentApp(App[None]):
                 if objective:
                     scope = calibration.scope(objective)
                     rows = [row for row in calibration.report(self.config)["rows"]
-                            if row["class"] == scope and row["runs"]]
+                            if row["class"] == scope and row.get("runs")]
                     if rows:
-                        runs = sum(row["runs"] for row in rows)
+                        runs = sum(int(row.get("verified_runs") or 0)
+                                   for row in rows)
                         note = f"{runs} verified run{'s' if runs != 1 else ''}"
             except Exception as exc:  # noqa: BLE001
                 logger.debug("effort calibration unavailable", exc_info=exc)

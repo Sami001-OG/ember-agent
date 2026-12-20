@@ -20,6 +20,7 @@ from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from . import calibration, planner
 from . import llm as provider_llm
@@ -251,6 +252,101 @@ def _adaptive_effort(config: Any) -> bool:
     if adaptive is None:
         return bool(getattr(config, "reasoning_effort_auto", True))
     return bool(adaptive and getattr(config, "reasoning_effort_auto", True))
+
+
+def _safe_endpoint(raw: Any) -> str:
+    """Endpoint identity without userinfo, query strings or fragments."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text.split("?", 1)[0].split("#", 1)[0]
+    if not parts.scheme or not parts.hostname:
+        return text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    host = parts.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme.lower()}://{netloc}{path}"
+
+
+_MAX_USAGE_TOKENS = 2**63 - 1
+
+
+def _valid_token_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_USAGE_TOKENS
+
+
+def _valid_usage_measurement(usage: Any) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if not _valid_token_count(prompt) or not _valid_token_count(completion):
+        return False
+    for key in ("cached_tokens", "reasoning_tokens"):
+        value = usage.get(key)
+        if value is not None and not _valid_token_count(value):
+            return False
+    return prompt + completion <= _MAX_USAGE_TOKENS and prompt + completion > 0
+
+
+def _usage_tokens_total(per_model: dict[str, dict[str, Any]]) -> int | None:
+    total = 0
+    for delta in per_model.values():
+        for key in ("prompt_tokens", "completion_tokens"):
+            value = delta.get(key, 0)
+            if not _valid_token_count(value):
+                return None
+            total += value
+            if total > _MAX_USAGE_TOKENS:
+                return None
+    return total
+
+
+def _calibration_route(config: Any) -> str:
+    """Deterministic calibration partition key, hashed by calibration.
+
+    The route separates workflow mode, agent, title cost profile,
+    provider/model, endpoint and workspace so evidence from one route (or
+    model-led vs guided turns) is never applied to another. Credentials are
+    never included; calibration stores only a hash.
+    """
+    model = str(getattr(config, "model", "") or "").strip()
+    raw_provider = model.partition("/")[0] if "/" in model else "openai"
+    provider = raw_provider.strip().lower() or "openai"
+    endpoint = getattr(config, "base_url", "") or ""
+    if not endpoint:
+        try:
+            endpoints = ProviderCatalog(config).endpoints
+            entry = endpoints.get(raw_provider) or endpoints.get(provider)
+            if entry is not None:
+                endpoint = entry.base_url
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("custom endpoint lookup failed: %s", type(exc).__name__)
+    endpoint = _safe_endpoint(endpoint)
+    workdir = getattr(config, "workdir", "")
+    try:
+        workspace = str(Path(workdir).resolve()) if str(workdir or "").strip() else ""
+    except (OSError, RuntimeError, ValueError):
+        workspace = str(workdir or "")
+    mode = "model_led" if bool(getattr(config, "model_led", False)) else "guided"
+    return json.dumps({
+        "agent_name": str(getattr(config, "agent_name", "") or "").strip(),
+        "ai_session_names": bool(getattr(config, "ai_session_names", False)),
+        "endpoint": endpoint,
+        "mode": mode,
+        "model": model,
+        "provider": provider,
+        "workspace": workspace,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 _NATIVE_RESULT_TOOLS = frozenset({
@@ -549,9 +645,10 @@ class Agent:
         # tasks must not silently downgrade a large refactor.
         if level == "medium" and getattr(config, "calibrate_effort", True):
             try:
-                suggested = calibration.suggest(
+                suggested = calibration.suggest_verified(
                     calibration.store_path(config), calibration.scope(text),
-                    level)
+                    level, route=_calibration_route(config),
+                    supported=supported)
                 if suggested in supported:
                     return suggested
             except Exception as exc:  # noqa: BLE001
@@ -770,6 +867,10 @@ class Agent:
         authored_goal = goal
         first_request = (goal if self.config.compact_prompt_metadata and not any(
             message.get("role") == "user" for message in self.session.messages) else None)
+        selected_effort = ""
+        selected_route = ""
+        selected_model = str(getattr(self.config, "model", "") or "")
+        self._turn_fallback_used = False
         if _adaptive_effort(self.config):
             # Normalize a literal "adaptive" assigned after construction,
             # then classify: reasoning_effort holds the selected level.
@@ -778,6 +879,9 @@ class Agent:
                 self.config.reasoning_effort_auto = True
                 self.config.reasoning_effort = ""
             self.config.reasoning_effort = self.choose_effort(goal, self.config)
+            selected_effort = str(self.config.reasoning_effort or "")
+            if getattr(self.config, "calibrate_effort", True):
+                selected_route = _calibration_route(self.config)
         elif getattr(self.config, "reasoning_effort_auto", True):
             # Provider-managed default: no local heuristic, no level sent.
             self.config.reasoning_effort = ""
@@ -1065,6 +1169,10 @@ class Agent:
         previous_effort = ""
 
         usage_recorded = False
+        turn_usage_incomplete = False
+        steering_applied = False
+        turn_escalated = False
+        verify_escalation: dict[str, Any] | None = None
         ledger_evaluated = False
         verify_allowed = None
         repair_tests = (python_test_snapshot(self.config.workdir)
@@ -1171,6 +1279,7 @@ class Agent:
         def apply_steering() -> bool:
             nonlocal final_answer_only, ledger_evaluated, direct, aligned_context
             nonlocal repair_tests, repair_tests_passed, explicit_check_request
+            nonlocal steering_applied
             applied = False
             notes = list(steer()) if steer else []
             for note in notes:
@@ -1217,17 +1326,16 @@ class Agent:
                 applied = True
                 self._emit(emit, "status", {
                     "text": "untrusted child result injected"})
+            if applied:
+                steering_applied = True
             return applied
 
-        def record_usage(note: str = "") -> None:
-            nonlocal usage_recorded
-            if usage_recorded:
-                return
-            usage_recorded = True
+        def usage_delta_by_model() -> dict[str, dict[str, Any]]:
+            """Per-model usage delta this turn, with the legacy effective-model fallback."""
             per_model: dict[str, dict[str, Any]] = {}
             for model, values in self.usage_by_model.items():
                 before = usage_by_model_before.get(model, {})
-                delta = {key: value - float(before.get(key, 0))
+                delta = {key: value - before.get(key, 0)
                          for key, value in values.items()
                          if isinstance(value, (int, float))
                          and value != before.get(key, 0)}
@@ -1235,14 +1343,50 @@ class Agent:
                     delta.setdefault("_cost_unknown_calls", 0)
                     per_model[model] = delta
             if not per_model:
-                delta = {key: value - float(usage_before.get(key, 0))
+                delta = {key: value - usage_before.get(key, 0)
                          for key, value in self.total_usage.items()
-                         if isinstance(value, (int, float)) and value != usage_before.get(key, 0)}
+                         if isinstance(value, (int, float))
+                         and value != usage_before.get(key, 0)}
                 per_model[getattr(self, "_active_model",
                                   self.config.model)] = delta
+            return per_model
+
+        def usage_segment_snapshot() -> dict[str, Any]:
+            """Tokens/cost accumulated this turn, for one attributable segment."""
+            per_model = usage_delta_by_model()
+            measured = {model: delta for model, delta in per_model.items() if delta}
+            if not measured:
+                return {"tokens": 0, "cost": None, "source": "unknown",
+                        "models": 0}
+            tokens = _usage_tokens_total(measured)
+            if tokens is None or tokens <= 0:
+                return {"tokens": 0, "cost": None, "source": "unknown",
+                        "models": 0}
+            cost = 0.0
+            known = True
+            sources: set[str] = set()
+            for model, delta in measured.items():
+                breakdown = cost_breakdown(delta, model)
+                if breakdown["total"] is None:
+                    known = False
+                else:
+                    cost += float(breakdown["total"])
+                if breakdown.get("source"):
+                    sources.add(str(breakdown["source"]))
+            source = (next(iter(sources)) if len(sources) == 1
+                      else "mixed" if sources else "unknown")
+            return {"tokens": tokens, "cost": cost if known else None,
+                    "source": source if known else "unknown",
+                    "models": len(measured)}
+
+        def record_usage(note: str = "") -> None:
+            nonlocal usage_recorded, turn_usage_incomplete
+            if usage_recorded:
+                return
+            usage_recorded = True
+            per_model = usage_delta_by_model()
             turn_cost = 0.0
             cost_known = True
-            turn_tokens = 0
             cost_sources: set[str] = set()
             for model, delta in per_model.items():
                 breakdown = cost_breakdown(delta, model)
@@ -1253,9 +1397,6 @@ class Agent:
                     cost_known = False
                 else:
                     turn_cost += cost
-                turn_tokens += (
-                    int(delta.get("prompt_tokens") or 0)
-                    + int(delta.get("completion_tokens") or 0))
                 try:
                     record_turn(self.config, self.session.id, model, delta,
                                 self.steps, note, retries=turn_retries,
@@ -1270,9 +1411,16 @@ class Agent:
                     logger.warning("usage ledger write failed: %s", exc)
                     self._emit(emit, "status", {
                         "text": "usage ledger write failed; turn result is unaffected"})
+            validated_tokens = _usage_tokens_total(per_model)
+            if validated_tokens is None:
+                turn_usage_incomplete = True
+            turn_tokens = validated_tokens if validated_tokens is not None else 0
             self.last_turn_cost = turn_cost if cost_known else None
             if self.last_turn_cost is not None:
                 self.last_turn_cost_source = next(iter(cost_sources)) if len(cost_sources) == 1 else "mixed"
+            record_cost = (self.last_turn_cost
+                           if validated_tokens is not None
+                           and not turn_usage_incomplete else None)
             if (getattr(self.config, "calibrate_effort", True)
                     and _adaptive_effort(self.config)
                     and self.config.reasoning_effort
@@ -1280,19 +1428,80 @@ class Agent:
                                          "verification_failed"}):
                 # Calibration is part of the adaptive heuristic: only runs
                 # whose level we actually selected (and know) are evidence.
+                scope = calibration.scope(authored_goal.strip())
                 success = self.outcome == "complete" and self.last_verification != "failed"
-                try:
-                    calibration.record(
-                        calibration.store_path(self.config),
-                        calibration.scope(goal),
-                        self.config.reasoning_effort, success,
-                        turn_tokens, turn_cost if cost_known else 0.0)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("swallowed exception", exc_info=exc)
-                    pass
+                single_usage_route = len(per_model) == 1
+                same_turn_route = (
+                    bool(selected_route)
+                    and str(getattr(self, "_active_model",
+                                    self.config.model) or "") == selected_model
+                    and not getattr(self, "_turn_fallback_used", False)
+                    and single_usage_route)
+                clean_usage = (not turn_usage_incomplete
+                               and validated_tokens is not None
+                               and turn_tokens > 0)
+                verified_outcome = (
+                    (self.outcome == "complete"
+                     and self.last_verification == "passed"
+                     and success)
+                    or (self.outcome == "verification_failed"
+                        and self.last_verification == "failed"))
+                verified = bool(
+                    verified_outcome
+                    and clean_usage
+                    and same_turn_route
+                    and not steering_applied
+                    and not turn_escalated
+                    and selected_effort
+                    and selected_effort == self.config.reasoning_effort)
+                recorded = False
+                if verify_escalation is not None:
+                    # A verification failure that triggered repair escalation is
+                    # attributable to the original effort when the turn had one
+                    # route/effort, complete usage and no steering/fallback.
+                    event = verify_escalation
+                    event_models = int(event.get("models") or 0)
+                    attributable = (
+                        verified_outcome
+                        and clean_usage
+                        and same_turn_route
+                        and not steering_applied
+                        and event_models == 1
+                        and event.get("effort") == selected_effort
+                        and selected_effort
+                        and self.config.reasoning_effort != selected_effort)
+                    if attributable:
+                        try:
+                            calibration.record(
+                                calibration.store_path(self.config),
+                                scope, selected_effort, False,
+                                int(event.get("tokens") or 0),
+                                event.get("cost"),
+                                route=selected_route, verified=True,
+                                cost_source=str(event.get("source") or "unknown"))
+                            recorded = True
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("swallowed exception", exc_info=exc)
+                            pass
+                if not recorded:
+                    try:
+                        calibration.record(
+                            calibration.store_path(self.config),
+                            scope,
+                            self.config.reasoning_effort, success,
+                            turn_tokens,
+                            record_cost,
+                            route=selected_route, verified=verified,
+                            cost_source=self.last_turn_cost_source)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("swallowed exception", exc_info=exc)
+                        pass
             self.hooks.emit("agent_end", {"steps": self.steps, "note": note})
 
         def observe_usage(usage: dict[str, Any], *, incomplete: bool = False) -> None:
+            nonlocal turn_usage_incomplete
+            if incomplete or not _valid_usage_measurement(usage):
+                turn_usage_incomplete = True
             timing.observe_usage(usage, incomplete=incomplete)
             self._accumulate(usage, incomplete=incomplete or not usage)
 
@@ -1363,12 +1572,13 @@ class Agent:
             self.session.save()
 
         def note_attempts(llm, failed: bool) -> None:
-            nonlocal turn_retries
+            nonlocal turn_retries, turn_usage_incomplete
             retries = int(getattr(llm, "last_retries", 0) or 0)
             turn_retries += retries
             snapshots = getattr(llm, "last_interrupted_usage", [])
             attempt_diagnostics = getattr(llm, "last_attempt_diagnostics", None)
             if failed:
+                turn_usage_incomplete = True
                 timing.observe_usage({}, incomplete=True)
             if isinstance(llm, provider_llm.LLM) and attempt_diagnostics:
                 trace.provider_attempts(step, attempt_diagnostics)
@@ -2361,9 +2571,24 @@ class Agent:
                             verify_failures += 1
                             if _adaptive_effort(self.config):
                                 provider, _, model_name = str(self.config.model).partition("/")
-                                self.config.reasoning_effort = self.escalate_effort(
-                                    self.config.reasoning_effort, provider, model_name,
+                                effort_before = self.config.reasoning_effort
+                                escalated_effort = self.escalate_effort(
+                                    effort_before, provider, model_name,
                                     levels_for(self.config, provider, model_name))
+                                if escalated_effort and escalated_effort != effort_before:
+                                    turn_escalated = True
+                                    if (selected_effort
+                                            and effort_before == selected_effort
+                                            and verify_escalation is None):
+                                        snapshot = usage_segment_snapshot()
+                                        verify_escalation = {
+                                            "effort": selected_effort,
+                                            "tokens": snapshot["tokens"],
+                                            "cost": snapshot["cost"],
+                                            "source": snapshot["source"],
+                                            "models": snapshot["models"],
+                                        }
+                                self.config.reasoning_effort = escalated_effort
                             self.task_state.update(
                                 "verification", f"failed {verify_failures}/{max_repairs}")
                     except (json.JSONDecodeError, TypeError):
@@ -2405,9 +2630,13 @@ class Agent:
                     if warning and not model_led:
                         if _adaptive_effort(self.config):
                             provider, _, model_name = str(self.config.model).partition("/")
-                            self.config.reasoning_effort = self.escalate_effort(
-                                self.config.reasoning_effort, provider, model_name,
+                            effort_before = self.config.reasoning_effort
+                            escalated_effort = self.escalate_effort(
+                                effort_before, provider, model_name,
                                 levels_for(self.config, provider, model_name))
+                            if escalated_effort and escalated_effort != effort_before:
+                                turn_escalated = True
+                            self.config.reasoning_effort = escalated_effort
                         messages.append({"role": "user", "content": warning})
                         self.session.append(messages[-1])
                         self._emit(emit, "status",
@@ -2752,6 +2981,7 @@ class Agent:
         error: Exception | None = None
         for index, model in enumerate(candidates):
             if index:
+                self._turn_fallback_used = True
                 attempt_config = self.config.for_model(model)
                 if hasattr(self.llm, "close"):
                     self.llm.close()

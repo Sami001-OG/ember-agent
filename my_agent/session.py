@@ -95,6 +95,17 @@ _CHILD_SUFFIXES = (
     ("events", ".events.jsonl"),
 )
 
+_SESSION_ID_SIDECARS = tuple(suffix for _, suffix in _CHILD_SUFFIXES) + (
+    ".lock", ".turn.lock",
+)
+_SESSION_ID_ATTEMPTS = 32
+
+
+def _session_id_occupied(storage_dir: Path, session_id: str) -> bool:
+    """True if any snapshot, log, or sidecar already owns this generated id."""
+    return any(os.path.lexists(storage_dir / f"{session_id}{suffix}")
+               for suffix in _SESSION_ID_SIDECARS)
+
 
 def _valid_child_id(agent_id: Any) -> bool:
     return isinstance(agent_id, str) and bool(_CHILD_ID.match(agent_id))
@@ -434,8 +445,16 @@ class Session:
             root_id: str = "", agent: str = "", depth: int = 0,
             kind: str = "main", status: str = "") -> "Session":
         storage_dir.mkdir(parents=True, exist_ok=True)
-        sid = session_id or (datetime.now().strftime("%Y%m%d-%H%M%S")
-                             + "-" + uuid.uuid4().hex[:6])
+        if session_id:
+            sid = session_id
+        else:
+            for _ in range(_SESSION_ID_ATTEMPTS):
+                sid = (datetime.now().strftime("%Y%m%d-%H%M%S")
+                       + "-" + uuid.uuid4().hex[:6])
+                if not _session_id_occupied(storage_dir, sid):
+                    break
+            else:
+                raise SessionConflictError("Could not allocate a unique session id.")
         if "/" in sid or "\\" in sid or sid in {".", ".."}:
             raise ValueError("Invalid session id")
         return cls(id=sid, path=storage_dir / f"{sid}.json", title=title,

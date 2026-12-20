@@ -272,12 +272,20 @@ def cmd_effort(app, value):
             logger.debug("swallowed exception", exc_info=exc)
             rows = []
         if rows:
+            table_rows = []
+            for row in rows:
+                runs = row["runs"]
+                verified = int(row.get("verified_runs") or 0)
+                cost = row.get("mean_cost")
+                tokens = row.get("mean_tokens")
+                table_rows.append((
+                    row["class"], row["effort"], f"{verified}/{runs}",
+                    f"{row['success_rate']:.0%}",
+                    "—" if tokens is None else tokens,
+                    "—" if cost is None else f"${float(cost):.6f}"))
             app._add_table(
-                ["class", "effort", "runs", "success", "tokens", "cost"],
-                [(row["class"], row["effort"], row["runs"],
-                  f"{row['success_rate']:.0%}", row["mean_tokens"],
-                  f"${row['mean_cost']:.6f}") for row in rows],
-                "effort calibration")
+                ["class", "effort", "verified/all", "success", "tokens", "cost"],
+                table_rows, "effort calibration")
         else:
             app._notice("no effort calibration data yet", DIM)
         return

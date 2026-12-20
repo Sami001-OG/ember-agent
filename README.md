@@ -140,6 +140,14 @@ Set `TEXTUAL_ANIMATIONS=none` before starting Ember to keep the welcome flame an
 
 To set a startup preference, use `REASONING_EFFORT=auto`, `adaptive`, or a supported level in `.env`. Leave it blank for the default.
 
+`/effort stats` distinguishes verified runs from total runs. Unknown costs
+are shown as a dash. Adaptive mode can lower a medium choice to low only
+when comparable history for the task class, size bucket, workspace and model
+route shows at least a 10% reduction in cost per success. Low must have
+passed every recorded check in that group. Both levels need at least five
+verified outcomes and comparable positive costs. Ember makes no extra requests to
+collect samples. Set `CALIBRATE_EFFORT=0` to disable learning from history.
+
 On NVIDIA Lightning, Ember maps `low` and `medium` to thinking budgets of 512 and 2,048 tokens, respectively, up to half the request's output allowance. `high` enables thinking without a separate thinking budget. Ultra offers `none`, `medium` and `high`. `auto` sets neither a thinking toggle nor a budget.
 
 When you resume a session, Ember can restore the provider data needed to continue tool use. It saves this data separately under `.sessions/` and matches it to the original model, endpoint, turn and assistant message. Changing API keys invalidates earlier records. Ember never builds continuation data from the visible transcript. Set `PERSIST_CONTINUATIONS=0` for memory-only operation.
@@ -148,6 +156,7 @@ When you resume a session, Ember can restore the provider data needed to continu
 
 - Be specific about the behavior to change, what must stay intact, and the check that proves success. In chat try `Read lines 20–75 of src/parser.py and inspect tests/. Preserve the public API. Run the parser tests.`
 - Guided project tasks support `@src/parser.py:20-75`, `@folder:tests` (a listing) and `@diff`. Separate references from punctuation with whitespace. Inspect content before including private files. In chat, `!git status` runs a local command through the terminal policy.
+- Repeated guided references attach once per prompt. `@app.py:2` and `@app.py:2-2` refer to the same line. Distinct ranges stay separate and later turns read the files again.
 - In guided `ember run` tasks, put project instructions in `AGENTS.md` and acceptance criteria in `SPEC.md`. Include concrete input/output examples. Interactive chat is model-led: reference the files and request checks explicitly.
 - While Ember works, `/steer TEXT` supplies guidance, `/followup TEXT` queues another turn and `/queue` shows pending work. `/busy queue`, `/busy steer` and `/busy interrupt` change what happens when you submit a new prompt. `/btw QUESTION` asks a side question and can use additional inference.
 

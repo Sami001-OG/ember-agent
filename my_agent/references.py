@@ -32,11 +32,36 @@ def expand_references(prompt: str, workdir: Path, max_chars: int = 30000) -> str
     workdir = Path(workdir).resolve()
     attached: list[str] = []
     used = 0
+    seen: set[tuple[object, ...]] = set()
     for match in REFERENCE.finditer(prompt or ""):
         token = match.group(1)
+        range_match = None
+        folder_raw = ""
+        if token == "diff":
+            key: tuple[object, ...] = ("diff",)
+        elif token.startswith("folder:"):
+            folder_raw = token.split(":", 1)[1]
+            key = ("folder", folder_raw)
+        else:
+            raw = token
+            start, end = 1, 10 ** 9
+            range_match = re.match(r"^(.*?):(\d+)(?:-(\d+))?$", token)
+            if range_match:
+                raw = range_match.group(1)
+                start_digits = range_match.group(2)
+                end_digits = range_match.group(3)
+                if len(start_digits) > 20 or (
+                        end_digits is not None and len(end_digits) > 20):
+                    continue
+                start = int(start_digits)
+                end = int(end_digits) if end_digits is not None else start
+            key = ("file", raw, start, end)
+        if key in seen:
+            continue
         if used >= max_chars:
             attached.append("[...attached context truncated]")
             break
+        seen.add(key)
         target_text = ""
         label = token
         if token == "diff":
@@ -44,7 +69,6 @@ def expand_references(prompt: str, workdir: Path, max_chars: int = 30000) -> str
             target_text = truncate(output, 30_000)
             label = "@diff"
         elif token.startswith("folder:"):
-            folder_raw = token.split(":", 1)[1]
             try:
                 folder = safe_path(workdir, folder_raw)
             except ValueError:
@@ -66,13 +90,6 @@ def expand_references(prompt: str, workdir: Path, max_chars: int = 30000) -> str
             target_text = "\n".join(entries) or "(empty folder)"
             label = f"@folder:{folder_raw}"
         else:
-            raw = token
-            start, end = 1, 10 ** 9
-            range_match = re.match(r"^(.*?):(\d+)(?:-(\d+))?$", token)
-            if range_match:
-                raw = range_match.group(1)
-                start = int(range_match.group(2))
-                end = int(range_match.group(3) or start)
             try:
                 path = safe_path(workdir, raw)
             except ValueError:
