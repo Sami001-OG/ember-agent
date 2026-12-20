@@ -119,15 +119,86 @@ def looks_like_implementation(goal: str) -> bool:
     text = str(goal or "").lower()
     return any(word in text for word in (
         "implement", "build", "create", "fix", "repair", "add ", "write ",
-        "complete", "refactor", "make the tests", "read spec"))
+        "complete", "refactor", "make the tests", "read spec")) or tests_are_acceptance(goal)
+
+
+_LEGACY_TESTS_ACCEPTANCE = re.compile(
+    r"\b(?:fix|repair)\b(?:(?![.!?]\s)[^\n]){0,160}?\bso (?:that )?(?:the )?(?:[\w -]{0,35} )?"
+    r"tests? (?:suite )?pass(?:es)?\b|\bmake (?:the )?(?:[\w -]{0,35} )?"
+    r"tests? (?:suite )?pass\b", re.IGNORECASE)
+_TEST_OBJECT = (
+    r"\s+(?:(?:all|the|any|our|your|existing|current|visible|provided|new|"
+    r"unit|integration|regression|project|original)\s+){0,5}tests?\b")
+_KEEP_TESTS_PASSING = re.compile(
+    r"\b(?:keep|keeping|leave|leaving)" + _TEST_OBJECT +
+    r"\s+(?:passing|green)\b", re.IGNORECASE)
+_TESTS_IMMUTABLE = re.compile(
+    r"\b(?:do\s+not|don['\u2019]?t|never)\s+"
+    r"(?:modify|change|edit|alter|rewrite|touch|update|overwrite|patch)\b"
+    + _TEST_OBJECT +
+    r"|\bwithout\s+"
+    r"(?:modifying|changing|editing|altering|rewriting|touching|updating|overwriting|patching)\b"
+    + _TEST_OBJECT +
+    r"|\btests?\b[^.!?\n]{0,40}?\b(?:must|should|shall)\s+"
+    r"not\s+be\s+(?:modified|changed|edited|altered|rewritten|touched|updated|overwritten|patched)\b"
+    r"|\btests?\b[^.!?\n]{0,40}?\b(?:must|should|shall)\s+"
+    r"(?:remain|stay)\s+(?:unchanged|untouched|unmodified|intact)\b"
+    r"|\btests?\b[^.!?\n]{0,40}?\b(?:must|should|shall)\s+"
+    r"be\s+left\s+(?:unchanged|untouched|unmodified)\b"
+    r"|\b(?:leave|leaving|keep|keeping)\b[^.!?\n]{0,30}?\btests?\b"
+    r"[^.!?\n]{0,20}?\b(?:unchanged|untouched|unmodified)\b", re.IGNORECASE)
+_TESTS_RUN_PROHIBITED = re.compile(
+    r"\b(?:do\s+not|don['\u2019]?t|never)\s+(?:run|execute|perform)\b"
+    r"[^.!?\n]{0,60}?\b(?:tests?|test suite|checks?|verification)\b"
+    r"|\bwithout\s+(?:running|executing)\b[^.!?\n]{0,60}?"
+    r"\b(?:tests?|test suite|checks?|verification)\b"
+    r"|\bno\s+(?:tests?|checks?|verification)\b", re.IGNORECASE)
+_KEEP_TESTS_PROHIBITED = re.compile(
+    r"\b(?:do\s+not|don['\u2019]?t|never|not|without)\s+"
+    r"(?:ever\s+)?(?:keep|keeping|leave|leaving)\b[^.!?\n]{0,60}?"
+    r"\btests?\b[^.!?\n]{0,30}?\b(?:pass(?:es|ing)?|green)\b", re.IGNORECASE)
+_AFFIRMATIVE_TEST_EDIT = re.compile(
+    r"\b(?P<verb>modify|modifying|modified|change|changing|changed|"
+    r"edit|editing|edited|alter|altering|altered|rewrite|rewriting|rewritten|"
+    r"update|updating|updated|overwrite|overwriting|overwritten|"
+    r"delete|deleting|deleted|remove|removing|removed|add|adding|added|"
+    r"create|creating|created|extend|extending|extended|"
+    r"expand|expanding|expanded|patch|patching|patched)\b"
+    + _TEST_OBJECT, re.IGNORECASE)
+
+
+def _negated_directive(text: str, index: int) -> bool:
+    prefix = re.split(r"[.!?;]", text[max(0, index - 32):index])[-1]
+    return bool(re.search(
+        r"\b(?:do\s+not|don['\u2019]?t|never|not|without|no)\b[^,;]{0,20}$",
+        prefix, re.IGNORECASE))
+
+
+def _has_affirmative_test_edit(text: str) -> bool:
+    return any(not _negated_directive(text, match.start("verb"))
+               for match in _AFFIRMATIVE_TEST_EDIT.finditer(text))
 
 
 def tests_are_acceptance(goal: str) -> bool:
-    """Recognize explicit test-driven repair, not incidental mentions of tests."""
-    return bool(re.search(
-        r"\b(?:fix|repair)\b(?:(?![.!?]\s)[^\n]){0,160}?\bso (?:that )?(?:the )?(?:[\w -]{0,35} )?"
-        r"tests? (?:suite )?pass(?:es)?\b|\bmake (?:the )?(?:[\w -]{0,35} )?"
-        r"tests? (?:suite )?pass\b", goal, re.IGNORECASE))
+    """Recognize explicit test-driven repair, not incidental mentions of tests.
+
+    In addition to legacy "fix/so tests pass" and "make tests pass" phrasings,
+    accept a goal that explicitly keeps existing visible tests passing as the
+    acceptance contract *and* explicitly forbids modifying the tests.  Conflicting
+    instructions (edit tests, do not run tests, do not keep tests passing) never
+    arm this path; even when armed, the graph still requires the unchanged
+    snapshot to pass before prose can be waived.
+    """
+    text = str(goal or "")
+    if (_has_affirmative_test_edit(text)
+            or _TESTS_RUN_PROHIBITED.search(text)
+            or _KEEP_TESTS_PROHIBITED.search(text)):
+        return False
+    if _LEGACY_TESTS_ACCEPTANCE.search(text):
+        return True
+    return bool(_TESTS_IMMUTABLE.search(text) and any(
+        not _negated_directive(text, match.start())
+        for match in _KEEP_TESTS_PASSING.finditer(text)))
 
 
 def python_test_snapshot(workdir: Path) -> dict[str, str] | None:

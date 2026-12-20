@@ -1187,6 +1187,12 @@ class Agent:
                         and command == detect_verify_command(self.config.workdir, "")
                         and repair_tests == python_test_snapshot(self.config.workdir))
 
+        def repair_prose_verified() -> bool:
+            """Prose may be waived only by a current, passing, unchanged-test check."""
+            return bool(repair_tests and repair_tests_passed
+                        and self.last_verification == "passed"
+                        and repair_tests == python_test_snapshot(self.config.workdir))
+
         def can_verify() -> bool:
             nonlocal verify_allowed
             if verify_allowed is None:
@@ -1214,7 +1220,7 @@ class Agent:
                 if not ledger_evaluated:
                     evaluate_ledger(ledger)
                     ledger_evaluated = True
-                if ledger.missing(allow_unchecked_prose=repair_tests_passed) or ledger.unverified():
+                if ledger.missing(allow_unchecked_prose=repair_prose_verified()) or ledger.unverified():
                     return False
             return True
 
@@ -1262,6 +1268,7 @@ class Agent:
                 self.task_state.update("verification", "passed")
                 self._emit(emit, "status", {"text": "Verification passed"})
                 return "passed"
+            repair_tests_passed = False
             if check.infrastructure:
                 verify_blocked += 1
                 self.last_verification = "blocked"
@@ -1950,6 +1957,10 @@ class Agent:
                     if not ledger_evaluated:
                         evaluate_ledger(ledger)
                         ledger_evaluated = True
+                    # When the explicit unchanged-visible-tests path is armed,
+                    # defer prose in the retry list so verification can run.
+                    # Completion still requires repair_prose_verified(); prose
+                    # is never waived at the final gate.
                     missing = [item.target or item.text[:60] for item in
                                ledger.missing(allow_unchecked_prose=bool(repair_tests))]
                 if missing and completeness_retries < 2:
@@ -2111,6 +2122,7 @@ class Agent:
                             break
                         final_answer_only = finish_after_verify()
                     elif check.infrastructure:
+                        repair_tests_passed = False
                         verify_blocked += 1
                         note = ("VERIFICATION BLOCKED — the checks could not run "
                                 f"(status: {check.status}, exit {check.exit_code}). "
@@ -2132,6 +2144,7 @@ class Agent:
                             self._emit(emit, "error", {"text": final})
                             break
                     else:
+                        repair_tests_passed = False
                         signature = (check.status, check.exit_code,
                                      str(check.output)[:600])
                         if (signature == last_verify_failure
@@ -2514,6 +2527,7 @@ class Agent:
                 if (entry["tool"] is not None
                         and entry["tool"].name == "verify"
                         and not self._is_error(entry["result"] or "")):
+                    repair_tests_passed = False
                     try:
                         report = json.loads(entry["result"] or "{}")
                         status = str(report.get("status") or "")
@@ -2874,6 +2888,7 @@ class Agent:
                         self.last_verification = "passed"
                         self._emit(emit, "status", {"text": "Verification passed"})
                     elif check.infrastructure:
+                        repair_tests_passed = False
                         final = (final.rstrip()
                                  + "\n\n[VERIFICATION BLOCKED — the check could not "
                                    "run; this answer is not verified]\n"
@@ -2886,6 +2901,7 @@ class Agent:
                                    {"text": "Verification blocked (infrastructure)"})
                         self._emit(emit, "error", {"text": final[-1000:]})
                     else:
+                        repair_tests_passed = False
                         hint = check_command_hint(
                             self.config.workdir, command, check.output)
                         final = (final.rstrip()
@@ -2918,12 +2934,13 @@ class Agent:
                 elif any(item.kind == "behaviour" and item.satisfied
                          for item in ledger.requirements):
                     self.last_verification = "passed"
-                missing = ledger.missing(allow_unchecked_prose=repair_tests_passed)
+                repair_prose = repair_prose_verified()
+                missing = ledger.missing(allow_unchecked_prose=repair_prose)
                 self.outcome = "incomplete" if missing else "complete"
                 if missing and not stop_reason:
                     stop_reason = ("unverified_prose" if all(item.kind == "prose" for item in missing)
                                    else "unsatisfied_requirements")
-                if not missing and repair_tests_passed:
+                if not missing and repair_prose:
                     self._emit(emit, "status", {"text":
                         "The unchanged project tests passed; prose criteria were not "
                         "independently verified."})

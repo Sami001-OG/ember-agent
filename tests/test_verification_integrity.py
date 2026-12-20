@@ -21,6 +21,7 @@ from my_agent.graph import Agent, _requests_project_checks
 from my_agent.llm import LLM
 from my_agent.loops import LoopGuard
 from my_agent.policy import Decision
+from my_agent.requirements import python_test_snapshot, tests_are_acceptance
 from my_agent.tools.builtin import terminal
 from my_agent.tools.registry import Tool, ToolContext, register, unregister
 from my_agent.verify import run as run_verify
@@ -337,6 +338,164 @@ class VerificationGatingTests(unittest.TestCase):
         ], verify_command="")
         self.assertNotEqual(agent.run("Fix calc.py so the tests pass."), "Fixed calculate.")
         self.assertEqual(agent.outcome, "incomplete")
+
+    def _write_formatter_spec_and_visible_tests(self) -> None:
+        (self.root / "SPEC.md").write_text(
+            "Formatting must normalize whitespace deterministically, and "
+            "non-positive widths must be rejected.\n", encoding="utf-8")
+        tests = self.root / "tests"
+        tests.mkdir()
+        (tests / "test_formatter.py").write_text(
+            "import unittest\n"
+            "from formatter import format_row\n\n"
+            "class TestFormatter(unittest.TestCase):\n"
+            "    def test_formats_and_rejects_invalid_width(self):\n"
+            "        self.assertEqual(format_row('  alpha   beta  ', 20), 'alpha beta')\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            format_row('alpha', 0)\n",
+            encoding="utf-8")
+
+    _FORMATTER_SOURCE = (
+        "def format_row(text, width):\n"
+        "    if width <= 0:\n"
+        "        raise ValueError('width')\n"
+        "    return ' '.join(str(text).split())[:width]\n")
+
+    @staticmethod
+    def _formatter_goal() -> str:
+        return (
+            "Build row formatting is inconsistent and accepts invalid widths. "
+            "Make the package\u2019s public behavior match its specification "
+            "while keeping the visible tests passing. Do not modify the tests.")
+
+    def test_keep_visible_tests_directives_arm_acceptance_only_when_consistent(self) -> None:
+        self.assertTrue(tests_are_acceptance(self._formatter_goal()))
+        self.assertTrue(tests_are_acceptance(
+            "Implement formatting while keeping existing visible tests passing; "
+            "do not modify tests/."))
+        self.assertTrue(tests_are_acceptance(
+            "Keep all tests green and leave tests untouched."))
+        self.assertTrue(tests_are_acceptance(
+            "Fix the parser: change logic so the tests pass."))
+        for goal in (
+            "Implement formatting while keeping the visible tests passing.",
+            "Do not modify the tests.",
+            "Keep visible tests passing but update the tests to add cases.",
+            "Make the tests pass by editing the tests.",
+            "Do not run tests or project checks.",
+            "Keep visible tests passing and do not modify tests. Do not run tests.",
+            "Keep visible tests passing; do not keep tests passing. "
+            "Do not modify tests.",
+            "Keep tests from passing and do not modify tests.",
+            "Keep tests passing. Do not add tests.",
+            "Keep logging enabled until tests pass. Do not modify tests.",
+            "Keep tests running until results pass. Do not modify tests.",
+            "Keep tests passing. Do not modify code before tests.",
+        ):
+            with self.subTest(goal=goal):
+                self.assertFalse(tests_are_acceptance(goal))
+
+    def test_keep_visible_tests_passing_completes_prose_spec_with_honest_status(self) -> None:
+        self._write_formatter_spec_and_visible_tests()
+        events: list[tuple[str, dict]] = []
+        agent, scripted = self.agent_with([
+            response(calls=[
+                call("write_file", path="formatter.py",
+                     content=self._FORMATTER_SOURCE),
+                call("verify", final=True, summary="Applied formatter fix."),
+            ]),
+        ], verify_command="")
+        final = agent.run(self._formatter_goal(),
+                          emit=lambda kind, data: events.append((kind, data)))
+        self.assertEqual(final, "Applied formatter fix.")
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(agent.last_verification, "passed")
+        self.assertEqual(len(scripted.calls), 1)
+        prose = [item for item in agent.ledger.requirements if item.kind == "prose"]
+        self.assertTrue(prose)
+        self.assertTrue(all(item.evidence ==
+                            "prose requirement cannot be verified automatically"
+                            for item in prose))
+        self.assertEqual([item.kind for item in agent.ledger.missing()],
+                         ["prose"] * len(prose))
+        self.assertTrue(any(
+            kind == "status"
+            and "prose criteria were not independently verified" in data.get("text", "")
+            for kind, data in events))
+
+    def test_keep_visible_tests_passing_verify_without_final_then_answer_makes_no_retries(self) -> None:
+        self._write_formatter_spec_and_visible_tests()
+        before = python_test_snapshot(self.root)
+        agent, scripted = self.agent_with([
+            response(calls=[
+                call("write_file", path="formatter.py",
+                     content=self._FORMATTER_SOURCE),
+                call("verify", final=False),
+            ]),
+            response("Applied formatter fix."),
+        ], verify_command="")
+        final = agent.run(self._formatter_goal())
+        self.assertEqual(final, "Applied formatter fix.")
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(agent.last_verification, "passed")
+        self.assertEqual(len(scripted.calls), 2)
+        self.assertFalse(any(
+            "ACCEPTANCE CHECK" in str(message.get("content", ""))
+            for messages in scripted.calls for message in messages))
+        self.assertEqual(python_test_snapshot(self.root), before)
+
+    def test_keep_visible_tests_passing_rejects_modified_tests(self) -> None:
+        self._write_formatter_spec_and_visible_tests()
+        agent, _ = self.agent_with([
+            response(calls=[
+                call("write_file", path="formatter.py",
+                     content=self._FORMATTER_SOURCE),
+                call("write_file", path="tests/test_formatter.py",
+                     content="import unittest\n\n"
+                             "class TestFormatter(unittest.TestCase):\n"
+                             "    def test_ok(self):\n"
+                             "        self.assertTrue(True)\n"),
+                call("verify", final=True, summary="Tampered tests."),
+            ]),
+            response("Checks ran."),
+        ], verify_command="")
+        final = agent.run(self._formatter_goal())
+        self.assertNotEqual(final, "Tampered tests.")
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertTrue(agent.ledger.missing())
+
+    def test_keep_visible_tests_passing_rejects_red_unchanged_tests(self) -> None:
+        self._write_formatter_spec_and_visible_tests()
+        agent, _ = self.agent_with([
+            response(calls=[
+                call("write_file", path="formatter.py",
+                     content="def format_row(text, width):\n"
+                             "    return ' '.join(str(text).split())\n"),
+                call("verify", final=True, summary="Premature."),
+            ]),
+            response("Still done."),
+        ], verify_command="", max_repair_attempts=1)
+        final = agent.run(self._formatter_goal())
+        self.assertEqual(agent.outcome, "verification_failed")
+        self.assertEqual(agent.last_verification, "failed")
+        self.assertIn("VERIFICATION FAILED", final)
+        self.assertTrue(agent.ledger.missing())
+
+    def test_keep_visible_tests_passing_rejects_missing_tests(self) -> None:
+        (self.root / "SPEC.md").write_text(
+            "Formatting must normalize whitespace and reject invalid widths.\n",
+            encoding="utf-8")
+        agent, _ = self.agent_with([
+            response(calls=[call("write_file", path="formatter.py",
+                                 content=self._FORMATTER_SOURCE)]),
+            response("Done."),
+            response("Done again."),
+            response("Done a third time."),
+        ], verify_command="")
+        final = agent.run(self._formatter_goal())
+        self.assertEqual(agent.outcome, "incomplete")
+        self.assertIn("Incomplete deliverable", final)
+        self.assertTrue(agent.ledger.missing())
 
     def test_cache_final_summary_cannot_execute_provider_returned_tools(self) -> None:
         agent = Agent(self.config(final_tool_cache="always"))

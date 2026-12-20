@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from my_agent.requirements import evaluate, parse_requirements
+from my_agent.requirements import Ledger, Requirement, evaluate, parse_requirements
 
 
 class RequirementParsingTests(unittest.TestCase):
@@ -221,6 +221,33 @@ class RequirementParsingTests(unittest.TestCase):
                             for item in ledger.requirements))
         evaluate(self.root, ledger)
         self.assertEqual(ledger.missing(), [])
+
+    def test_keep_visible_tests_goal_preserves_prose_evidence_and_objectives(
+            self) -> None:
+        goal = (
+            "Build row formatting is inconsistent and accepts invalid widths. "
+            "Make the package\u2019s public behavior match its specification "
+            "while keeping the visible tests passing. Do not modify the tests.")
+        (self.root / "SPEC.md").write_text(
+            "Formatting must normalize whitespace.\n", encoding="utf-8")
+        ledger = parse_requirements(self.root, goal)
+        self.assertTrue(ledger.requirements)
+        self.assertTrue(all(item.kind == "prose" for item in ledger.requirements))
+        evaluate(self.root, ledger)
+        self.assertTrue(ledger.missing())
+        self.assertTrue(all(not item.satisfied and item.evidence ==
+                            "prose requirement cannot be verified automatically"
+                            for item in ledger.requirements))
+        mixed = Ledger([
+            Requirement("prose:0", "Behavior must be right.", "prose"),
+            Requirement("fn:required", "Implement required().", "function",
+                        target="required"),
+        ])
+        evaluate(self.root, mixed)
+        self.assertEqual([item.id for item in
+                          mixed.missing(allow_unchecked_prose=True)],
+                         ["fn:required"])
+        self.assertEqual(len(mixed.missing()), 2)
 
     def test_filtered_parenthetical_only_spec_stays_a_prose_contract(
             self) -> None:
