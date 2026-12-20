@@ -336,6 +336,72 @@ class EffortCatalogTests(unittest.TestCase):
         self.assertIsNone(
             levels_for(self.config, "openrouter", "deepseek-v4.1-flash-free"))
 
+    def test_tokenrouter_1214_free_verified_levels(self) -> None:
+        qualified = "deepseek/deepseek-v4.1-flash-1214-free"
+        bare = "deepseek-v4.1-flash-1214-free"
+        expected = {"none", "low", "high", "max"}
+        # Without any catalog, both qualified and bare route names resolve to
+        # the exact accepted levels.
+        self.assertEqual(levels_for(self.config, "tokenrouter", qualified),
+                         expected)
+        self.assertEqual(levels_for(self.config, "tokenrouter", bare),
+                         expected)
+        # The verified table is route-gated, like the NIM/DeepSeek tables.
+        self.assertIsNone(levels_for(self.config, "openrouter", qualified))
+        self.assertIsNone(levels_for(self.config, "openrouter", bare))
+        # The 1017 free route keeps its "none" strip independently.
+        self.assertEqual(
+            levels_for(self.config, "tokenrouter",
+                       "deepseek/deepseek-v4.1-flash-1017-free"),
+            {"low", "high", "max"})
+
+        levels = levels_for(self.config, "tokenrouter", qualified)
+        self.assertEqual(effort_support("tokenrouter", qualified, levels),
+                         expected)
+        # A medium request clamps to the nearest accepted level above it,
+        # never down to low.
+        self.assertEqual(sanitize_effort("medium", "tokenrouter", qualified,
+                                         levels), "high")
+        self.assertEqual(sanitize_effort("minimal", "tokenrouter", qualified,
+                                         levels), "low")
+        self.assertEqual(sanitize_effort("none", "tokenrouter", qualified,
+                                         levels), "none")
+
+        cfg = self.config
+        cfg.model = f"tokenrouter/{qualified}"
+        cfg.api_key = "test-key"
+        cfg.reasoning_effort_auto = False
+        for requested, sent in (("medium", "high"), ("low", "low"),
+                                ("none", "none")):
+            cfg.reasoning_effort = requested
+            llm = LLM(cfg)
+            try:
+                payload = llm._payload([], [], False)
+                self.assertEqual(payload["reasoning_effort"], sent, requested)
+            finally:
+                llm.close()
+
+        # A global listing cannot replace the verified route levels, while a
+        # provider-scoped exact listing still outranks them -- but is
+        # restricted to levels the live route accepts.
+        self._write({qualified: ["low", "medium", "high"]})
+        self.assertEqual(levels_for(self.config, "tokenrouter", qualified),
+                         expected)
+        self._write_full({
+            "providers": {"tokenrouter": {
+                qualified: ["none", "low", "medium", "high", "max"],
+                bare: ["low", "medium", "high"]}},
+            "models": {qualified: ["none", "low", "high", "max"]}})
+        self.assertEqual(levels_for(self.config, "tokenrouter", qualified),
+                         expected)
+        self.assertEqual(levels_for(self.config, "tokenrouter", bare),
+                         {"low", "high"})
+        self._write_full({
+            "providers": {"tokenrouter": {qualified: ["medium"]}},
+            "models": {}})
+        self.assertEqual(levels_for(self.config, "tokenrouter", qualified),
+                         set())
+
     def test_exact_levels_outrank_family_and_global_matches(self) -> None:
         # A global exact entry beats a provider-scoped family entry.
         self._write_full({

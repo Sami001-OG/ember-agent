@@ -524,6 +524,26 @@ class EffortRoutingTests(unittest.TestCase):
         auto = self.config(model="openai/gpt-4o-mini")
         self.assertEqual(Agent.choose_effort(MEDIUM_GOAL, auto), "")
 
+    def test_adaptive_effort_only_chooses_accepted_tokenrouter_1214_levels(self) -> None:
+        cfg = self.config(
+            model="tokenrouter/deepseek/deepseek-v4.1-flash-1214-free",
+            reasoning_effort="adaptive", calibrate_effort=False)
+        accepted = {"none", "low", "high", "max"}
+        with mock.patch("my_agent.efforts.httpx.get",
+                        side_effect=AssertionError("must stay offline")):
+            # Medium requirement clamps up to high, not down to low.
+            self.assertEqual(Agent.choose_effort(MEDIUM_GOAL, cfg), "high")
+            self.assertEqual(
+                Agent.choose_effort("Explain recursion in one paragraph.",
+                                    cfg),
+                "low")
+            self.assertEqual(Agent.choose_effort("What is Python?", cfg),
+                             "none")
+            self.assertEqual(Agent.choose_effort(HIGH_GOAL, cfg), "high")
+            for goal in (MEDIUM_GOAL, "Explain recursion in one paragraph.",
+                         "What is Python?", HIGH_GOAL):
+                self.assertIn(Agent.choose_effort(goal, cfg), accepted)
+
 
 if __name__ == "__main__":
     unittest.main()

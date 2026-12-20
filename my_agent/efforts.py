@@ -19,7 +19,8 @@ bare-id fuzzy matches, and verified offline levels for an exact route
 outrank global cross-provider listings. Explicit unsupported entries are
 stored separately from positive levels so they block those fallbacks
 without appearing in ``parse_catalog`` (which stays a positive-levels-only
-map). The verified TokenRouter free route never exposes ``none``.
+map). The verified TokenRouter 1017 free route never exposes ``none``; the verified
+TokenRouter 1214 free route accepts exactly ``none``/``low``/``high``/``max``.
 """
 
 from __future__ import annotations
@@ -56,6 +57,12 @@ _LEVEL_SET = set(_LEVELS)
 # (the llm layer owns that custom encoding). Gateways serving models with
 # the same bare ids must use catalog entries instead.
 _DEEPSEEK_DIRECT = frozenset(("none", "low", "high", "max"))
+# TokenRouter's DeepSeek V4.1 Flash 1214 free route accepts exactly
+# none/low/high/max (live 400 evidence); unlike the 1017 build it does accept
+# "none". Any catalog result for that route is intersected with these levels so
+# a provider-scoped listing can never re-introduce a rejected level.
+_TOKENROUTER_1214_MODEL = "deepseek/deepseek-v4.1-flash-1214-free"
+_TOKENROUTER_1214 = frozenset(("none", "low", "high", "max"))
 _VERIFIED_LEVELS: dict[str, dict[str, frozenset[str]]] = {
     "nvidia": {
         "nvidia/nemotron-3.5-lightning-30b-a3b": frozenset(
@@ -76,9 +83,13 @@ _VERIFIED_LEVELS: dict[str, dict[str, frozenset[str]]] = {
     "opencode": {
         "deepseek-v4.1-flash-free": frozenset(("low", "high", "max")),
     },
+    "tokenrouter": {
+        _TOKENROUTER_1214_MODEL: _TOKENROUTER_1214,
+        _TOKENROUTER_1214_MODEL.rsplit("/", 1)[-1]: _TOKENROUTER_1214,
+    },
 }
 
-# The verified TokenRouter free route rejects "none" even when a catalog
+# The verified TokenRouter free 1017 route rejects "none" even when a catalog
 # advertises it (see llm.TOKENROUTER_CACHE_TESTED_MODEL; kept as a literal
 # here to avoid a circular import). Its levels never include "none".
 _TOKENROUTER_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1017-free"
@@ -552,9 +563,12 @@ def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
     transient read error or a file that changed during the read are returned
     but not stored.
 
-    The verified TokenRouter free route rejects ``none`` even when a
-    catalog advertises it, so that level is stripped for that exact
-    route regardless of which tier produced it.
+    The verified TokenRouter 1017 free route rejects ``none`` even when a
+    catalog advertises it, so that level is stripped for that exact route
+    regardless of which tier produced it. The verified TokenRouter 1214 free
+    route accepts exactly ``none``/``low``/``high``/``max``, so any non-None
+    result for that route (including provider-scoped exact catalog listings)
+    is intersected with those levels; explicit unsupported stays ``set()``.
     """
     path = cache_path(config)
     before = _stat_identity(path)
@@ -582,15 +596,22 @@ def levels_for(config: Any, provider: str, model_name: str) -> set[str] | None:
     result = _levels_for_data(data, provider, model_name)
     if str(provider or "").strip().lower() == "tokenrouter":
         name = str(model_name or "").strip().lower()
+        bare = name.rsplit("/", 1)[-1]
         if name == _TOKENROUTER_FREE_MODEL or \
-                name.rsplit("/", 1)[-1] == _TOKENROUTER_FREE_MODEL.rsplit(
-                    "/", 1)[-1]:
+                bare == _TOKENROUTER_FREE_MODEL.rsplit("/", 1)[-1]:
             # Fresh sessions may have no catalog yet. Do not fall through
             # to provider-wide levels that this particular route rejects.
             if result is None:
                 result = {"low", "high", "max"}
             else:
                 result.discard("none")
+        elif name == _TOKENROUTER_1214_MODEL or \
+                bare == _TOKENROUTER_1214_MODEL.rsplit("/", 1)[-1]:
+            # A provider-scoped exact catalog listing outranks the verified
+            # table, but cannot add levels this route rejects. An explicit
+            # unsupported set() stays empty.
+            if result is not None:
+                result &= _TOKENROUTER_1214
     if key is not None and stable:
         with _reuse_lock:
             _reuse[key] = None if result is None else frozenset(result)
