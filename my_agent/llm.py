@@ -266,8 +266,12 @@ class StreamInterrupted(ProviderError):
         "DecodingError": "decoding_error",
     }
 
-    def __init__(self, detail: str, usage: dict[str, Any], status: int = 502):
-        super().__init__(status, f"LLM stream interrupted: {detail}")
+    def __init__(self, detail: str, usage: dict[str, Any], status: int = 502,
+                 *, provider_detail: str = "", retry_after: float = 0.0):
+        message = f"LLM stream interrupted: {detail}"
+        if provider_detail:
+            message += f": {provider_detail}"
+        super().__init__(status, message, retry_after)
         self.reason_code = self._REASONS.get(detail, "other")
         self.usage = LLM._flatten_usage(usage)
 
@@ -369,9 +373,333 @@ def _error_detail(response: httpx.Response) -> str:
         request = response.request
     except RuntimeError:  # Response constructed without a request.
         request = None
+    return _redact_error_text(detail, request)
+
+
+# --------------------------------------------------------------------- #
+# Provider error envelopes returned inside HTTP 200 responses
+# --------------------------------------------------------------------- #
+
+_GENERIC_ERROR_TYPES = {"error", "failed", "response_failed"}
+_ERROR_TOKEN_GROUPS = (
+    (402, "insufficient_quota", (
+        "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
+        "billing_not_active")),
+    (401, "authentication_error", (
+        "authentication_error", "authentication_failed", "auth_error",
+        "unauthorized", "unauthenticated", "invalid_api_key",
+        "missing_api_key", "invalid_credentials", "account_deactivated")),
+    (403, "permission_error", (
+        "permission_error", "permission_denied", "forbidden", "access_denied")),
+    (422, "invalid_request", ("unprocessable_entity",)),
+    (413, "invalid_request", ("request_too_large",)),
+    (400, "invalid_request", (
+        "invalid_request_error", "invalid_request", "invalid_parameter",
+        "invalid_parameter_error", "invalid_parameter_value",
+        "invalid_argument", "invalid_value", "missing_required_parameter",
+        "missing_parameter", "bad_request", "validation_error",
+        "string_above_max_length")),
+    (400, "context_overflow", (
+        "context_length_exceeded", "maximum_context_length_exceeded",
+        "model_context_window_exceeded")),
+    (429, "rate_limit", (
+        "rate_limit_error", "rate_limit_exceeded", "rate_limit", "rate_limited",
+        "too_many_requests")),
+    (503, "overloaded", (
+        "overloaded_error", "overloaded", "api_overloaded",
+        "service_unavailable")),
+    (500, "server_error", (
+        "server_error", "internal_server_error", "internal_error", "api_error")),
+    (408, "timeout", ("request_timeout", "timeout_error")),
+    (504, "timeout", ("gateway_timeout",)),
+)
+_ERROR_TOKEN_CATEGORIES = {
+    token: (status, category)
+    for status, category, tokens in _ERROR_TOKEN_GROUPS
+    for token in tokens
+}
+_MESSAGE_OVERFLOW_TOKENS = (
+    "context length", "context window", "too many tokens", "maximum context",
+    "prompt is too long", "request too large", "context_length_exceeded",
+)
+
+
+def _error_token(value: Any) -> str:
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if not isinstance(value, str):
+        return ""
+    return (value.strip().lower().replace("-", "_")
+            .replace(" ", "_").replace(".", "_"))
+
+
+def _numeric_http_status(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 400 <= value <= 599 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) == 3 and text.isascii() and text.isdigit():
+            number = int(text)
+            if 400 <= number <= 599:
+                return number
+    return None
+
+
+def _classify_error_token(value: Any) -> tuple[int, str] | None:
+    token = _error_token(value)
+    if not token:
+        return None
+    if token in _ERROR_TOKEN_CATEGORIES:
+        return _ERROR_TOKEN_CATEGORIES[token]
+    if "insufficient_quota" in token or "billing" in token:
+        return 402, "insufficient_quota"
+    # Only exact auth codes above can trigger a configured credential refresh.
+    if ("context_length" in token or "maximum_context" in token
+            or "context_window" in token):
+        return 400, "context_overflow"
+    if ("invalid_request" in token or "invalid_parameter" in token
+            or "invalid_argument" in token or "invalid_value" in token
+            or "bad_request" in token or "validation_error" in token):
+        return 400, "invalid_request"
+    if "rate_limit" in token or "too_many_requests" in token:
+        return 429, "rate_limit"
+    if "overload" in token or "service_unavailable" in token:
+        return 503, "overloaded"
+    if ("internal_server" in token or token in {
+            "server_error", "internal_error", "api_error"}):
+        return 500, "server_error"
+    if "timeout" in token:
+        return 408, "timeout"
+    return None
+
+
+def _classify_error_message(message: Any) -> tuple[int, str] | None:
+    text = str(message or "").lower()
+    if not text:
+        return None
+    if any(token in text for token in (
+            "insufficient_quota", "insufficient quota",
+            "exceeded your current quota", "billing")):
+        return 402, "insufficient_quota"
+    if any(token in text for token in _MESSAGE_OVERFLOW_TOKENS):
+        return 400, "context_overflow"
+    if any(token in text for token in (
+            "rate limit", "rate_limit", "too many requests")):
+        return 429, "rate_limit"
+    if any(token in text for token in (
+            "overloaded", "over capacity", "service unavailable")):
+        return 503, "overloaded"
+    if any(token in text for token in (
+            "invalid request", "invalid_request", "invalid parameter",
+            "invalid_parameter", "bad request", "validation error",
+            "missing required parameter")):
+        return 400, "invalid_request"
+    return None
+
+
+def _category_for_status(status: int) -> str:
+    return {
+        401: "authentication_error", 402: "insufficient_quota",
+        403: "permission_error", 408: "timeout", 429: "rate_limit",
+        503: "overloaded", 504: "timeout",
+    }.get(status, "invalid_request" if status < 500 else "server_error")
+
+
+_ERROR_USAGE_FIELDS = frozenset("""
+    prompt_tokens completion_tokens input_tokens output_tokens total_tokens
+    cached_tokens reasoning_tokens cache_write_tokens cache_read_input_tokens
+    cache_creation_input_tokens prompt_cache_hit_tokens prompt_cache_miss_tokens
+    cachedContentTokenCount cached_content_token_count promptTokenCount
+    prompt_token_count candidatesTokenCount thoughtsTokenCount
+    candidates_token_count thoughts_token_count cost provider_cost_usd
+""".split())
+
+
+def _merge_numeric_usage(target: dict[str, Any], raw: Any) -> None:
+    """Keep only bounded numeric token accounting from an error envelope."""
+    if not isinstance(raw, dict):
+        return
+    for key in _ERROR_USAGE_FIELDS:
+        value = raw.get(key)
+        if type(value) in (int, float) and 0 <= value <= 2**63 - 1:
+            target[key] = value
+    for key in ("prompt_tokens_details", "input_tokens_details",
+                "completion_tokens_details", "output_tokens_details"):
+        details = raw.get(key)
+        if isinstance(details, dict):
+            for name in ("cached_tokens", "cache_write_tokens", "reasoning_tokens"):
+                value = details.get(name)
+                if type(value) is int and 0 <= value <= 2**63 - 1:
+                    if not isinstance(target.get(key), dict):
+                        target[key] = {}
+                    target[key][name] = value
+
+
+def _collect_error_usage(data: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+
+    def visit(mapping: Any, depth: int = 0) -> None:
+        if not isinstance(mapping, dict) or depth > 3:
+            return
+        for key in ("usage", "usageMetadata", "usage_metadata"):
+            if isinstance(mapping.get(key), dict):
+                _merge_numeric_usage(result, mapping[key])
+        for key in ("response", "error"):
+            if isinstance(mapping.get(key), dict):
+                visit(mapping[key], depth + 1)
+
+    visit(data)
+    return result
+
+
+def _positive_float(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
+
+
+def _error_envelope(data: Any) -> dict[str, Any] | None:
+    """Normalize a provider error envelope, including nested error objects.
+
+    Only type/code/message fields, numeric status/retry hints and numeric
+    usage are extracted; arbitrary payload fields are never retained.
+    """
+    if not isinstance(data, dict):
+        return None
+    response = data.get("response")
+    if not isinstance(response, dict):
+        response = None
+    event_type = _error_token(data.get("type"))
+    status_text = _error_token(data.get("status"))
+    response_status = _error_token(response.get("status")) if response else ""
+    response_failed = response is not None and (
+        response_status in {"failed", "cancelled", "canceled"}
+        or response.get("error") is not None)
+    is_error = (
+        data.get("error") is not None
+        or event_type == "error"
+        or event_type in {"response_failed", "response_cancelled",
+                          "response_canceled"}
+        or status_text in {"failed", "cancelled", "canceled"}
+        or response_failed
+    )
+    if not is_error:
+        return None
+
+    sources: list[dict[str, Any]] = []
+
+    def add_source(raw: Any, depth: int = 0) -> None:
+        if raw is None or depth > 4:
+            return
+        if isinstance(raw, dict):
+            sources.append(raw)
+            if raw.get("error") is not None:
+                add_source(raw.get("error"), depth + 1)
+        elif isinstance(raw, str):
+            sources.append({"message": raw})
+        elif isinstance(raw, int) and not isinstance(raw, bool):
+            sources.append({"code": raw})
+
+    add_source(data.get("error"))
+    if response is not None:
+        if response.get("error") is not None:
+            add_source(response.get("error"))
+        sources.append(response)
+    sources.append(data)
+
+    def pick(key: str, *, skip_generic_type: bool = False) -> Any:
+        fallback = None
+        for source in sources:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value.strip()
+                if skip_generic_type and _error_token(text) in _GENERIC_ERROR_TYPES:
+                    if fallback is None:
+                        fallback = text
+                    continue
+                return text
+            if (key != "message" and isinstance(value, int)
+                    and not isinstance(value, bool)):
+                return value
+        return fallback
+
+    type_value = pick("type", skip_generic_type=True)
+    code_value = pick("code")
+    message_value = pick("message") or ""
+
+    status_hint = None
+    for source in sources:
+        for key in ("status", "status_code", "http_status", "http_status_code"):
+            candidate = _numeric_http_status(source.get(key))
+            if candidate is not None:
+                status_hint = candidate
+                break
+        if status_hint is not None:
+            break
+    retry_after = 0.0
+    for source in sources:
+        if source.get("retry_after_ms") is not None:
+            retry_after = max(
+                retry_after, _positive_float(source.get("retry_after_ms")) / 1000)
+        if source.get("retry_after") is not None:
+            retry_after = max(
+                retry_after, _positive_float(source.get("retry_after")))
+
+    code_info = _classify_error_token(code_value)
+    type_info = _classify_error_token(type_value)
+    message_info = _classify_error_message(message_value)
+    numeric = (status_hint
+               or _numeric_http_status(code_value)
+               or _numeric_http_status(type_value))
+    billing = next(
+        (info for info in (code_info, type_info, message_info)
+         if info and info[1] == "insufficient_quota"),
+        None,
+    )
+    if billing is not None:
+        status, category = billing
+    elif numeric is not None:
+        status = numeric
+        category = next(
+            (info[1] for info in (code_info, type_info, message_info)
+             if info and info[0] == status),
+            _category_for_status(status),
+        )
+    else:
+        chosen = next(
+            (info for info in (code_info, type_info, message_info) if info),
+            (502, "unknown_error"),
+        )
+        status, category = chosen
+    if (any(token in str(message_value).lower()
+            for token in _MESSAGE_OVERFLOW_TOKENS)
+            and category in {"invalid_request", "unknown_error", "server_error"}):
+        status, category = 400, "context_overflow"
+    return {
+        "status": status,
+        "category": category,
+        "retry_after": retry_after,
+        "usage": _collect_error_usage(data),
+    }
+
+
+def _redact_error_text(detail: str, request: httpx.Request | None) -> str:
+    detail = str(detail)
     if request is not None:
+        try:
+            headers = request.headers
+        except Exception:  # noqa: BLE001
+            headers = {}
         for name in ("authorization", "proxy-authorization", "x-api-key"):
-            secret = request.headers.get(name)
+            secret = headers.get(name)
             if secret:
                 detail = detail.replace(secret, "***REDACTED***")
                 if name in {"authorization", "proxy-authorization"}:
@@ -381,6 +709,42 @@ def _error_detail(response: httpx.Response) -> str:
     from .safety import scrub
 
     return json.dumps(scrub(detail)[:1000])[:1200]
+
+
+def _envelope_detail(info: dict[str, Any]) -> str:
+    status = int(info.get("status") or 502)
+    category = str(info.get("category") or "unknown_error")
+    allowed = {
+        "authentication_error", "permission_error", "insufficient_quota",
+        "invalid_request", "context_overflow", "rate_limit", "overloaded",
+        "server_error", "timeout", "unknown_error",
+    }
+    if category not in allowed:
+        category = "unknown_error"
+    parts = [f"HTTP {status}", category]
+    if category == "context_overflow":
+        parts.append("maximum context length exceeded")
+    parts.append("provider detail REDACTED")
+    return json.dumps("; ".join(parts))[:1200]
+
+
+def _response_retry_after(response: httpx.Response) -> float:
+    return max(_retry_after(response.headers.get("retry-after", "")),
+               _retry_after_ms(response.headers.get("retry-after-ms", "")))
+
+
+def _error_event_exception(
+    info: dict[str, Any], usage: dict[str, Any],
+    retry_after: float = 0.0,
+) -> StreamInterrupted:
+    delay = max(float(retry_after or 0.0),
+                float(info.get("retry_after") or 0.0))
+    return StreamInterrupted(
+        "provider sent an error event", usage,
+        int(info.get("status") or 502),
+        provider_detail=_envelope_detail(info),
+        retry_after=delay,
+    )
 
 
 def _retry_delay(config: Any, attempt: int, retry_after: float = 0.0) -> float:
@@ -456,7 +820,9 @@ class _StreamProgress:
 
 
 def _stream_events(lines: Iterator[str], usage: dict[str, Any],
-                   check: Callable[[], None]) -> Iterator[dict[str, Any] | None]:
+                   check: Callable[[], None], *,
+                   retry_after: float = 0.0,
+                   ) -> Iterator[dict[str, Any] | None]:
     """Decode SSE data, allowing multi-line JSON and one-line gateway frames."""
     pending: list[str] = []
     pending_chars = 0
@@ -489,20 +855,11 @@ def _stream_events(lines: Iterator[str], usage: dict[str, Any],
             pending_chars = 0
             if not isinstance(chunk, dict):
                 raise StreamInterrupted("unexpected event shape", usage)
-            if chunk.get("error") is not None or chunk.get("type") == "error":
-                error = chunk.get("error")
-                code = (error.get("code") or error.get("type")
-                        if isinstance(error, dict) else None)
-                status = {
-                    "rate_limit_exceeded": 429, "rate_limit_error": 429,
-                    "authentication_error": 401, "invalid_api_key": 401,
-                    "permission_error": 403, "invalid_request_error": 400,
-                    "overloaded_error": 503,
-                }.get(str(code), 502)
-                if str(code) in {"400", "401", "403", "408", "409", "425", "429",
-                                 "500", "502", "503", "504", "529"}:
-                    status = int(code)
-                raise StreamInterrupted("provider sent an error event", usage, status)
+            info = _error_envelope(chunk)
+            if info is not None:
+                _merge_numeric_usage(usage, info.get("usage") or {})
+                raise _error_event_exception(
+                    info, usage, retry_after=retry_after)
             yield chunk
     except (StreamCancelled, RequestDeadlineExceeded) as exc:
         exc.usage = LLM._flatten_usage(usage)
@@ -1354,13 +1711,19 @@ class LLM:
                     self._raise_for_status(response)
                     activity = on_delta.report if isinstance(on_delta, StreamOutput) else None
                     return self._parse_sse(response.iter_lines(), publish, check, activity,
-                                           reasoning)
+                                           reasoning,
+                                           retry_after=_response_retry_after(response))
             response = self._model_json(
                 url, self._headers(),
                 self._payload(messages, tools, False, tool_choice=tool_choice))
             self._raise_for_status(response)
             try:
                 data = response.json()
+                info = _error_envelope(data)
+                if info is not None:
+                    raise _error_event_exception(
+                        info, info.get("usage") or {},
+                        retry_after=_response_retry_after(response))
                 choices = data.get("choices")
                 if (not isinstance(choices, list) or not choices
                         or not isinstance(choices[0], dict)):
@@ -1629,6 +1992,7 @@ class LLM:
         check: Callable[[], None] = lambda: None,
         reasoning_callback: Callable[[str], None] | None = None,
         activity: Callable[[str], None] | None = None,
+        *, retry_after: float = 0.0,
     ) -> ChatResponse:
         raw_usage: dict[str, Any] = {}
         streamed_text = ""
@@ -1678,7 +2042,8 @@ class LLM:
             if isinstance(arguments, str) and (final or arguments):
                 entry["arguments"] = arguments
 
-        for event in _stream_events(lines, raw_usage, check):
+        for event in _stream_events(lines, raw_usage, check,
+                                    retry_after=retry_after):
             if event is None:
                 break
             event_type = event.get("type")
@@ -1693,9 +2058,17 @@ class LLM:
                     and response_obj is not None:
                 completed_raw = response_obj
                 break
-            if event_type == "response.failed" and response_obj is not None:
-                parsed_failed = responses_adapter.parse_response(response_obj)
-                raise ProviderError(502, parsed_failed["error"] or "error")
+            if event_type in {"response.failed", "response.cancelled",
+                              "response.canceled"}:
+                info = _error_envelope(event)
+                if info is None:
+                    info = {
+                        "type": event_type, "code": None, "message": "",
+                        "status": 502, "retry_after": 0.0, "usage": {},
+                    }
+                _merge_numeric_usage(raw_usage, info.get("usage") or {})
+                raise _error_event_exception(
+                    info, raw_usage, retry_after=retry_after)
             if event_type == "response.output_text.delta":
                 piece = event.get("delta")
                 if not isinstance(piece, str):
@@ -1743,9 +2116,23 @@ class LLM:
                     update_call(find_call(event, item), item, final=True)
                     progress.update("Receiving tool call")
         if completed_raw is not None:
+            failed_info = _error_envelope(completed_raw)
+            if failed_info is not None:
+                _merge_numeric_usage(raw_usage, failed_info.get("usage") or {})
+                raise _error_event_exception(
+                    failed_info, raw_usage,
+                    retry_after=retry_after)
             parsed = responses_adapter.parse_response(completed_raw)
             if parsed["error"] is not None:
-                raise ProviderError(502, parsed["error"])
+                classified = _classify_error_token(parsed["error"])
+                info = {
+                    "status": classified[0] if classified else 502,
+                    "category": classified[1] if classified else "unknown_error",
+                    "retry_after": 0.0, "usage": _collect_error_usage(completed_raw),
+                }
+                _merge_numeric_usage(raw_usage, info.get("usage") or {})
+                raise _error_event_exception(
+                    info, raw_usage, retry_after=retry_after)
             usage = parsed["usage"]
             calls = [
                 ToolCall(id=item["id"], name=item["name"],
@@ -1815,7 +2202,8 @@ class LLM:
                     activity = on_delta.report \
                         if isinstance(on_delta, StreamOutput) else None
                     return self._parse_responses_sse(
-                        response.iter_lines(), publish, check, reasoning, activity)
+                        response.iter_lines(), publish, check, reasoning, activity,
+                        retry_after=_response_retry_after(response))
             response = self._model_json(url, self._headers(), payload)
             self._raise_for_status(response)
             try:
@@ -1824,9 +2212,22 @@ class LLM:
                 raise ProviderError(
                     502, f"malformed provider response: {type(exc).__name__}"
                 ) from None
+            info = _error_envelope(data)
+            if info is not None:
+                raise _error_event_exception(
+                    info, info.get("usage") or {},
+                    retry_after=_response_retry_after(response))
             parsed = responses_adapter.parse_response(data)
             if parsed["error"] is not None:
-                raise ProviderError(502, parsed["error"])
+                classified = _classify_error_token(parsed["error"])
+                info = {
+                    "status": classified[0] if classified else 502,
+                    "category": classified[1] if classified else "unknown_error",
+                    "retry_after": 0.0, "usage": _collect_error_usage(data),
+                }
+                raise _error_event_exception(
+                    info, info.get("usage") or {},
+                    retry_after=_response_retry_after(response))
             calls = [
                 ToolCall(id=item["id"], name=item["name"],
                          arguments=item["arguments"])
@@ -1904,7 +2305,8 @@ class LLM:
     def _parse_sse(lines: Iterator[str], on_delta: DeltaCallback,
                    check: Callable[[], None] = lambda: None,
                    activity: Callable[[str], None] | None = None,
-                   reasoning_callback: Callable[[str], None] | None = None) -> ChatResponse:
+                   reasoning_callback: Callable[[str], None] | None = None,
+                   *, retry_after: float = 0.0) -> ChatResponse:
         text = ""
         reasoning = ""
         reasoning_content = ""
@@ -1918,7 +2320,8 @@ class LLM:
         streamed: list[str] = []
         last_flush = time.monotonic()
         progress = _StreamProgress(activity)
-        for chunk in _stream_events(lines, usage, check):
+        for chunk in _stream_events(lines, usage, check,
+                                    retry_after=retry_after):
             if chunk is None:
                 done = True
                 break
@@ -2169,6 +2572,11 @@ class LLM:
             self._raise_for_status(response)
             try:
                 data = response.json()
+                info = _error_envelope(data)
+                if info is not None:
+                    raise _error_event_exception(
+                        info, info.get("usage") or {},
+                        retry_after=_response_retry_after(response))
                 blocks = data.get("content")
                 if not isinstance(blocks, list):
                     raise ValueError("missing content")
@@ -2246,7 +2654,8 @@ class LLM:
         payload = {**payload, "stream": True}
         with self._model_stream(url, headers, payload) as response:
             self._raise_for_status(response)
-            for event in _stream_events(response.iter_lines(), usage, check):
+            for event in _stream_events(response.iter_lines(), usage, check,
+                                        retry_after=_response_retry_after(response)):
                 if event is None:
                     break
                 kind = event.get("type")
@@ -2391,8 +2800,7 @@ class LLM:
     def _raise_for_status(response: httpx.Response) -> None:
         if response.is_success:
             return
-        retry_after = max(_retry_after(response.headers.get("retry-after", "")),
-                          _retry_after_ms(response.headers.get("retry-after-ms", "")))
+        retry_after = _response_retry_after(response)
         raise ProviderError(response.status_code,
                             f"LLM request failed ({response.status_code}): "
                             f"{_error_detail(response)}",

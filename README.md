@@ -295,6 +295,11 @@ Ember reads `.env` in the launch directory. Start with just the settings you nee
 | Connectivity | `LLM_MAX_RETRIES`, `LLM_CONNECT_TIMEOUT`, `LLM_READ_TIMEOUT`, `LLM_REQUEST_TIMEOUT` |
 | Storage | `AGENT_SESSION_DIR`, `AGENT_MEMORY_FILE`, `AGENT_STATE_DIR`, `SESSION_RETENTION_DAYS`, `SESSION_MAX_COUNT` |
 
+`LLM_MAX_RETRIES` counts **total attempts per request**, including the first.
+The default `3` allows up to two retries for transient failures on the same
+route. Set it to `1` to disable those retries. Explicit fallback routes are
+configured separately.
+
 Saved keys are local to your account, normally in `~/.config/ember/auth.json` (`EMBER_AUTH_FILE` overrides it). Keep keys out of prompts, screenshots and commits. `NIM_API_KEY` can supply credentials for the bundled routes. Use `/connect` to enroll providers for additional models.
 
 Prompts, selected context and tool results can reach the selected provider and configured fallbacks. By default, Ember sends the first prompt in a separate request to name the session. Set `EMBER_LOCAL_SESSION_TITLES=1` to use a local first-prompt title and skip that request. Catalog refresh can contact providers and models.dev; `MODEL_AUTO_FETCH=0` disables automatic model fetching. Web tools, MCP and extensions can contact their own services.

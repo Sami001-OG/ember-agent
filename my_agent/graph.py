@@ -12,6 +12,8 @@ import json
 from contextlib import nullcontext
 import os
 import re
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -21,6 +23,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
+
+import httpx
 
 from . import calibration, planner
 from . import llm as provider_llm
@@ -35,8 +39,9 @@ from .intent import is_self_contained
 from .harness_awareness import render as harness_render
 from .hooks import HookBus
 from .efforts import levels_for
-from .llm import (LLM, StreamCancelled, StreamDeadlineExceeded,
-                  StreamOutput, effort_support, sanitize_effort)
+from .llm import (LLM, ProviderError, StreamCancelled, StreamDeadlineExceeded,
+                  StreamInterrupted, StreamOutput, _attempt_failure,
+                  effort_support, sanitize_effort)
 from .mcp import MCPManager, register_mcp_tools
 from .loops import LoopGuard, RecentCallGuard
 from .turn_presentation import TurnPresentation, completion_claim
@@ -118,6 +123,64 @@ def _context_overflow(error: Exception) -> bool:
     return any(token in message for token in (
         "context length", "context window", "too many tokens",
         "maximum context", "prompt is too long", "request too large"))
+
+
+_LLM_STREAM_REASONS = frozenset({
+    *(value for value in getattr(StreamInterrupted, "_REASONS", {}).values()
+      if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", value)),
+    "other",
+})
+_LLM_TRANSPORT_REASONS = frozenset({
+    "connect", "connect_timeout", "decoding_error", "dns", "pool_timeout",
+    "stream_error", "timeout", "tls", "unknown_transport",
+})
+
+
+def _model_failure_stop_reason(error: BaseException) -> str:
+    """Stable, bounded trace stop reason for a failed final model request.
+
+    Never include exception text: provider errors may contain URLs, request
+    bodies or credentials. Classify by exception type and bounded codes only.
+    """
+    if isinstance(error, StreamInterrupted):
+        reason = getattr(error, "reason_code", "other")
+        if not isinstance(reason, str) or reason not in _LLM_STREAM_REASONS:
+            reason = "other"
+        return f"llm_stream_interrupted_{reason}"
+    if isinstance(error, ProviderError):
+        status = getattr(error, "status", None)
+        if type(status) is int and 100 <= status <= 599:
+            return f"llm_http_status_{status}"
+        return "llm_http_status_unknown"
+    # Header/read and write failures are ambiguous for billing, but require
+    # different troubleshooting from connection and pool timeouts.
+    if isinstance(error, httpx.ReadTimeout):
+        return "llm_transport_read_timeout"
+    if isinstance(error, httpx.WriteTimeout):
+        return "llm_transport_write_timeout"
+    if isinstance(error, httpx.RemoteProtocolError):
+        return "llm_transport_remote_protocol_error"
+    if isinstance(error, httpx.TransportError):
+        try:
+            kind = _attempt_failure(error)
+        except Exception:  # noqa: BLE001
+            kind = "unknown_transport"
+        if not isinstance(kind, str) or kind not in _LLM_TRANSPORT_REASONS:
+            kind = "unknown_transport"
+        return f"llm_transport_{kind}"
+    if isinstance(error, httpx.DecodingError):
+        return "llm_transport_decoding_error"
+    if isinstance(error, httpx.StreamError):
+        return "llm_transport_stream_error"
+    if isinstance(error, socket.gaierror):
+        return "llm_transport_dns"
+    if isinstance(error, ssl.SSLError):
+        return "llm_transport_tls"
+    if isinstance(error, TimeoutError):
+        return "llm_transport_timeout"
+    if isinstance(error, ConnectionError):
+        return "llm_transport_connect"
+    return "llm_unexpected_error"
 
 
 _SOCIAL_MESSAGE = re.compile(
@@ -1785,6 +1848,7 @@ class Agent:
                         adopt_compaction(messages)
                     continue
                 self.outcome = "error"
+                stop_reason = stop_reason or _model_failure_stop_reason(exc)
                 final = f"LLM error: {exc}"
                 self._emit(emit, "error", {"text": final})
                 break
@@ -3043,22 +3107,18 @@ class Agent:
                     self._active_model = model
                     raise
                 error = exc
-                message = str(exc)
-                if (("401" in message or "403" in message or "Unauthorized" in message)
+                # Provider prose (including echoed prompts) must not trigger
+                # the configured host command.
+                if (isinstance(exc, ProviderError) and exc.status in (401, 403)
                         and self.config.credential_refresh_command
                         and self.config.sandbox != "required"):
                     try:
-                        # Captured (never inherited): a refresh script's output
+                        # Discarded: a refresh script’s output
                         # must not splash onto an interactive terminal.
-                        refreshed = subprocess.run(
+                        subprocess.run(
                             self.config.credential_refresh_command,
-                            shell=True, timeout=60, check=False,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace")
-                        if refreshed.stdout or refreshed.stderr:
-                            logger.debug("credential refresh output: %s%s",
-                                         scrub(refreshed.stdout)[:500],
-                                         scrub(refreshed.stderr)[:500])
+                            shell=True, timeout=60, check=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         self._emit(emit, "status", {"text": "credentials refreshed"})
                     except Exception as refresh_exc:  # noqa: BLE001
                         self._emit(emit, "status", {
