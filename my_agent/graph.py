@@ -107,6 +107,8 @@ MUTATING_SHELL = (
 )
 MUTATING_REDIRECT = re.compile(r"(^|[^0-9\d])[12]?>{1,2}\s*[^&]")
 CACHE_BOUNDARY = "\n\n<!-- cache-boundary -->\n"
+_WORKSPACE_HINT_MAX_CHARS = 600
+_WORKSPACE_HINT_MAX_PATH_CHARS = 240
 TASK_POLICY_FIELDS = ("decisions", "constraints")
 TASK_SNAPSHOT_FIELDS = tuple(field for field in TASK_STATE_FIELDS if field not in TASK_POLICY_FIELDS)
 
@@ -1005,7 +1007,7 @@ class Agent:
                 self.plan = plan
         if (not direct and not model_led and self.config.preload_workspace_map
                 and not self.session.messages):
-            workspace_map = self._workspace_map()
+            workspace_map = self._workspace_map(authored_goal)
             if workspace_map and not scan_injection(workspace_map):
                 goal = f"{goal}\n\n{workspace_map}"
         # Timing belongs only in the local receipt. Appending it to a prompt
@@ -3461,7 +3463,7 @@ class Agent:
         self._schema_key = (base_key, stored_signature)
         return self._schema_cache
 
-    def _workspace_map(self) -> str:
+    def _workspace_map(self, goal: str = "") -> str:
         """Return a bounded, read-only file-name map for project workspaces."""
         from itertools import islice
 
@@ -3492,7 +3494,82 @@ class Agent:
             + "\nUse these paths for initial reads; avoid separate directory "
               "listings unless this map is insufficient."
         )
-        return "" if scan_injection(text) else text
+        if scan_injection(text):
+            return ""
+        hint = self._workspace_hint(goal, root)
+        if hint:
+            combined = f"{text}\n{hint}"
+            if not scan_injection(combined):
+                return combined
+        return text
+
+    @staticmethod
+    def _workspace_hint_path(raw: object, root: Path) -> str | None:
+        """Validate an indexed relative path before exposing it as a hint."""
+        if (not isinstance(raw, str) or not raw
+                or len(raw) > _WORKSPACE_HINT_MAX_PATH_CHARS):
+            return None
+        if (not raw.isprintable() or raw.startswith("/") or "\\" in raw
+                or ":" in raw.split("/", 1)[0]):
+            return None
+        parts = raw.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            return None
+        if scan_injection(raw):
+            return None
+        try:
+            full = root / raw
+            if is_sensitive(full) or is_control(full):
+                return None
+            resolved = full.resolve(strict=True)
+            if resolved != full or not resolved.is_relative_to(root):
+                return None
+            if not resolved.is_file():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return raw
+
+    def _workspace_hint(self, goal: str, root: Path) -> str:
+        """Return bounded, deterministic relevant-path hints, if available."""
+        query = str(goal or "").split(
+            "\n\nCurrent workspace files (read-only names, no contents):", 1)[0]
+        if not query.strip():
+            return ""
+        try:
+            from .project_index import ProjectIndex
+
+            index = ProjectIndex(
+                Path(self.config.session_dir) / "project_index.sqlite",
+                Path(self.config.workdir))
+            index.build()
+            results = index.relevant(query, limit=4)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("workspace map relevant hints skipped", exc_info=exc)
+            return ""
+        if not isinstance(results, (list, tuple)):
+            return ""
+        paths: list[str] = []
+        for item in results[:4]:
+            raw = item.get("path") if isinstance(item, dict) else None
+            path = self._workspace_hint_path(raw, root)
+            if path is None or path in paths:
+                continue
+            paths.append(path)
+        if not paths:
+            return ""
+        prefix = ("Relevant files (deterministic local index; paths only, "
+                  "no contents): ")
+        budget = max(0, _WORKSPACE_HINT_MAX_CHARS - len(prefix))
+        kept: list[str] = []
+        for path in paths:
+            trial = kept + [path]
+            encoded = json.dumps(trial, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) <= budget:
+                kept = trial
+        if not kept:
+            return ""
+        return prefix + json.dumps(kept, ensure_ascii=False, separators=(",", ":"))
 
     def _system_prompt(self, goal: str, *, aligned: bool = False,
                        authored_goal: str | None = None,
