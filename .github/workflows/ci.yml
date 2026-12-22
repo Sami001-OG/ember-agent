@@ -77,6 +77,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./run.ps1 --version
+      - name: Install tagged source and recover from a failed clone
+        run: python tests/installer_smoke.py
       - name: Persistence, process and adaptive TUI
         run: python -m unittest tests.test_provider_streaming tests.test_request_cache tests.test_request_deadline tests.test_sandbox_required tests.test_tui_redesign tests.test_checkpoint_bounds tests.test_cross_platform tests.test_reliability.ReliabilityTests.test_two_process_writers_preserve_repeated_messages tests.test_reliability.ReliabilityTests.test_no_concurrent_agent_turn_lease tests.test_reliability.ReliabilityTests.test_interrupted_utf8_tail_recovers_and_accepts_new_append -v
       - name: Silent model and retry indicator

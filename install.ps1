@@ -1,6 +1,6 @@
 # Ember one-command installer (Windows PowerShell).
 #
-#   irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.ps1 | iex
 #
 # Downloads Ember into a per-user folder, creates an isolated virtual
 # environment, installs the package, puts `ember` on your PATH, seeds a
@@ -11,15 +11,19 @@
 #   EMBER_REPO_URL     git URL to clone (default: the public ember-agent repo)
 #   EMBER_INSTALL_DIR  install folder (default: %LOCALAPPDATA%\Programs\EmberAgent)
 #   EMBER_BIN_DIR      folder for the `ember` launcher (default: <install>\bin)
+& {
 $ErrorActionPreference = "Stop"
 
 $RepoUrl    = if ($env:EMBER_REPO_URL)    { $env:EMBER_REPO_URL }    else { "https://github.com/Sami001-OG/ember-agent.git" }
 $DefaultRepo = "https://github.com/Sami001-OG/ember-agent.git"
-$ArchiveUrl = "https://github.com/Sami001-OG/ember-agent/archive/refs/heads/main.zip"
+$Tag = "v0.2.1"
+$ArchiveUrl = "https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$Tag.zip"
 $InstallDir = if ($env:EMBER_INSTALL_DIR) { $env:EMBER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA)  { Join-Path $env:LOCALAPPDATA "Programs\EmberAgent" }
               else                        { Join-Path $HOME "EmberAgent" }
 $BinDir     = if ($env:EMBER_BIN_DIR)     { $env:EMBER_BIN_DIR }     else { Join-Path $InstallDir "bin" }
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
 $Venv       = Join-Path $InstallDir ".venv"
 $VenvPython = Join-Path $Venv "Scripts\python.exe"
 
@@ -28,8 +32,7 @@ function Die([string]$Msg) { throw "[ember] ERROR: $Msg" }
 
 function Invoke-Py([string[]]$Rest) {
     # Run the selected interpreter (with any launcher prefix such as `py -3`).
-    if ($script:PyPre.Count -gt 0) { & $script:PyExe $script:PyPre[0] @Rest }
-    else { & $script:PyExe @Rest }
+    & $PyExe @PyPre @Rest
 }
 
 function Test-PythonVersion {
@@ -43,70 +46,69 @@ function Test-PythonVersion {
     return $false
 }
 
-$script:PyExe = $null
-$script:PyPre = @()
+$PyExe = $null
+$PyPre = @()
 foreach ($candidate in @(
         @{ Exe = "py";     Pre = @("-3") },
         @{ Exe = "python"; Pre = @() })) {
     if (Get-Command $candidate.Exe -ErrorAction SilentlyContinue) {
-        $script:PyExe = $candidate.Exe
-        $script:PyPre = $candidate.Pre
+        $PyExe = $candidate.Exe
+        $PyPre = $candidate.Pre
         if (Test-PythonVersion) { break }
-        $script:PyExe = $null; $script:PyPre = @()
+        $PyExe = $null; $PyPre = @()
     }
 }
-if (-not $script:PyExe) {
+if (-not $PyExe) {
     Die ("Python 3.11 or newer was not found. Install it from https://www.python.org/downloads/ " +
          "(the py launcher or 'Add python.exe to PATH' both work), then re-run this command.")
 }
 Log "Using $(Invoke-Py @('--version') 2>$null)"
 
-function Get-InstallFromZip([string]$Dest) {
-    # Download the GitHub archive and copy its contents over $Dest,
-    # preserving an existing .env.
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ember-install-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    try {
-        $zip = Join-Path $tmp "ember.zip"
-        Invoke-WebRequest -Uri $ArchiveUrl -OutFile $zip -UseBasicParsing
-        $extract = Join-Path $tmp "src"
-        Expand-Archive -Path $zip -DestinationPath $extract -Force
-        $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
-        if (-not $root) { $root = Get-Item $extract }
-        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-        Get-ChildItem -Path $root.FullName -Force | Where-Object { $_.Name -ne ".env" } | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination $Dest -Recurse -Force
-        }
-    } finally {
-        Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
 # ----------------------------------------------------------------- source ---
-$parent = Split-Path -Parent $InstallDir
-if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-$hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
-if (Test-Path (Join-Path $InstallDir ".git")) {
-    if (-not $hasGit) { Die "git is required to update an existing installation. Install git, then re-run." }
-    Log "Updating existing Ember installation in $InstallDir ..."
-    & git -C $InstallDir pull --ff-only --quiet
-    if ($LASTEXITCODE -ne 0) { Die "git pull failed (see output above)." }
-} elseif (Test-Path (Join-Path $InstallDir "pyproject.toml")) {
-    Log "Refreshing existing Ember installation in $InstallDir ..."
-    if ($RepoUrl -ne $DefaultRepo) { Die "A custom EMBER_REPO_URL needs git to update. Install git, then re-run." }
-    Get-InstallFromZip $InstallDir
-} elseif ((Test-Path $InstallDir) -and (Get-ChildItem -Path $InstallDir -Force | Select-Object -First 1)) {
+$marker = Join-Path $InstallDir ".ember-install"
+if ((Test-Path -LiteralPath $InstallDir) -and !(Test-Path -LiteralPath $marker) -and
+    !(Test-Path -LiteralPath (Join-Path $InstallDir "my_agent\main.py")) -and
+    (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1)) {
     Die "$InstallDir already exists and is not an Ember installation. Choose another folder with EMBER_INSTALL_DIR."
-} elseif ($hasGit) {
-    Log "Downloading Ember from $RepoUrl ..."
-    & git clone --depth 1 --quiet $RepoUrl $InstallDir
-    if ($LASTEXITCODE -ne 0) { Die "git clone failed (see output above)." }
-} elseif ($RepoUrl -eq $DefaultRepo) {
-    Log "Downloading Ember archive ..."
-    Get-InstallFromZip $InstallDir
-} else {
-    Die "git is required for a custom EMBER_REPO_URL. Install git, then re-run."
 }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("ember-install-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$oldPrompt = $env:GIT_TERMINAL_PROMPT
+try {
+$env:GIT_TERMINAL_PROMPT = "0"
+$source = Join-Path $tmp "clone"
+$cloned = $false
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    try {
+        if ($RepoUrl -ceq $DefaultRepo) {
+            & git clone --depth 1 --quiet --branch $Tag -- $RepoUrl $source
+            if ($LASTEXITCODE -eq 0) {
+                & git -C $source describe --tags --exact-match --match $Tag HEAD | Out-Null
+                $cloned = $LASTEXITCODE -eq 0
+            }
+        } else {
+            & git clone --depth 1 --quiet -- $RepoUrl $source
+            $cloned = $LASTEXITCODE -eq 0
+        }
+    } catch { $cloned = $false }
+}
+if (!$cloned) {
+    if ($RepoUrl -cne $DefaultRepo) { Die "Custom repository clone failed." }
+    Log "Git unavailable or clone failed; downloading the $Tag archive ..."
+    $zip = Join-Path $tmp "ember.zip"
+    Invoke-WebRequest -Uri $ArchiveUrl -OutFile $zip -UseBasicParsing
+    $extract = Join-Path $tmp "archive"
+    Expand-Archive -LiteralPath $zip -DestinationPath $extract
+    $roots = @(Get-ChildItem -LiteralPath $extract -Directory)
+    if ($roots.Count -ne 1) { Die "Unexpected archive layout." }
+    $source = $roots[0].FullName
+}
+if (!(Test-Path -LiteralPath (Join-Path $source "pyproject.toml")) -or
+    !(Test-Path -LiteralPath (Join-Path $source "my_agent\main.py"))) {
+    Die "Downloaded source is missing Ember package files."
+}
+New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+if (!(Test-Path -LiteralPath $marker)) { New-Item -ItemType File -Path $marker | Out-Null }
 
 # ------------------------------------------------------------------- venv ---
 if (-not (Test-Path $VenvPython)) {
@@ -115,32 +117,42 @@ if (-not (Test-Path $VenvPython)) {
     if ($LASTEXITCODE -ne 0) { Die "Creating the virtual environment failed (see output above)." }
 }
 Log "Installing Ember (this can take a minute) ..."
-& $VenvPython -m pip install --quiet --upgrade pip
-if ($LASTEXITCODE -ne 0) { Die "Upgrading pip failed (see output above)." }
-& $VenvPython -m pip install --quiet $InstallDir
+& $VenvPython -m pip install --quiet $source
 if ($LASTEXITCODE -ne 0) { Die "Installing Ember failed (see output above)." }
 
-$envExample = Join-Path $InstallDir ".env.example"
+$envExample = Join-Path $source ".env.example"
 $envFile = Join-Path $InstallDir ".env"
-if (-not (Test-Path $envFile) -and (Test-Path $envExample)) {
-    Copy-Item -Path $envExample -Destination $envFile
+if (-not (Test-Path -LiteralPath $envFile) -and (Test-Path -LiteralPath $envExample)) {
+    Copy-Item -LiteralPath $envExample -Destination $envFile
     Log "Created $envFile from .env.example (add your API key there, or run: ember connect)"
+}
+} finally {
+    $env:GIT_TERMINAL_PROMPT = $oldPrompt
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # --------------------------------------------------------------- launcher ---
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-$emberExe = Join-Path $Venv "Scripts\ember.exe"
 $launcher = Join-Path $BinDir "ember.cmd"
+$cmdDir = $InstallDir.Replace('%', '%%')
 @"
 @echo off
+setlocal DisableDelayedExpansion
 rem Ember launcher, created by install.ps1 - do not edit by hand.
-if exist "$emberExe" (
-    "$emberExe" %*
-) else (
-    "$VenvPython" -m my_agent.main %*
-)
+set "EMBER_INSTALL_DIR=$cmdDir"
+if not exist "%EMBER_INSTALL_DIR%\.venv\Scripts\ember.exe" goto fallback
+"%EMBER_INSTALL_DIR%\.venv\Scripts\ember.exe" %*
 exit /b %ERRORLEVEL%
-"@ | Set-Content -Path $launcher -Encoding ASCII
+:fallback
+"%EMBER_INSTALL_DIR%\.venv\Scripts\python.exe" -I -m my_agent.main %*
+exit /b %ERRORLEVEL%
+"@ | Set-Content -LiteralPath $launcher -Encoding OEM
+
+$version = & $launcher --version
+if ($LASTEXITCODE -ne 0) { Die "Ember verification failed." }
+if ($RepoUrl -ceq $DefaultRepo -and "$version " -notlike "Ember $($Tag.Substring(1)) *") {
+    Die "Expected Ember $Tag; check the downloaded package."
+}
 
 # ------------------------------------------------------------------- PATH ---
 $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
@@ -150,15 +162,14 @@ if ($entries -notcontains $BinDir) {
     [Environment]::SetEnvironmentVariable("PATH", (($BinDir) + ";" + ($entries -join ";")).TrimEnd(";"), "User")
     Log "Added $BinDir to your user PATH."
 }
-$env:PATH = "$BinDir;$env:PATH"
+if (($env:PATH -split ";") -notcontains $BinDir) { $env:PATH = "$BinDir;$env:PATH" }
 
 # ----------------------------------------------------------------- verify ---
-& $launcher --version | Out-Null
-if ($LASTEXITCODE -ne 0) { Die "Installation finished but 'ember --version' failed. See the output above." }
-Log "Installed Ember."
+Log "Installed $version"
 Log ""
 Log "Next steps:"
 Log "  1. Open a new PowerShell terminal (PATH updates apply to new terminals)."
 Log "  2. ember doctor            # check your setup"
 Log "  3. ember connect           # add your provider API key"
 Log "  4. cd <your-project>; ember"
+}

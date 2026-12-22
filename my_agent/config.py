@@ -13,15 +13,51 @@ from dotenv import load_dotenv
 from .model_defaults import DEFAULT_MODEL
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+# Capture the launcher-exported installation directory from the real
+# environment BEFORE any `.env` file is loaded, so a workspace `.env`
+# cannot redirect which installation `.env` is read. Only an absolute
+# path is honoured: a relative one would depend on the caller's cwd.
+_install_dir_raw = os.getenv("EMBER_INSTALL_DIR", "").strip()
+INSTALL_ROOT: Path | None = (
+    Path(_install_dir_raw).resolve()
+    if _install_dir_raw and Path(_install_dir_raw).is_absolute()
+    else None
+)
+del _install_dir_raw
 # The workspace is the directory the user launched Ember from, not the
 # installed package directory. This keeps `pip install .` from editing
 # site-packages and loading a site-packages `.env`.
 PROJECT_ROOT = Path(os.getenv("EMBER_PROJECT_ROOT") or Path.cwd()).resolve()
 DEFAULT_HOOKS_DIR = PROJECT_ROOT / ".agent_hooks"
 DEFAULT_MAX_TOKENS = 4096
-load_dotenv(PROJECT_ROOT / ".env")
+
+_loaded_env_files: set[Path] = set()
+
+
+def _load_env_once(path: Path) -> None:
+    """Load ``path`` via python-dotenv at most once.
+
+    Precedence is enforced by call order with ``override=False``:
+    real shell environment > project `.env` > installation `.env` >
+    bundled/package `.env`. ``load_dotenv`` honours
+    ``PYTHON_DOTENV_DISABLED`` and never executes file contents.
+    """
+    if os.getenv("PYTHON_DOTENV_DISABLED", "").lower() in {"1", "true", "t", "yes", "y"}:
+        return
+    if not path.is_file():
+        return
+    resolved = path.resolve()
+    if resolved in _loaded_env_files:
+        return
+    _loaded_env_files.add(resolved)
+    load_dotenv(resolved, override=False)
+
+
+_load_env_once(PROJECT_ROOT / ".env")
+if INSTALL_ROOT is not None:
+    _load_env_once(INSTALL_ROOT / ".env")
 if PACKAGE_ROOT != PROJECT_ROOT and (PACKAGE_ROOT / ".env").is_file():
-    load_dotenv(PACKAGE_ROOT / ".env", override=False)
+    _load_env_once(PACKAGE_ROOT / ".env")
 
 
 def _csv(name: str, default: str = "") -> set[str]:

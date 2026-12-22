@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ember one-command installer (Linux, macOS, Termux).
 #
-#   curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.sh | bash
 #
 # Downloads Ember into a per-user folder, creates an isolated virtual
 # environment, installs the package, puts `ember` on your PATH, seeds a
@@ -15,13 +15,18 @@ set -euo pipefail
 
 REPO_URL="${EMBER_REPO_URL:-https://github.com/Sami001-OG/ember-agent.git}"
 DEFAULT_REPO_URL="https://github.com/Sami001-OG/ember-agent.git"
-ARCHIVE_URL="https://github.com/Sami001-OG/ember-agent/archive/refs/heads/main.tar.gz"
+TAG=v0.2.1
+ARCHIVE_URL="https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$TAG.tar.gz"
 INSTALL_DIR="${EMBER_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ember-agent}"
 BIN_DIR="${EMBER_BIN_DIR:-$HOME/.local/bin}"
 VENV="$INSTALL_DIR/.venv"
 
 log() { printf '[ember] %s\n' "$*"; }
 die() { printf '[ember] ERROR: %s\n' "$*" >&2; exit 1; }
+umask 077
+for dir in "$INSTALL_DIR" "$BIN_DIR"; do
+  [[ "$dir" = /* && "$dir" != *$'\n'* ]] || die "Choose absolute installation and launcher paths."
+done
 
 # ---------------------------------------------------------------- python ---
 PY_CMD=()
@@ -45,13 +50,16 @@ fi
 log "Using $("${PY_CMD[@]}" --version 2>/dev/null || echo "${PY_CMD[*]}")"
 
 # ----------------------------------------------------------------- source ---
-TMP_DIR=""
-cleanup() { if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR"; fi; }
-trap cleanup EXIT
+if [[ -e "$INSTALL_DIR" && ! -f "$INSTALL_DIR/.ember-install" &&
+      ! -f "$INSTALL_DIR/my_agent/main.py" && -n "$(ls -A "$INSTALL_DIR")" ]]; then
+  die "$INSTALL_DIR is not an Ember installation. Choose another EMBER_INSTALL_DIR."
+fi
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+SOURCE="$TMP_DIR/clone"
 
-download_tarball() { # $1 = destination dir (contents replaced, .env preserved)
-  local dest="$1"
-  TMP_DIR="$(mktemp -d)"
+download_tarball() {
+  SOURCE="$TMP_DIR/archive"
   local archive="$TMP_DIR/ember.tar.gz"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$ARCHIVE_URL" -o "$archive"
@@ -60,33 +68,26 @@ download_tarball() { # $1 = destination dir (contents replaced, .env preserved)
   else
     die "git, curl and wget are all missing. Install git (e.g. pkg install git / brew install git / sudo apt install git), then re-run."
   fi
-  mkdir -p "$dest" "$TMP_DIR/src"
-  tar -xzf "$archive" -C "$TMP_DIR/src" --strip-components=1
-  (cd "$TMP_DIR/src" && tar cf - --exclude='./.env' .) | (cd "$dest" && tar xf -)
-  rm -rf "$TMP_DIR"; TMP_DIR=""
+  mkdir "$SOURCE"
+  tar -xzf "$archive" -C "$SOURCE" --strip-components=1
 }
 
-mkdir -p "$(dirname "$INSTALL_DIR")"
-if [ -d "$INSTALL_DIR/.git" ]; then
-  command -v git >/dev/null 2>&1 || die "git is required to update an existing installation. Install git, then re-run."
-  log "Updating existing Ember installation in $INSTALL_DIR ..."
-  git -C "$INSTALL_DIR" pull --ff-only --quiet
-elif [ -f "$INSTALL_DIR/pyproject.toml" ]; then
-  log "Refreshing existing Ember installation in $INSTALL_DIR ..."
-  [ "$REPO_URL" = "$DEFAULT_REPO_URL" ] || die "A custom EMBER_REPO_URL needs git to update. Install git, then re-run."
-  download_tarball "$INSTALL_DIR"
-elif [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
-  die "$INSTALL_DIR already exists and is not an Ember installation. Choose another folder with EMBER_INSTALL_DIR=<path>."
-elif command -v git >/dev/null 2>&1; then
-  log "Downloading Ember from $REPO_URL ..."
-  git clone --depth 1 --quiet "$REPO_URL" "$INSTALL_DIR"
-elif [ "$REPO_URL" = "$DEFAULT_REPO_URL" ]; then
-  log "Downloading Ember archive ..."
-  mkdir -p "$INSTALL_DIR"
-  download_tarball "$INSTALL_DIR"
+export GIT_TERMINAL_PROMPT=0
+if [ "$REPO_URL" = "$DEFAULT_REPO_URL" ]; then
+  log "Downloading Ember $TAG ..."
+  if ! command -v git >/dev/null 2>&1 ||
+     ! git clone --depth 1 --quiet --branch "$TAG" -- "$REPO_URL" "$SOURCE" ||
+     ! git -C "$SOURCE" describe --tags --exact-match --match "$TAG" HEAD >/dev/null; then
+    log "Git unavailable or clone failed; downloading the $TAG archive ..."
+    download_tarball
+  fi
 else
-  die "git is required for a custom EMBER_REPO_URL. Install git, then re-run."
+  git clone --depth 1 --quiet -- "$REPO_URL" "$SOURCE" || die "Custom repository clone failed."
 fi
+[ -f "$SOURCE/pyproject.toml" ] && [ -f "$SOURCE/my_agent/main.py" ] ||
+  die "Downloaded source is missing Ember package files."
+mkdir -p "$INSTALL_DIR"
+touch "$INSTALL_DIR/.ember-install"
 
 # ------------------------------------------------------------------- venv ---
 if [ ! -x "$VENV/bin/python" ]; then
@@ -94,30 +95,39 @@ if [ ! -x "$VENV/bin/python" ]; then
   "${PY_CMD[@]}" -m venv "$VENV"
 fi
 log "Installing Ember (this can take a minute) ..."
-"$VENV/bin/python" -m pip install --quiet --upgrade pip
-"$VENV/bin/python" -m pip install --quiet "$INSTALL_DIR"
+"$VENV/bin/python" -m pip install --quiet "$SOURCE"
 
-if [ ! -f "$INSTALL_DIR/.env" ] && [ -f "$INSTALL_DIR/.env.example" ]; then
-  cp "$INSTALL_DIR/.env.example" "$INSTALL_DIR/.env"
+if [ ! -e "$INSTALL_DIR/.env" ] && [ ! -L "$INSTALL_DIR/.env" ] && [ -f "$SOURCE/.env.example" ]; then
+  cp "$SOURCE/.env.example" "$INSTALL_DIR/.env"
   log "Created $INSTALL_DIR/.env from .env.example (add your API key there, or run: ember connect)"
 fi
 
 # --------------------------------------------------------------- launcher ---
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/ember" <<EOF
+# Escape literal paths for double-quoted shell strings in the launcher and rc.
+escape_path() { printf '%s' "$1" | sed 's/[\\$"`]/\\&/g'; }
+install_path=$(escape_path "$INSTALL_DIR")
+venv_path=$(escape_path "$VENV")
+cat > "$TMP_DIR/ember" <<EOF
 #!/bin/sh
 # Ember launcher, created by install.sh - do not edit by hand.
-if [ -x "$VENV/bin/ember" ]; then
-  exec "$VENV/bin/ember" "\$@"
+export EMBER_INSTALL_DIR="$install_path"
+if [ -x "$venv_path/bin/ember" ]; then
+  exec "$venv_path/bin/ember" "\$@"
 fi
-exec "$VENV/bin/python" -m my_agent.main "\$@"
+exec "$venv_path/bin/python" -I -m my_agent.main "\$@"
 EOF
-chmod +x "$BIN_DIR/ember"
+chmod +x "$TMP_DIR/ember"
+version=$(sh "$TMP_DIR/ember" --version) || die "Ember verification failed."
+if [ "$REPO_URL" = "$DEFAULT_REPO_URL" ]; then
+  [[ "$version " == "Ember ${TAG#v} "* ]] || die "Expected Ember $TAG; check the downloaded package."
+fi
+mv -f "$TMP_DIR/ember" "$BIN_DIR/ember"
 
 # ------------------------------------------------------------------- PATH ---
-path_line='export PATH="'"$BIN_DIR"':$PATH" # ember-agent'
+path_line='export PATH="'"$(escape_path "$BIN_DIR")"':$PATH" # ember-agent'
 add_path_line() { # $1 = rc file
-  grep -q '# ember-agent' "$1" 2>/dev/null || printf '%s\n' "$path_line" >> "$1"
+  grep -Fqx "$path_line" "$1" 2>/dev/null || printf '\n%s\n' "$path_line" >> "$1"
 }
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -131,12 +141,11 @@ case ":$PATH:" in
 esac
 
 # ----------------------------------------------------------------- verify ---
-"$BIN_DIR/ember" --version >/dev/null 2>&1 \
-  || die "Installation finished but '$BIN_DIR/ember --version' failed. Check the output above and pip install logs."
-log "Installed Ember $($BIN_DIR/ember --version 2>/dev/null | head -n1)"
+"$BIN_DIR/ember" --version >/dev/null || die "Installed launcher failed verification."
+log "Installed $version"
 log ""
 log "Next steps:"
-log "  1. Open a new terminal (or run: export PATH=\"$BIN_DIR:\$PATH\")"
+log "  1. Open a new terminal or run: $path_line"
 log "  2. ember doctor            # check your setup"
 log "  3. ember connect           # add your provider API key"
 log "  4. cd <your-project> && ember"

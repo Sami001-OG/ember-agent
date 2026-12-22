@@ -1,6 +1,6 @@
 # Ember
 
-![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.1-blue)
 [![CI](https://github.com/Sami001-OG/ember-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami001-OG/ember-agent/actions/workflows/ci.yml)
 
 **A coding agent for your terminal.** Explore a repository, review a plan, approve changes and inspect the checks that ran. Keep working in the same session tomorrow, or run a task from a script.
@@ -12,16 +12,18 @@
 **One command** — macOS, Linux or Termux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.sh | bash
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.ps1 | iex
 ```
 
-The installer finds Python 3.11 or newer (on Termux, install it first with `pkg install python`), downloads Ember into a per-user folder, creates an isolated virtual environment, installs it, puts `ember` on your `PATH`, seeds a `.env` from `.env.example`, and verifies the result with `ember --version`. No administrator rights are needed. Then open a **new terminal** and continue with [Your first task](#your-first-task).
+The installer needs Python 3.11+ (on Termux: `pkg install python`). It fetches the tagged release, falling back to the same tag's archive if Git is unavailable or cloning fails. It creates a per-user virtual environment, adds `ember` to `PATH`, and checks `ember --version`. Open a **new terminal** and continue with [Your first task](#your-first-task).
+
+The launcher loads defaults from `~/.local/share/ember-agent/.env` (`$XDG_DATA_HOME/ember-agent/.env` if set) or `%LOCALAPPDATA%\Programs\EmberAgent\.env` on Windows. Shell variables take precedence over project `.env`, then installation defaults. Reinstalling preserves this file. Use the new release's command to upgrade.
 
 <details>
 <summary>Manual installation alternatives</summary>
