@@ -119,8 +119,18 @@ class PhoneFlowTests(unittest.TestCase):
                 ("#landing-models", PickerScreen),
                 ("#landing-sessions", PickerScreen),
             ):
-                await pilot.click(selector)
+                # Click the center after the narrow layout has settled. The
+                # button action is dispatched asynchronously after the click.
+                button = app.query_one(selector)
                 await pilot.pause()
+                self.assertGreater(button.region.width, 0)
+                self.assertGreater(button.region.height, 0)
+                await pilot.click(selector, offset=(button.region.width // 2,
+                                                    button.region.height // 2))
+                for _ in range(30):
+                    if isinstance(app.screen, screen_type):
+                        break
+                    await pilot.pause(0.05)
                 self.assertIsInstance(app.screen, screen_type)
                 await pilot.press("escape")
                 await pilot.pause()

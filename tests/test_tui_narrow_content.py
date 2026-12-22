@@ -154,9 +154,11 @@ class NarrowContentTests(unittest.TestCase):
             app.action_activity_tab("agents")
             await pilot.pause()
             bar = app.query_one("#activity-bar", ActivityBar)
-            bar.set_counts({"agents": 1, "shell": 1, "tasks": 0,
-                            "changes": 0, "logs": 0}, "agents", False)
-            await pilot.pause()
+            # Feed the same sample to the initial render and periodic refresh.
+            counts = {"agents": 1, "shell": 1, "tasks": 0, "changes": 0, "logs": 0}
+            with mock.patch.object(app, "_activity_counts", return_value=counts):
+                app._update_activity_bar()
+                await pilot.pause()
             self.assertEqual(
                 bar.query_one("#activity-tab-agents").render().plain, "Agents 1")
             self.assertEqual(
