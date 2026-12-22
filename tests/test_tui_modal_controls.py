@@ -230,10 +230,23 @@ class ModalControlTests(unittest.TestCase):
                 app._notice(f"line {index}")
             await pilot.pause()
             view = app._view()
+            for _ in range(100):
+                if view.max_scroll_y > 0:
+                    break
+                await pilot.pause(0.03)
+            self.assertGreater(view.max_scroll_y, 0)
             view.scroll_home(animate=False)
-            await pilot.pause(0.2)
+            for _ in range(100):
+                if view.scroll_y == 0 and not view.following:
+                    break
+                await pilot.pause(0.03)
             self.assertFalse(view.following)
-            self.assertTrue(app.query_one("#jump").display)
+            for _ in range(50):
+                if app.query_one("#jump").display:
+                    break
+                await pilot.pause(0.03)
+            else:
+                self.fail("jump control did not appear after scrolling away")
             self.assertIn("Ctrl+End", app.query_one("#jump").render().plain)
             self.assertTrue(any(key.title() == "Ctrl+End"
                                 for key, _ in app.shortcut_rows()))
@@ -250,11 +263,18 @@ class ModalControlTests(unittest.TestCase):
             self.assertEqual(prompt.cursor_location, (0, 0))
 
             await pilot.press("ctrl+end")
-            await pilot.pause()
-            await pilot.pause()
+            for _ in range(50):
+                if view.scroll_y == view.max_scroll_y:
+                    break
+                await pilot.pause(0.03)
             self.assertTrue(view.following)
             self.assertEqual(view.scroll_y, view.max_scroll_y)
-            self.assertFalse(app.query_one("#jump").display)
+            for _ in range(50):
+                if not app.query_one("#jump").display:
+                    break
+                await pilot.pause(0.03)
+            else:
+                self.fail("jump control stayed visible after Ctrl+End")
             self.assertEqual(prompt.value, "alpha\nbeta")
             self.assertEqual(prompt.cursor_location, (0, 0))
 
