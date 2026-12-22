@@ -62,6 +62,14 @@ ALL_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 _FULL_EFFORTS = set(ALL_EFFORTS)
 ANTHROPIC_COMPATIBLE = {"anthropic", "minimax-oauth"}
 TOKENROUTER_CACHE_TESTED_MODEL = "deepseek/deepseek-v4.1-flash-1017-free"
+TOKENROUTER_OUTAGE_RECOVERY_MODEL = "deepseek/deepseek-v4.1-flash-1214-free"
+TOKENROUTER_OUTAGE_RECOVERY_ROUTE = (
+    f"tokenrouter/{TOKENROUTER_OUTAGE_RECOVERY_MODEL}")
+_DEFAULT_LLM_MAX_RETRIES = 3
+_OUTAGE_RECOVERY_MAX_ATTEMPTS = 6
+_ADAPTIVE_FAILURE_STATUSES = frozenset({429, 502, 503, 504})
+_ADAPTIVE_RETRY_DELAYS = (3.0, 6.0, 12.0, 24.0, 30.0)
+_ADAPTIVE_RETRY_SLEEP_BUDGET = 90.0
 
 PROVIDER_HEADERS: dict[str, dict[str, str]] = {
     "copilot": {
@@ -225,16 +233,19 @@ class ToolCall:
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, status: int, message: str, retry_after: float = 0.0) -> None:
+    def __init__(self, status: int, message: str, retry_after: float = 0.0,
+                 *, adaptive_eligible: bool = False, quota_exhausted: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.adaptive_eligible = adaptive_eligible
+        self.quota_exhausted = quota_exhausted
 
     @property
     def retryable(self) -> bool:
         # Do not retry before the provider's requested delay if it is longer
         # than this client's automatic wait budget.
-        return (self.retry_after <= _MAX_RETRY_DELAY
+        return (not self.quota_exhausted and self.retry_after <= _MAX_RETRY_DELAY
                 and (self.status in {408, 409, 425, 429} or self.status >= 500))
 
 
@@ -267,11 +278,13 @@ class StreamInterrupted(ProviderError):
     }
 
     def __init__(self, detail: str, usage: dict[str, Any], status: int = 502,
-                 *, provider_detail: str = "", retry_after: float = 0.0):
+                 *, provider_detail: str = "", retry_after: float = 0.0,
+                 adaptive_eligible: bool = False):
         message = f"LLM stream interrupted: {detail}"
         if provider_detail:
             message += f": {provider_detail}"
-        super().__init__(status, message, retry_after)
+        super().__init__(status, message, retry_after,
+                         adaptive_eligible=adaptive_eligible)
         self.reason_code = self._REASONS.get(detail, "other")
         self.usage = LLM._flatten_usage(usage)
 
@@ -315,6 +328,48 @@ def _attempt_failure(exc: ProviderError | httpx.TransportError) -> str:
             break
         cause = cause.__cause__ or cause.__context__
     return "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else "connect"
+
+
+def _is_adaptive_failure(exc: ProviderError | httpx.TransportError) -> bool:
+    """Whether a failure may use the bounded 1214-free outage budget."""
+    if isinstance(exc, ProviderError):
+        return (exc.adaptive_eligible
+                and exc.status in _ADAPTIVE_FAILURE_STATUSES
+                and exc.retryable)
+    return isinstance(exc, _BEFORE_SEND)
+
+
+def retry_attempt_ceiling(config: Any) -> int:
+    """Maximum total attempts for this config (not retries after the first).
+
+    The exact TokenRouter 1214-free route gets up to six attempts only while
+    LLM_MAX_RETRIES is unconfigured and only for eligible outage failures;
+    every other route and every explicit setting keeps its configured base.
+    """
+    raw = getattr(config, "llm_max_retries", None)
+    try:
+        base = max(1, int(raw if raw is not None else _DEFAULT_LLM_MAX_RETRIES) or 1)
+    except (TypeError, ValueError):
+        base = _DEFAULT_LLM_MAX_RETRIES
+    explicit = getattr(config, "llm_max_retries_explicit", None)
+    if explicit is None:
+        env_raw = os.getenv("LLM_MAX_RETRIES")
+        explicit = bool(env_raw and env_raw.strip()) or base != _DEFAULT_LLM_MAX_RETRIES
+    if explicit or base != _DEFAULT_LLM_MAX_RETRIES:
+        return base
+    endpoint = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
+    if (getattr(config, "model", "") == TOKENROUTER_OUTAGE_RECOVERY_ROUTE
+            and endpoint in ("", OPENAI_COMPATIBLE["tokenrouter"][0])):
+        return _OUTAGE_RECOVERY_MAX_ATTEMPTS
+    return base
+
+
+def _adaptive_retry_delay(attempt: int, retry_after: float = 0.0) -> float:
+    schedule = _ADAPTIVE_RETRY_DELAYS[min(
+        max(0, int(attempt)), len(_ADAPTIVE_RETRY_DELAYS) - 1)]
+    delay = max(float(retry_after or 0.0), schedule)
+    delay += random.uniform(0, 0.25 * delay)
+    return min(_MAX_RETRY_DELAY, max(0.2, delay))
 
 
 def _retry_after(value: str) -> float:
@@ -739,11 +794,13 @@ def _error_event_exception(
 ) -> StreamInterrupted:
     delay = max(float(retry_after or 0.0),
                 float(info.get("retry_after") or 0.0))
+    status = int(info.get("status") or 502)
     return StreamInterrupted(
         "provider sent an error event", usage,
-        int(info.get("status") or 502),
+        status,
         provider_detail=_envelope_detail(info),
         retry_after=delay,
+        adaptive_eligible=info.get("category") in {"rate_limit", "overloaded"},
     )
 
 
@@ -1122,7 +1179,11 @@ class LLM:
         self._last_response_id = None
 
     def _run_attempts(self, send, on_delta: DeltaCallback) -> ChatResponse:
-        attempts = max(1, int(getattr(self.config, "llm_max_retries", 3) or 1))
+        raw_attempts = getattr(self.config, "llm_max_retries", 3)
+        base_attempts = max(1, int(raw_attempts if raw_attempts is not None else 3) or 1)
+        attempts = max(base_attempts, retry_attempt_ceiling(self.config))
+        adaptive_ok = attempts > base_attempts
+        adaptive_slept = 0.0
         self.last_retries = 0
         self.last_interrupted_usage = []
         self.last_attempt_diagnostics = []
@@ -1191,9 +1252,21 @@ class LLM:
                 # A blocked read can return an error after Escape was pressed.
                 # Keep any observed usage, but do not report failure or retry.
                 check()
-                if (attempt == attempts - 1
+                # The entire failure sequence must consist of eligible outages.
+                adaptive_ok = adaptive_ok and _is_adaptive_failure(exc)
+                limit = attempts if adaptive_ok else base_attempts
+                if (attempt >= limit - 1
                         or isinstance(exc, ProviderError) and not exc.retryable):
                     raise
+                if adaptive_ok:
+                    delay = _adaptive_retry_delay(
+                        attempt, getattr(exc, "retry_after", 0.0))
+                    # Never truncate a provider's minimum wait to fit our budget.
+                    if delay > _ADAPTIVE_RETRY_SLEEP_BUDGET - adaptive_slept:
+                        raise
+                else:
+                    delay = _retry_delay(
+                        self.config, attempt, getattr(exc, "retry_after", 0.0))
                 if control:
                     # Reset provisional text and reasoning for every rejected
                     # attempt, even when only reasoning was visible.
@@ -1204,9 +1277,8 @@ class LLM:
                     # different attempt to an already displayed prefix.
                     out = None
                     visible = False
-                delay = _retry_delay(self.config, attempt, getattr(exc, "retry_after", 0.0))
                 if control:
-                    control.report(f"Retrying model request ({attempt + 2}/{attempts})")
+                    control.report(f"Retrying model request ({attempt + 2}/{limit})")
                 if control and (control.cancelled or control.expired):
                     until = time.monotonic() + delay
                     while (remaining := until - time.monotonic()) > 0:
@@ -1214,6 +1286,8 @@ class LLM:
                         time.sleep(min(0.1, remaining))
                 else:
                     time.sleep(delay)
+                if adaptive_ok:
+                    adaptive_slept += delay
                 check()
                 self.retries += 1
                 self.last_retries += 1
@@ -2801,7 +2875,11 @@ class LLM:
         if response.is_success:
             return
         retry_after = _response_retry_after(response)
+        detail = _error_detail(response)
+        quota = response.status_code == 429 and any(
+            marker in detail.lower() for marker in (
+                "insufficient_quota", "billing_hard_limit_reached",
+                "billing_not_active", "exceeded your current quota"))
         raise ProviderError(response.status_code,
-                            f"LLM request failed ({response.status_code}): "
-                            f"{_error_detail(response)}",
-                            retry_after)
+                            f"LLM request failed ({response.status_code}): {detail}",
+                            retry_after, adaptive_eligible=True, quota_exhausted=quota)

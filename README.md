@@ -296,9 +296,11 @@ Ember reads `.env` in the launch directory. Start with just the settings you nee
 | Storage | `AGENT_SESSION_DIR`, `AGENT_MEMORY_FILE`, `AGENT_STATE_DIR`, `SESSION_RETENTION_DAYS`, `SESSION_MAX_COUNT` |
 
 `LLM_MAX_RETRIES` counts **total attempts per request**, including the first.
-The default `3` allows up to two retries for transient failures on the same
-route. Set it to `1` to disable those retries. Explicit fallback routes are
-configured separately.
+The default is three attempts. When unset, TokenRouter's
+`deepseek/deepseek-v4.1-flash-1214-free` route can use up to six attempts
+with increasing delays for rate limits and temporary outages. Set `3` to
+keep the three-attempt cap or `1` to disable same-route retries. Explicit
+fallback routes are configured separately.
 
 Saved keys are local to your account, normally in `~/.config/ember/auth.json` (`EMBER_AUTH_FILE` overrides it). Keep keys out of prompts, screenshots and commits. `NIM_API_KEY` can supply credentials for the bundled routes. Use `/connect` to enroll providers for additional models.
 

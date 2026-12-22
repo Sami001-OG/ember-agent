@@ -254,7 +254,11 @@ class Config:
     # cached prefix instead of sending a separate cold summarizer prompt.
     warm_compaction: bool = os.getenv(
         "WARM_COMPACTION", "0") == "1"
-    llm_max_retries: int = _int("LLM_MAX_RETRIES", 3)
+    # Total attempts, not retries after the first. ``None`` is the
+    # unconfigured default, resolved in __post_init__ so an explicit
+    # LLM_MAX_RETRIES=3 is distinguishable from the shipped default 3.
+    llm_max_retries: int | None = None
+    llm_max_retries_explicit: bool | None = None
     llm_retry_base: float = _float("LLM_RETRY_BASE", 0.8)
     llm_connect_timeout: float = _float("LLM_CONNECT_TIMEOUT", 20)
     llm_header_timeout: float = _float("LLM_HEADER_TIMEOUT", 180)
@@ -329,6 +333,20 @@ class Config:
         return self.reasoning_effort or "auto"
 
     def __post_init__(self) -> None:
+        raw_retries = os.getenv("LLM_MAX_RETRIES")
+        if self.llm_max_retries is None:
+            self.llm_max_retries = _int("LLM_MAX_RETRIES", 3)
+            if self.llm_max_retries_explicit is None:
+                self.llm_max_retries_explicit = bool(
+                    raw_retries is not None and raw_retries.strip())
+        elif self.llm_max_retries_explicit is None:
+            # Direct construction with llm_max_retries=... is explicit, even
+            # when the value equals the shipped default 3.
+            self.llm_max_retries_explicit = True
+        else:
+            # dataclasses.replace() copies both fields; keep the original
+            # provenance instead of treating a copied value as a new override.
+            self.llm_max_retries_explicit = bool(self.llm_max_retries_explicit)
         # Normalize the three reasoning-effort modes. The string value is the
         # most specific signal (it arrives from REASONING_EFFORT), so it wins
         # over the legacy AUTO flag when the two disagree:

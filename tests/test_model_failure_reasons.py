@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import ssl
 import tempfile
+import time
 import unittest
 from collections import deque
 from pathlib import Path
@@ -118,9 +120,9 @@ class ModelFailureReasonTests(unittest.TestCase):
         agent.llm = agent.context.llm = model
         return agent, model
 
-    def real_agent(self, responses, **overrides):
+    def real_agent(self, responses, *, model="tokenrouter/offline", **overrides):
         agent = Agent(self.make_config(
-            model="tokenrouter/offline", api_key="placeholder-credential",
+            model=model, api_key="placeholder-credential",
             stream=True, trace_request_cache=True, **overrides))
         self.addCleanup(agent.close)
         queued = iter(responses)
@@ -315,6 +317,41 @@ class ModelFailureReasonTests(unittest.TestCase):
         self.assertFalse((self.root / "discarded.txt").exists())
         self.assertEqual((self.root / "note.txt").read_text(), "saved\n")
         self.assertNotIn(b"discarded.txt", requests[-1].content)
+
+    @mock.patch.dict(os.environ, {"LLM_MAX_RETRIES": ""})
+    def test_outage_after_write_retries_only_followup_request(self):
+        call = {"index": 0, "id": "write-once", "type": "function",
+                "function": {"name": "write_file", "arguments": json.dumps(
+                    {"path": "note.txt", "content": "saved\n"})}}
+        chunk = {"choices": [{"delta": {"tool_calls": [call]},
+                              "finish_reason": "tool_calls"}]}
+        agent, requests = self.real_agent([
+            httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"),
+            *(httpx.Response(status, json={"error": {"message": "busy"}})
+              for status in (429, 502, 429, 503)),
+            httpx.Response(200, content=OPENAI_OK),
+        ], model="tokenrouter/deepseek/deepseek-v4.1-flash-1214-free",
+            base_url="https://api.tokenrouter.com/v1")
+        events = []
+        now = time.monotonic()
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with mock.patch("my_agent.llm.time", wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            agent.run("Create note.txt with one line.",
+                      emit=lambda kind, data: events.append(kind))
+        self.assertEqual(agent.outcome, "complete")
+        self.assertEqual(len(requests), 6)
+        self.assertEqual(events.count("tool_start"), 1)
+        self.assertEqual((self.root / "note.txt").read_text(), "saved\n")
+        self.assertEqual(len({req.content for req in requests[1:]}), 1)
+        history = json.loads(requests[-1].content)["messages"]
+        self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"],
+                         ["write-once"])
 
     def test_failed_then_recovered_overflow_retry_clears_failure_reason(self) -> None:
         error = RuntimeError(f"maximum context length exceeded {SENTINEL} {SECRET}")
