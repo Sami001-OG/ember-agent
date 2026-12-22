@@ -9,7 +9,24 @@
 
 ## Install
 
-Use Python 3.11 or newer. Create a virtual environment once, outside the project you want Ember to edit.
+**One command** — macOS, Linux or Termux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/main/install.ps1 | iex
+```
+
+The installer finds Python 3.11 or newer (on Termux, install it first with `pkg install python`), downloads Ember into a per-user folder, creates an isolated virtual environment, installs it, puts `ember` on your `PATH`, seeds a `.env` from `.env.example`, and verifies the result with `ember --version`. No administrator rights are needed. Then open a **new terminal** and continue with [Your first task](#your-first-task).
+
+<details>
+<summary>Manual installation alternatives</summary>
+
+Create a virtual environment once, outside the project you want Ember to edit.
 
 **macOS, Linux or Termux** (on Termux, install Python with `pkg install python` first):
 
@@ -39,6 +56,8 @@ python -m pip install .
 Check `ember --version`, then change into **your project directory**. The installed `ember` command uses the launch directory as its workspace. The source launchers `./ember`, `ember.cmd` and `.\ember.ps1` change into their own checkout.
 
 In a new terminal, repeat the activation line. If activation is unavailable, use the virtual environment's `bin/ember` or `Scripts\ember.exe` directly.
+
+</details>
 
 ## Your first task
 
