@@ -53,6 +53,24 @@ def prose(n: int) -> str:
     return (paragraph * (n // len(paragraph) + 1))[:n]
 
 
+def long_labelled_answer() -> str:
+    parts = ["## START-VISIBLE-MARKER\n\nOpening paragraph text.\n\n"]
+    for index in range(1, 61):
+        marker = ""
+        if index == 30:
+            marker = "MIDDLE-VISIBLE-MARKER "
+        if index == 60:
+            marker = "END-VISIBLE-MARKER "
+        parts.append(
+            f"## Section {index}\n\n{marker}Paragraph {index} explains "
+            "closures, caching, Unicode café, and a long realistic answer. "
+            "The quick brown fox jumps over the lazy dog.\n\n"
+            f"- item {index}.1 with `inline_code_{index}`\n"
+            f"- item {index}.2 with a [link](https://example.invalid/{index})\n\n"
+            f"```python\nvalue_{index} = {index}\nprint(value_{index})\n```\n\n")
+    return "".join(parts)
+
+
 def leaf_text(widget) -> str:
     """Plain rendered text of currently materialized child widgets."""
     pieces: list[str] = []
@@ -296,21 +314,7 @@ class LongMarkdownPerformanceTests(unittest.TestCase):
 
 
     def test_actual_terminal_contents_scroll_middle_end_and_resize(self) -> None:
-        parts = ["## START-VISIBLE-MARKER\n\nOpening paragraph text.\n\n"]
-        for index in range(1, 61):
-            marker = ""
-            if index == 30:
-                marker = "MIDDLE-VISIBLE-MARKER "
-            if index == 60:
-                marker = "END-VISIBLE-MARKER "
-            parts.append(
-                f"## Section {index}\n\n{marker}Paragraph {index} explains "
-                "closures, caching, Unicode café, and a long realistic answer. "
-                "The quick brown fox jumps over the lazy dog.\n\n"
-                f"- item {index}.1 with `inline_code_{index}`\n"
-                f"- item {index}.2 with a [link](https://example.invalid/{index})\n\n"
-                f"```python\nvalue_{index} = {index}\nprint(value_{index})\n```\n\n")
-        text = "".join(parts)
+        text = long_labelled_answer()
 
         async def scenario(app, pilot):
             app._set_landing(False)
@@ -356,6 +360,55 @@ class LongMarkdownPerformanceTests(unittest.TestCase):
                 app, pilot, "END-VISIBLE-MARKER")
             self.assertIn("Paragraph 60", rendered_resized)
             self.assertGreater(markdown._chunk_width, 40)
+            self.assertEqual(markdown.source, text)
+
+        self.run_app(scenario, size=(40, 20))
+
+    def test_scroll_layout_refresh_materializes_middle_chunks(self) -> None:
+        text = long_labelled_answer()
+
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_answer(text)
+            markdown = await self.wait_for_source(app, pilot, text)
+            view = app._view()
+
+            view.scroll_home(animate=False)
+            await self.wait_visible_chunks(app, markdown, pilot)
+            await self.wait_screen(app, pilot, "START-VISIBLE-MARKER")
+
+            # The scroll callback can run before the viewport layout applies
+            # the new scroll offset, so its first pass may inspect stale chunk
+            # regions. A later layout refresh must still materialize the
+            # visible chunks without another scroll or resize event.
+            deadline = asyncio.get_running_loop().time() + 15
+            while asyncio.get_running_loop().time() < deadline:
+                await pilot.pause()
+                if (markdown._sync_task is None
+                        and not markdown._sync_scheduled
+                        and not any(chunk.busy
+                                    for chunk in markdown._chunks)):
+                    break
+            with mock.patch.object(AgentApp, "_sync_virtual_markdown",
+                                   lambda _self: None):
+                view.scroll_to(y=view.max_scroll_y / 2, animate=False,
+                               immediate=True)
+                deadline = asyncio.get_running_loop().time() + 15
+                rendered = ""
+                while asyncio.get_running_loop().time() < deadline:
+                    rendered = screen_text(app)
+                    numbers = [int(value) for value in re.findall(
+                        r"Section (\d+)", rendered)]
+                    if ("Paragraph" in rendered
+                            and any(20 <= number <= 40
+                                    for number in numbers)):
+                        break
+                    await pilot.pause(0.01)
+            self.assertIn("Paragraph", rendered)
+            numbers = [int(value) for value in re.findall(
+                r"Section (\d+)", rendered)]
+            self.assertTrue(any(20 <= number <= 40 for number in numbers),
+                            rendered)
             self.assertEqual(markdown.source, text)
 
         self.run_app(scenario, size=(40, 20))

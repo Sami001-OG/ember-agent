@@ -436,6 +436,7 @@ class LazyMarkdown(Markdown):
         self._chunk_width = 0
         self._sync_scheduled = False
         self._sync_task: asyncio.Task[None] | None = None
+        self._layout_sync_screen: Any = None
         self._op_lock = asyncio.Lock()
         super().__init__(markdown, **kwargs)
 
@@ -563,7 +564,46 @@ class LazyMarkdown(Markdown):
                          exc_info=exc)
             await self._mount_update_fallback(markdown)
 
+    def on_mount(self) -> None:
+        self._subscribe_layout_sync()
+
+    def _subscribe_layout_sync(self) -> None:
+        try:
+            screen = self.screen
+            signal = getattr(screen, "screen_layout_refresh_signal", None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("layout refresh signal unavailable", exc_info=exc)
+            return
+        if signal is None or self._layout_sync_screen is screen:
+            return
+        self._unsubscribe_layout_sync()
+        try:
+            signal.subscribe(self, self._on_screen_layout_refresh)
+            self._layout_sync_screen = screen
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("layout refresh subscription failed", exc_info=exc)
+
+    def _unsubscribe_layout_sync(self) -> None:
+        screen = self._layout_sync_screen
+        self._layout_sync_screen = None
+        if screen is None:
+            return
+        try:
+            signal = getattr(screen, "screen_layout_refresh_signal", None)
+            if signal is not None:
+                signal.unsubscribe(self)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("layout refresh unsubscription failed", exc_info=exc)
+
+    def _on_screen_layout_refresh(self, _screen: Any = None) -> None:
+        # Scrolling or resizing changes where this widget sits in its viewport
+        # after the scroll callback itself has already run.  Resync once the
+        # layout (and therefore chunk regions) has settled.
+        if self._virtual_mode and self.is_mounted:
+            self.schedule_sync()
+
     def on_unmount(self) -> None:
+        self._unsubscribe_layout_sync()
         task = self._sync_task
         self._sync_task = None
         if task is not None and not task.done():
