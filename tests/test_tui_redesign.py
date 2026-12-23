@@ -720,6 +720,41 @@ class RedesignTests(unittest.TestCase):
 
         self.run_app(scenario, size=(48, 18))
 
+    def test_expanding_evidence_ignores_early_refresh_before_layout(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Inspect the parser.")
+            for index in range(20):
+                app._add_thought(f"Inspection detail {index}")
+            app._on_event("final", {"text": "The parser accepts empty input."})
+            await pilot.pause()
+            view = app._view()
+            self.assertTrue(view.following)
+            group = app.query_one(ActivityGroup)
+            group.focus()
+            await pilot.pause()
+            position = group.region.y
+
+            def early_refresh(callback, *args, **kwargs):
+                # Model a refresh callback running before the expansion's
+                # CSS layout updates max_scroll_y (as seen on Windows CI).
+                callback(*args, **kwargs)
+                return True
+
+            with mock.patch.object(app, "call_after_refresh",
+                                   side_effect=early_refresh):
+                await pilot.press("enter")
+            await pilot.pause()
+            await pilot.pause()
+            self.assertTrue(group.expanded)
+            self.assertTrue(group.has_focus)
+            self.assertEqual(group.region.y, position)
+            self.assertFalse(view.following)
+            self.assertLess(view.scroll_y, view.max_scroll_y)
+            self.assertTrue(app.query_one("#jump").display)
+
+        self.run_app(scenario, size=(48, 18))
+
     def test_narrow_activity_shows_failure_before_routine_counts(self) -> None:
         async def scenario(app, pilot):
             app._set_landing(False)

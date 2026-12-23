@@ -2444,13 +2444,36 @@ class AgentApp(App[None]):
         # Opening evidence is an explicit request to read this position,
         # not to jump past the expanded material on the next streamed delta.
         view = self._view()
-        if view.following:
-            view.following = False
+        if not view.following:
+            return
+        view.following = False
 
-            def sync() -> None:
-                view.following = view.scroll_y >= view.max_scroll_y
-                self._update_jump(view)
+        def sync() -> None:
+            if not view.is_mounted:
+                return
+            view.following = view.scroll_y >= view.max_scroll_y
+            self._update_jump(view)
 
+        try:
+            screen = view.screen
+            signal = getattr(screen, "screen_layout_refresh_signal", None)
+        except Exception:  # noqa: BLE001
+            screen = None
+            signal = None
+        if signal is None:
+            self.call_after_refresh(sync)
+            return
+
+        def after_layout(_screen: Any = None) -> None:
+            try:
+                signal.unsubscribe(view)
+            except Exception:  # noqa: BLE001
+                pass
+            sync()
+
+        try:
+            signal.subscribe(view, after_layout)
+        except Exception:  # noqa: BLE001
             self.call_after_refresh(sync)
 
     def _clear_wait(self) -> None:
