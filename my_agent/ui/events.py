@@ -8,18 +8,19 @@ from .theme import TITLES
 from .widgets import activity_category
 
 def event_delta(app, data):
+        if data.get("provisional") and not data.get("answer_preview"):
+            return
         piece = data.get("text", "")
-        if not piece or data.get("provisional"):
+        if not piece:
             return
-        # Keep a stable preview of long replies instead of rolling its first
-        # line out from under the reader. The settled Markdown is not capped.
-        preview_room = 16000 - len(app._live_text)
-        if preview_room <= 0:
-            return
-        app._live_text += piece[:preview_room]
-        app._last_update_text = "writing answer"
-        app._schedule_live_refresh()
+        app._append_live_delta(piece)
         return
+
+def event_answer_segment(app, data):
+        app._set_answer_segment(
+            data.get("text", ""),
+            data.get("tokens_per_second"),
+        )
 
 def event_step(app, data):
         app.agent.steps = data.get("step", app.agent.steps)
@@ -144,6 +145,9 @@ def event_final(app, data):
 def event_status(app, data):
         text = data.get("text", "")
         app._last_update_text = str(text)
+        if data.get("answer_continuation"):
+            app._model_activity_text = str(text)
+            return
         if text != "Verification passed" and not str(text).startswith("Verifying: "):
             app._notice(text)
 
@@ -158,6 +162,7 @@ def event_subagent(app, data):
 
 HANDLERS = {
     "delta": event_delta,
+    "answer_segment": event_answer_segment,
     "stream_reset": lambda app, data: app._stream_reset(),
     "step": event_step,
     "model_activity": event_model_activity,

@@ -70,6 +70,57 @@ def openai_tool(args):
 
 
 class StreamingHTTPTests(unittest.TestCase):
+    def test_responses_eof_and_cutoff_tool_are_not_text_segments(self):
+        llm, _ = self.provider("tokenrouter/offline")
+        delta = {"type": "response.output_text.delta", "delta": "partial"}
+        with self.assertRaises(StreamInterrupted):
+            llm._parse_responses_sse(iter(sse(delta).decode().splitlines()), None)
+        end = {"type": "response.incomplete", "response": {
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": "partial"}]}]}}
+        result = llm._parse_responses_sse(iter(sse(delta, end).decode().splitlines()), None)
+        self.assertEqual((result.content, result.finish_reason), ("partial", "length"))
+        tool = {"type": "response.function_call_arguments.delta", "delta": '{"path":'}
+        result = llm._parse_responses_sse(iter(sse(delta, tool, end).decode().splitlines()), None)
+        self.assertTrue(result.tool_output_truncated)
+        self.assertFalse(result.tool_calls)
+        self.assertFalse(result.content)
+
+    def test_second_segment_transport_retry_preserves_only_accepted_text(self):
+        for model, success in MODELS:
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp:
+                first = success.replace(b'"ok"', b'"part "').replace(
+                    b'"stop"', b'"max_tokens"').replace(b'"end_turn"', b'"max_tokens"')
+                partial = (sse(*[{"choices": [{"delta": {"content": "old"}}]}] * 24)
+                           if model.startswith("tokenrouter") else
+                           ANTHROPIC_OK.split(b'data: {"type":"content_block_stop"')[0]
+                           .replace(b'"ok"', b'"old"'))
+                llm, requests = self.provider(
+                    model, httpx.Response(200, stream=ByteStream(first)),
+                    httpx.Response(200, stream=ByteStream(partial, httpx.ReadTimeout("lost"))),
+                    httpx.Response(200, stream=ByteStream(success)))
+                root = Path(tmp)
+                agent = Agent(Config(model=model, workdir=root, session_dir=root / "sessions",
+                                     memory_file=root / "memory.json", goals_file=root / "goals.json",
+                                     permissions_file=root / "permissions.json", checkpoints=False,
+                                     calibrate_effort=False, adaptive_planning=False))
+                self.addCleanup(agent.close)
+                agent.llm.close()
+                agent.llm = agent.context.llm = llm
+                events = []
+                with patch("my_agent.llm.time.sleep"):
+                    answer = agent.run("Tell me a story", emit=lambda k, d: events.append((k, d)))
+                self.assertEqual(answer, "part ok")
+                self.assertEqual(len(requests), 3)
+                self.assertEqual(requests[1].content, requests[2].content)
+                self.assertEqual([k for k, d in events if k in {
+                    "answer_segment", "stream_reset", "final"}],
+                    ["answer_segment", "stream_reset", "final"])
+                self.assertTrue(any(k == "delta" and d.get("answer_preview")
+                                    and "old" in d["text"] for k, d in events))
+                self.assertEqual(agent.session.messages[-1]["content"], answer)
+
     def test_retry_after_ms_uses_the_more_conservative_server_hint(self):
         for headers, expected in (
             ({"Retry-After-Ms": "1250"}, 1.25),

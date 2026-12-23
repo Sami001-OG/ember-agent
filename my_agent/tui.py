@@ -33,7 +33,7 @@ from textual.widgets._markdown import MarkdownFence as _BaseMarkdownFence
 
 from .activity import AgentLineage
 from .agents import AgentRegistry
-from .config import Config, load_config
+from .config import ANSWER_CONTINUATION_CHAR_LIMIT, Config, load_config
 from .context import ContextManager
 from .graph import Agent, _progress_note
 from .efforts import levels_for
@@ -62,6 +62,8 @@ from .ui.widgets import (ActivityBar, ActivityGroup, ActivityPanel,
                          AnswerBlock, Composer, ProgressRow,
                          ThoughtRow, ToolCard, UserMessage, WaitRow,
                          activity_category)
+from .ui.streaming import FRAME_INTERVAL, PREVIEW_LIMIT, LiveAnswer
+from .ui.markdown_view import LazyMarkdown, LivePreview
 from .ui.palette import (CommandPaletteScreen, InputScreen, PickerScreen,
                          SelectionListView, SessionDialogScreen)
 from .ui.subagent_view import SubagentScreen
@@ -184,6 +186,12 @@ class MessagesView(VerticalScroll):
         if new_value != old_value:
             # Any scroll position change invalidates a pending follow_end.
             self._follow_generation += 1
+            try:
+                sync = getattr(self.app, "_sync_virtual_markdown", None)
+                if callable(sync):
+                    sync()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("virtual markdown scroll sync failed", exc_info=exc)
         self.following = new_value >= self.max_scroll_y
 
     def follow_end(self) -> None:
@@ -857,7 +865,11 @@ class AgentApp(App[None]):
         self._live: Static | None = None
         self._live_row: AnswerBlock | None = None
         self._live_text = ""
+        self._live_stream = LiveAnswer(limit=ANSWER_CONTINUATION_CHAR_LIMIT)
+        self._live_timer = None
         self._live_refresh_pending = False
+        self._live_render_cost = 0.0
+        self._live_next_frame_at = 0.0
         self._follow_pending = False
         self._activity: ActivityGroup | None = None
         self._reasoning_row: ThoughtRow | None = None
@@ -1427,6 +1439,8 @@ class AgentApp(App[None]):
         return "Unverified", theme.secondary
 
     def _turn_result(self, data: dict) -> None:
+        if self._live_row is not None or self._live_text:
+            self._clear_live()
         if data.get("_replay"):
             checks = list(data.get("checks") or [])
         else:
@@ -1647,6 +1661,20 @@ class AgentApp(App[None]):
     def on_resize(self, _event: events.Resize) -> None:
         # Apply after Textual has updated App.size for this event.
         self.call_later(self._apply_layout)
+        self.call_later(self._sync_virtual_markdown)
+
+    def _sync_virtual_markdown(self) -> None:
+        """Refresh the visible window of lazily rendered long answers."""
+        try:
+            markdown_views = list(self.query(LazyMarkdown))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("virtual markdown query failed", exc_info=exc)
+            return
+        for view in markdown_views:
+            try:
+                view.schedule_sync()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("virtual markdown schedule failed", exc_info=exc)
 
     def on_click(self, event: events.Click) -> None:
         widget = event.widget
@@ -2553,6 +2581,7 @@ class AgentApp(App[None]):
         self._history.append(f"! {text}")
 
     def _add_answer(self, answer: str) -> None:
+        self._flush_live()
         if not answer.strip():
             self._clear_live()
             return
@@ -2722,41 +2751,186 @@ class AgentApp(App[None]):
     # ------------------------------------------------------------------ #
     # Streaming
     # ------------------------------------------------------------------ #
+    def _smooth_stream_enabled(self) -> bool:
+        if not getattr(self.config, "smooth_stream", True):
+            return False
+        if getattr(self.config, "reduced_motion", False):
+            return False
+        return getattr(self, "animation_level", "") != "none"
+
     def _schedule_live_refresh(self) -> None:
         if not self._live_refresh_pending:
             self._live_refresh_pending = True
             self.call_after_refresh(self._render_live)
 
+    def _ensure_live_timer(self) -> None:
+        if self._live_timer is not None or not self._live_stream.animating:
+            return
+        if not self._smooth_stream_enabled():
+            return
+        try:
+            self._live_timer = self.set_interval(
+                FRAME_INTERVAL, self._live_frame, name="live-stream")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("live frame timer unavailable", exc_info=exc)
+            self._live_timer = None
+            self._live_stream.flush()
+            self._schedule_live_refresh()
+
+    def _stop_live_timer(self) -> None:
+        timer = self._live_timer
+        self._live_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("swallowed exception", exc_info=exc)
+
+    def _live_frame(self) -> None:
+        if not self._live_stream.animating:
+            self._stop_live_timer()
+            return
+        now = time.monotonic()
+        # Coalesce animation frames against the measured render cost.  If a
+        # terminal/theme makes one update expensive, reveal fewer frames per
+        # second instead of queueing multi-hundred-ms stalls.  The pacing math
+        # uses elapsed time, so characters/sec stay constant.
+        if now < self._live_next_frame_at:
+            return
+        smooth = self._smooth_stream_enabled()
+        changed = self._live_stream.advance(now, smooth=smooth)
+        if changed:
+            self._schedule_live_refresh()
+        if not self._live_stream.animating:
+            self._stop_live_timer()
+
+    def _flush_live(self) -> None:
+        self._stop_live_timer()
+        changed = self._live_stream.flush()
+        self._live_text = self._live_stream.target_text()
+        if changed and self._live is not None:
+            self._render_live()
+
+    def _append_live_delta(self, piece: str) -> None:
+        if not piece:
+            return
+        old_text = self._live_stream.target_text()
+        smooth = self._smooth_stream_enabled()
+        self._live_stream.append_tail(
+            piece, now=time.monotonic(), smooth=smooth)
+        self._live_text = self._live_stream.target_text()
+        if self._live_text == old_text:
+            return
+        self._last_update_text = "writing answer"
+        self._schedule_live_refresh()
+        if self._live_stream.animating:
+            self._ensure_live_timer()
+        else:
+            self._stop_live_timer()
+
+    def _set_answer_segment(self, text: str, tps: Any = None) -> None:
+        text = str(text or "")
+        if not text:
+            # Steering clears any accepted prefix; an empty segment is
+            # authoritative, including when the row was only provisional.
+            self._clear_live()
+            return
+        old_text = self._live_stream.target_text()
+        smooth = self._smooth_stream_enabled()
+        self._live_stream.accept_segment(
+            text, now=time.monotonic(), tps=tps, smooth=smooth)
+        self._live_text = self._live_stream.target_text()
+        if self._live_text == old_text and not self._live_stream.animating:
+            return
+        self._last_update_text = "writing answer"
+        self._schedule_live_refresh()
+        if self._live_stream.animating:
+            self._ensure_live_timer()
+        else:
+            self._stop_live_timer()
+
     def _render_live(self) -> None:
+        started = time.perf_counter()
         self._live_refresh_pending = False
+        self._live_text = self._live_stream.target_text()
         prefix = self._live_text.lstrip()[:3]
         if not prefix or prefix.startswith(("```", "{")) or "```".startswith(prefix):
             return
         if self._live is None:
             self._start_live()
         if self._live is not None:
-            text = Text(self._live_text)
-            text.append("▍", style=self.current_theme.primary)
-            self._live.update(text)
+            if not self._smooth_stream_enabled():
+                self._live_stream.flush()
+            visible = self._live_stream.visible_text()
+            if len(visible) > PREVIEW_LIMIT:
+                # Bound the transient preview text as before. Don't roll the
+                # text under someone reading above.
+                if not self._view().following and self._live.content:
+                    return
+                visible = "…\n" + visible[-PREVIEW_LIMIT:]
+            try:
+                view = self._view()
+                width = view.content_size.width or view.size.width or 40
+            except Exception:
+                width = 40
+            if isinstance(self._live, LivePreview):
+                self._live.update_preview(
+                    visible, self.current_theme.primary, width=width)
+            else:
+                text = Text(visible)
+                text.append("▍", style=self.current_theme.primary)
+                self._live.update(text)
             self._scroll_if_sticky()
+        if self._live_timer is not None:
+            # Measure after the paint/layout refresh, then adapt smooth frame
+            # pacing to the observed cost.
+            self.call_after_refresh(self._measure_live_frame, started)
+
+    def _measure_live_frame(self, started: float) -> None:
+        elapsed = time.perf_counter() - started
+        self._live_render_cost = (
+            elapsed if self._live_render_cost <= 0
+            else 0.7 * self._live_render_cost + 0.3 * elapsed
+        )
+        # Keep at least a frame interval between rendered animation frames and
+        # scale back gracefully when rendering itself costs more than a frame.
+        self._live_next_frame_at = time.monotonic() + max(
+            FRAME_INTERVAL, self._live_render_cost * 1.5)
 
     def _clear_live(self, *, remove_row: bool = True) -> None:
+        self._stop_live_timer()
         if remove_row and self._live_row is not None:
             self._live_row.remove()
         self._live = None
         self._live_row = None
         self._live_text = ""
+        self._live_stream.clear()
 
     def _stream_reset(self) -> None:
-        """Discard provisional text and reasoning from a rejected attempt."""
-        self._clear_live()
+        """Roll back provisional text; keep accepted prefix, reset reasoning."""
+        smooth = self._smooth_stream_enabled()
+        old_text = self._live_stream.target_text()
+        old_visible = self._live_stream.visible_text()
+        self._live_stream.rollback_tail()
+        if not smooth:
+            self._live_stream.flush()
+        self._live_text = self._live_stream.target_text()
+        if not self._live_text:
+            self._clear_live()
+        else:
+            if self._live_stream.visible_text() != old_visible or self._live_text != old_text:
+                self._schedule_live_refresh()
+            if self._live_stream.animating:
+                self._ensure_live_timer()
+            else:
+                self._stop_live_timer()
         self._reset_reasoning()
 
     def _start_live(self) -> None:
         if self._live_row is not None:
             return
         self._end_activity()
-        self._live = Static("", classes="stream", markup=False)
+        self._live = LivePreview("", classes="stream", markup=False)
         self._live_row = AnswerBlock(self._live)
         self._add(self._live_row)
 
@@ -3009,7 +3183,8 @@ class AgentApp(App[None]):
     # Events from the agent
     # ------------------------------------------------------------------ #
     def _on_event(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "delta" and data.get("provisional"):
+        if (kind == "delta" and data.get("provisional")
+                and not data.get("answer_preview")):
             return
         if kind in {"tool_start", "progress", "final", "error"}:
             self._model_activity_text = ""
@@ -3023,7 +3198,7 @@ class AgentApp(App[None]):
             handler(self, data)
         if kind == "model_activity":
             self._update_run_indicator()
-        elif kind not in {"delta", "reasoning"}:
+        elif kind not in {"delta", "answer_segment", "reasoning"}:
             # Streaming rows already coalesce their own updates per frame.
             self._refresh()
 
@@ -3463,8 +3638,7 @@ class AgentApp(App[None]):
         self._search_index = 0
         self._hide_suggestions()
         self._tools.clear()
-        self._live = None
-        self._live_row = None
+        self._clear_live(remove_row=False)
         self._activity = None
         if self._approval_event is not None:
             self._resolve_permission("d")

@@ -66,7 +66,9 @@ Log "Using $(Invoke-Py @('--version') 2>$null)"
 
 # ----------------------------------------------------------------- source ---
 $marker = Join-Path $InstallDir ".ember-install"
+$partialMarker = Join-Path $InstallDir ".ember-install.partial"
 if ((Test-Path -LiteralPath $InstallDir) -and !(Test-Path -LiteralPath $marker) -and
+    !(Test-Path -LiteralPath $partialMarker) -and
     !(Test-Path -LiteralPath (Join-Path $InstallDir "my_agent\main.py")) -and
     (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1)) {
     Die "$InstallDir already exists and is not an Ember installation. Choose another folder with EMBER_INSTALL_DIR."
@@ -108,17 +110,53 @@ if (!(Test-Path -LiteralPath (Join-Path $source "pyproject.toml")) -or
     Die "Downloaded source is missing Ember package files."
 }
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-if (!(Test-Path -LiteralPath $marker)) { New-Item -ItemType File -Path $marker | Out-Null }
+if (!(Test-Path -LiteralPath $partialMarker)) { New-Item -ItemType File -Path $partialMarker | Out-Null }
 
 # ------------------------------------------------------------------- venv ---
-if (-not (Test-Path $VenvPython)) {
-    Log "Creating virtual environment ..."
+function Test-VenvReady {
+    if (-not (Test-Path -LiteralPath (Join-Path $Venv "pyvenv.cfg"))) { return $false }
+    if (-not (Test-Path -LiteralPath $VenvPython)) { return $false }
+    try {
+        # Verify the interpreter belongs to this venv (not the host) and has pip.
+        & $VenvPython -c "import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        & $VenvPython -m pip --version 2>$null | Out-Null
+        return $LASTEXITCODE -eq 0
+    } catch { return $false }
+}
+# Refuse a linked/reparse .venv before any readiness probe can execute through it.
+$venvItem = Get-Item -LiteralPath $Venv -Force -ErrorAction SilentlyContinue
+if ($venvItem -and (($venvItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    Die "$Venv is a symlink or reparse point; refusing to modify or follow it. Move it aside and re-run."
+}
+if (-not (Test-VenvReady)) {
+    if ($venvItem) {
+        if (-not $venvItem.PSIsContainer) {
+            Die "$Venv exists but is not a directory; refusing to modify it. Move it aside and re-run."
+        }
+        $venvHasPython = Test-Path -LiteralPath $VenvPython
+        $venvHasConfig = Test-Path -LiteralPath (Join-Path $Venv "pyvenv.cfg")
+        $venvEmpty = -not (Get-ChildItem -LiteralPath $Venv -Force | Select-Object -First 1)
+        if (-not ($venvHasPython -or $venvHasConfig -or $venvEmpty)) {
+            Die "$Venv exists but is not a recognizable virtual environment; refusing to modify it. Move it aside and re-run."
+        }
+        # Repair in place without --clear so unrelated files and any previous
+        # environment contents are preserved if creation fails.
+        Log "Existing virtual environment is incomplete; repairing in place ..."
+    } else {
+        Log "Creating virtual environment ..."
+    }
     Invoke-Py @("-m", "venv", $Venv)
-    if ($LASTEXITCODE -ne 0) { Die "Creating the virtual environment failed (see output above)." }
+    if ($LASTEXITCODE -ne 0) {
+        Die "Creating or repairing the virtual environment failed (see output above). Install Python's venv/ensurepip support and re-run; existing files in $Venv were left in place."
+    }
+    if (-not (Test-VenvReady)) {
+        Die "The virtual environment at $Venv is missing pip or unusable. Install Python's venv/ensurepip support and re-run; existing files in $Venv were left in place."
+    }
 }
 Log "Installing Ember (this can take a minute) ..."
 & $VenvPython -m pip install --quiet $source
-if ($LASTEXITCODE -ne 0) { Die "Installing Ember failed (see output above)." }
+if ($LASTEXITCODE -ne 0) { Die "Installing Ember failed (see output above). Existing settings are kept; re-run this installer to retry." }
 
 $envExample = Join-Path $source ".env.example"
 $envFile = Join-Path $InstallDir ".env"
@@ -153,6 +191,8 @@ if ($LASTEXITCODE -ne 0) { Die "Ember verification failed." }
 if ($RepoUrl -ceq $DefaultRepo -and "$version " -notlike "Ember $($Tag.Substring(1)) *") {
     Die "Expected Ember $Tag; check the downloaded package."
 }
+if (!(Test-Path -LiteralPath $marker)) { New-Item -ItemType File -Path $marker | Out-Null }
+Remove-Item -LiteralPath $partialMarker -Force -ErrorAction SilentlyContinue
 
 # ------------------------------------------------------------------- PATH ---
 $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")

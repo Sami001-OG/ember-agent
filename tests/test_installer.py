@@ -44,19 +44,37 @@ if name == "curl":
     shutil.copyfile(os.environ["ARCHIVE"], args[args.index("-o")+1])
     raise SystemExit(0)
 # python3 / python stub
+in_venv = ".venv" in os.path.abspath(sys.argv[0]).split(os.sep)
 if args == ["--version"]:
     print("Python 3.11.9")
 elif args and args[0] == "-c":
     raise SystemExit(0)  # version_info probe passes
 elif args[:2] == ["-m", "venv"]:
-    bindir = os.path.join(args[2], "bin")
+    venv_dir = args[2]
+    bindir = os.path.join(venv_dir, "bin")
+    if os.getenv("FAIL_VENV"):
+        os.makedirs(bindir, exist_ok=True)
+        print("The virtual environment was not created successfully because ensurepip is not available.", file=sys.stderr)
+        raise SystemExit(1)
     os.makedirs(bindir, exist_ok=True)
     src = os.path.abspath(__file__)
     for tool in ("python", "pip", "ember"):
         dst = os.path.join(bindir, tool)
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o755)
+    with open(os.path.join(venv_dir, "pyvenv.cfg"), "w") as fh:
+        fh.write("home = stub\n")
 elif args[:2] == ["-m", "pip"]:
+    if not in_venv:
+        open(os.path.join(os.environ["HOME"], "host-pip-used"), "w").close()
+        print("host pip must not be used", file=sys.stderr)
+        raise SystemExit(1)
+    if "--version" in args:
+        print("pip 24.0 (stub)")
+        raise SystemExit(0)
+    if os.getenv("FAIL_PIP"):
+        print("simulated pip failure", file=sys.stderr)
+        raise SystemExit(1)
     assert os.path.isfile(os.path.join(args[-1], "my_agent", "main.py"))
     assert not os.path.exists(os.path.join(args[-1], "partial"))
     raise SystemExit(0)
@@ -80,6 +98,13 @@ class InstallerStaticTests(unittest.TestCase):
         self.assertRegex(text, r"pip install[^\n]*\$SOURCE")
         self.assertIn("# ember-agent", text)          # PATH marker
         self.assertIn("--version", text)               # verification step
+        self.assertIn("pyvenv.cfg", text)
+        self.assertIn("venv_ok", text)
+        self.assertIn("repairing in place", text)
+        self.assertLess(text.index('if [ -L "$VENV" ]'), text.index("if ! venv_ok"))
+        self.assertNotRegex(text, r"-m\s+venv[^\n]*--clear")
+        self.assertNotIn('rm -rf -- "$VENV"', text)
+        self.assertIn(".ember-install.partial", text)
         self.assertIn(".env.example", text)
         # sudo may appear in advice strings, but the script must never run it.
         self.assertNotRegex(text, r"(?m)^[ \t]*sudo\s")
@@ -91,6 +116,14 @@ class InstallerStaticTests(unittest.TestCase):
         self.assertIn('"User"', text)                  # per-user PATH
         self.assertIn("Expand-Archive", text)          # no-git fallback
         self.assertIn("--version", text)
+        self.assertIn("pyvenv.cfg", text)
+        self.assertIn("Test-VenvReady", text)
+        self.assertIn("repairing in place", text)
+        self.assertIn("ReparsePoint", text)
+        self.assertLess(text.index("ReparsePoint"), text.index("if (-not (Test-VenvReady))"))
+        self.assertNotRegex(text, r'"-m",\s*"venv"[^\n]*--clear')
+        self.assertNotIn("Remove-Item -LiteralPath $Venv", text)
+        self.assertIn(".ember-install.partial", text)
         self.assertNotRegex(text, r"(?i)runas|start-process.*verb|require.*admin")
 
     def test_posix_installer_syntax(self) -> None:
@@ -192,6 +225,258 @@ class InstallerSandboxTests(unittest.TestCase):
             self.assertNotEqual(custom.returncode, 0)
             self.assertFalse((home / "archive-used").exists())
             self.assertEqual((install_dir / ".env").read_text(), "PERSONALITY=user\n")
+
+    def _sandbox(self, base: Path):
+        home = base / "home"
+        fakebin = base / "fakebin"
+        fixture = base / "fixture"
+        home.mkdir(); fakebin.mkdir(); fixture.mkdir()
+        (fixture / "pyproject.toml").write_text("[project]\nname='ember-agent'\n")
+        (fixture / "my_agent").mkdir()
+        (fixture / "my_agent" / "main.py").touch()
+        (fixture / ".env.example").write_text("# stub env\nNIM_API_KEY=\n")
+        for tool in ("python3", "git", "curl"):
+            _write_stub(fakebin, tool)
+        install_dir = home / "install dir"
+        bin_dir = home / "bin"
+        env = {
+            "HOME": str(home),
+            "SHELL": "/bin/bash",
+            "PATH": f"{fakebin}:{os.environ.get('PATH', '')}",
+            "EMBER_INSTALL_DIR": str(install_dir),
+            "EMBER_BIN_DIR": str(bin_dir),
+            "EMBER_FIXTURE": str(fixture),
+        }
+        return home, install_dir, bin_dir, env
+
+    def _write_incomplete_venv(self, install_dir: Path) -> Path:
+        venv = install_dir / ".venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /nonexistent\n")
+        (venv / "sentinel.txt").write_text("keep-me\n")
+        python = venv / "bin" / "python"
+        python.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if sys.argv[1:3] == ['-m', 'pip']:\n"
+            "    print('No module named pip', file=sys.stderr)\n"
+            "    raise SystemExit(1)\n"
+            "raise SystemExit(0)\n"
+        )
+        python.chmod(python.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return venv
+
+    def test_recovers_from_incomplete_venv_and_preserves_config(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        cases = (
+            ("legacy-marker", True, False, False),
+            ("interrupted-new-install", False, True, False),
+            ("legacy-unmarked-checkout", False, False, True),
+        )
+        for name, final_marker, partial_marker, legacy_main in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                home, install_dir, bin_dir, env = self._sandbox(base)
+                install_dir.mkdir()
+                if final_marker:
+                    (install_dir / ".ember-install").touch()
+                if partial_marker:
+                    (install_dir / ".ember-install.partial").touch()
+                if legacy_main:
+                    (install_dir / "my_agent").mkdir()
+                    (install_dir / "my_agent" / "main.py").write_text("# legacy checkout\n")
+                (install_dir / ".env").write_text("PERSONALITY=custom\n")
+                venv = self._write_incomplete_venv(install_dir)
+                run = subprocess.run(
+                    ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("incomplete; repairing in place", run.stdout)
+                self.assertEqual((venv / "sentinel.txt").read_text(), "keep-me\n")
+                self.assertTrue((venv / "bin" / "pip").is_file())
+                self.assertTrue((install_dir / ".ember-install").is_file())
+                self.assertFalse((install_dir / ".ember-install.partial").exists())
+                self.assertEqual((install_dir / ".env").read_text(), "PERSONALITY=custom\n")
+                if legacy_main:
+                    self.assertEqual((install_dir / "my_agent" / "main.py").read_text(),
+                                     "# legacy checkout\n")
+                self.assertFalse((home / "host-pip-used").exists())
+                self.assertTrue((bin_dir / "ember").is_file())
+
+    def test_failed_repair_preserves_sentinel_and_successful_retry(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            install_dir.mkdir()
+            (install_dir / "my_agent").mkdir()
+            (install_dir / "my_agent" / "main.py").write_text("# legacy checkout\n")
+            venv = self._write_incomplete_venv(install_dir)
+            env["FAIL_VENV"] = "1"
+            first = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(first.returncode, 0)
+            self.assertIn("venv/ensurepip", first.stderr)
+            self.assertIn("left in place", first.stderr)
+            self.assertEqual((venv / "sentinel.txt").read_text(), "keep-me\n")
+            self.assertTrue((venv / "bin" / "python").exists())
+            self.assertFalse((install_dir / ".ember-install").exists())
+            self.assertTrue((install_dir / ".ember-install.partial").exists())
+            self.assertFalse((bin_dir / "ember").exists())
+            self.assertFalse((home / "host-pip-used").exists())
+            env.pop("FAIL_VENV")
+            second = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertIn("incomplete; repairing in place", second.stdout)
+            self.assertEqual((venv / "sentinel.txt").read_text(), "keep-me\n")
+            self.assertTrue((venv / "bin" / "pip").is_file())
+            self.assertTrue((install_dir / ".ember-install").is_file())
+            self.assertFalse((install_dir / ".ember-install.partial").exists())
+            self.assertTrue((install_dir / "my_agent" / "main.py").is_file())
+            self.assertTrue((bin_dir / "ember").is_file())
+            self.assertFalse((home / "host-pip-used").exists())
+
+    def test_pip_failure_leaves_recoverable_state_and_marker_only_after_success(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            env["FAIL_PIP"] = "1"
+            first = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(first.returncode, 0)
+            self.assertFalse((install_dir / ".ember-install").exists())
+            self.assertTrue((install_dir / ".ember-install.partial").exists())
+            self.assertFalse((bin_dir / "ember").exists())
+            env.pop("FAIL_PIP")
+            second = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertNotIn("incomplete; repairing in place", second.stdout)
+            self.assertTrue((install_dir / ".ember-install").is_file())
+            self.assertFalse((install_dir / ".ember-install.partial").exists())
+            self.assertTrue((bin_dir / "ember").is_file())
+            self.assertTrue((install_dir / ".env").is_file())
+            self.assertFalse((home / "host-pip-used").exists())
+
+    def test_unrelated_directory_is_not_modified(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            install_dir.mkdir()
+            (install_dir / "notes.txt").write_text("keep me\n")
+            venv = self._write_incomplete_venv(install_dir)
+            run = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not an Ember installation", run.stderr)
+            self.assertEqual((install_dir / "notes.txt").read_text(), "keep me\n")
+            self.assertEqual((venv / "sentinel.txt").read_text(), "keep-me\n")
+            self.assertFalse((install_dir / ".ember-install").exists())
+            self.assertFalse((install_dir / ".ember-install.partial").exists())
+            self.assertFalse((bin_dir / "ember").exists())
+            self.assertFalse((home / "host-pip-used").exists())
+
+    def test_unrecognized_venv_directory_is_preserved(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            install_dir.mkdir()
+            (install_dir / ".ember-install").touch()
+            venv = install_dir / ".venv"
+            venv.mkdir()
+            (venv / "sentinel.txt").write_text("do not touch\n")
+            run = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a recognizable virtual environment", run.stderr)
+            self.assertIn("refusing to modify", run.stderr)
+            self.assertEqual((venv / "sentinel.txt").read_text(), "do not touch\n")
+            self.assertTrue(venv.is_dir())
+            self.assertFalse((bin_dir / "ember").exists())
+            self.assertFalse((home / "host-pip-used").exists())
+
+    def test_linked_ready_venv_is_not_invoked(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            install_dir.mkdir()
+            (install_dir / ".ember-install").touch()
+            external = base / "external ready venv"
+            (external / "bin").mkdir(parents=True)
+            (external / "pyvenv.cfg").write_text("home = /nonexistent\n")
+            (external / "sentinel.txt").write_text("ready keep\n")
+            invoked = base / "linked-python-invoked"
+            python = external / "bin" / "python"
+            python.write_text(
+                f"#!{sys.executable}\n"
+                "from pathlib import Path\n"
+                f"Path({str(invoked)!r}).write_text('invoked\\n')\n"
+                "raise SystemExit(0)\n"
+            )
+            python.chmod(python.stat().st_mode | stat.S_IXUSR)
+            (install_dir / ".venv").symlink_to(external, target_is_directory=True)
+            run = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("symlink", run.stderr)
+            self.assertIn("refusing to modify or follow", run.stderr)
+            self.assertFalse(invoked.exists(), "linked venv python was invoked")
+            self.assertTrue((install_dir / ".venv").is_symlink())
+            self.assertEqual((external / "sentinel.txt").read_text(), "ready keep\n")
+            self.assertFalse((bin_dir / "ember").exists())
+            self.assertFalse((home / "host-pip-used").exists())
+
+    def test_linked_venv_is_not_followed_or_modified(self) -> None:
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, install_dir, bin_dir, env = self._sandbox(base)
+            install_dir.mkdir()
+            (install_dir / ".ember-install").touch()
+            external = base / "external venv"
+            (external / "bin").mkdir(parents=True)
+            (external / "pyvenv.cfg").write_text("home = /nonexistent\n")
+            (external / "sentinel.txt").write_text("external keep\n")
+            python = external / "bin" / "python"
+            python.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if sys.argv[1:3] == ['-m', 'pip']:\n"
+                "    raise SystemExit(1)\n"
+                "raise SystemExit(0)\n"
+            )
+            python.chmod(python.stat().st_mode | stat.S_IXUSR)
+            (install_dir / ".venv").symlink_to(external, target_is_directory=True)
+            run = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], env=env, cwd=base,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("symlink", run.stderr)
+            self.assertIn("refusing to modify or follow", run.stderr)
+            self.assertTrue((install_dir / ".venv").is_symlink())
+            self.assertEqual((external / "sentinel.txt").read_text(), "external keep\n")
+            self.assertTrue((external / "bin" / "python").exists())
+            self.assertFalse((bin_dir / "ember").exists())
+            self.assertFalse((home / "host-pip-used").exists())
 
 
 if __name__ == "__main__":

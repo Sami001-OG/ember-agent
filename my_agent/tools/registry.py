@@ -145,8 +145,15 @@ def schemas(toolsets: set[str] | None = None,
             config: Config | None = None) -> list[dict[str, Any]]:
     tools = enabled(toolsets)
     if config is not None and getattr(config, "tool_catalog_mode", "all") == "deferred":
-        from .catalog import DIRECT_TOOLS
+        from .catalog import CONTROL_TOOLS, DIRECT_TOOLS
         tools = [t for t in tools if t.name in DIRECT_TOOLS]
+        # Catalog controls are infrastructure: keep them available in deferred
+        # mode when any toolset is enabled, even if core itself is disabled.
+        if toolsets is None or "all" in toolsets or toolsets:
+            present = {t.name for t in tools}
+            tools.extend(t for t in enabled()
+                         if t.name in CONTROL_TOOLS and t.name not in present)
+            tools.sort(key=lambda t: t.name)
     return [t.schema() for t in tools]
 
 

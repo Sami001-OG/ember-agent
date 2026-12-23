@@ -190,7 +190,7 @@ class MechanismTests(unittest.TestCase):
             ChatResponse("delegating", [ToolCall(
                 "call-1", "delegate_task", json.dumps({"goal": "compute 8*7"}))], {}),
             ChatResponse("parent done", [], {}),
-        ], workspace_lease=True)
+        ], workspace_lease=True, toolsets={"core", "intel"})
 
         class SubLLM:
             def __init__(self, config):

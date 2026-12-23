@@ -2189,6 +2189,10 @@ class LLM:
                 if isinstance(item, dict) and item.get("type") == "function_call":
                     update_call(find_call(event, item), item, final=True)
                     progress.update("Receiving tool call")
+        else:
+            # EOF alone is not a completion. Only a terminal event or an
+            # explicit gateway [DONE] may commit the current segment.
+            raise StreamInterrupted("missing completion marker", raw_usage)
         if completed_raw is not None:
             failed_info = _error_envelope(completed_raw)
             if failed_info is not None:
@@ -2208,6 +2212,9 @@ class LLM:
                 raise _error_event_exception(
                     info, raw_usage, retry_after=retry_after)
             usage = parsed["usage"]
+            if parsed["finish_reason"] == "length" and (calls_by_index or parsed["tool_calls"]):
+                return ChatResponse("", usage=usage, finish_reason="length",
+                                    tool_output_truncated=True)
             calls = [
                 ToolCall(id=item["id"], name=item["name"],
                          arguments=item["arguments"])
@@ -2409,6 +2416,8 @@ class LLM:
             if not isinstance(choices, list) or not isinstance(choices[0], dict):
                 raise StreamInterrupted("invalid choice", usage)
             reason = choices[0].get("finish_reason")
+            if reason == "max_tokens":
+                reason = "length"
             if reason:
                 if finish_reason and reason != finish_reason:
                     raise StreamInterrupted("conflicting finish reasons", usage)

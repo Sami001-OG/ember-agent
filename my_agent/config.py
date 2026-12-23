@@ -30,6 +30,7 @@ del _install_dir_raw
 PROJECT_ROOT = Path(os.getenv("EMBER_PROJECT_ROOT") or Path.cwd()).resolve()
 DEFAULT_HOOKS_DIR = PROJECT_ROOT / ".agent_hooks"
 DEFAULT_MAX_TOKENS = 4096
+ANSWER_CONTINUATION_CHAR_LIMIT = 262_144
 
 _loaded_env_files: set[Path] = set()
 
@@ -115,6 +116,8 @@ class Config:
     # Interactive mode: the model, not the harness, chooses its workflow.
     model_led: bool = False
     max_tokens: int | None = _int("MAX_TOKENS", 0) or None
+    max_answer_segments: int = _int("MAX_ANSWER_SEGMENTS", 3)
+    smooth_stream: bool = os.getenv("SMOOTH_STREAM", "1").lower() not in {"0", "false", "no"}
     max_steps: int = _int("MAX_STEPS", 0)
     step_checkpoint_fraction: float = _float("STEP_CHECKPOINT_FRACTION", 0.8)
     max_repair_attempts: int = _int("MAX_REPAIR_ATTEMPTS", 3)

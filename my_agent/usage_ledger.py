@@ -20,6 +20,22 @@ from .tools.common import atomic_write_text
 
 _lock = threading.Lock()
 MAX_LEDGER_BYTES = 5_000_000
+_MAX_TOKEN_COUNT = 2**63 - 1
+
+
+def _ledger_token(value: Any) -> int | None:
+    """Keep measured token counts (including zero), never a missing field."""
+    return value if type(value) is int and 0 <= value <= _MAX_TOKEN_COUNT else None
+
+
+def _nonnegative_cost(value: Any) -> float | None:
+    if type(value) not in (int, float) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def ledger_path(config: Any) -> Path:
@@ -95,10 +111,51 @@ def record_turn(config: Any, session_id: str, model: str,
                 retries: int = 0, duration: float = 0.0,
                 trajectory: dict[str, Any] | None = None,
                 now: float | None = None, turn_id: str | None = None) -> None:
-    if not any(isinstance(value, (int, float)) for value in delta.values()):
+    if not any(type(value) in (int, float) and not isinstance(value, bool)
+               for value in delta.values()):
         return
     now = time.time() if now is None else float(now)
-    cost = cost_breakdown(delta, model)
+    try:
+        breakdown = cost_breakdown(delta, model)
+    except (TypeError, ValueError, OverflowError):
+        breakdown = {"known": False, "total": None, "source": "unknown",
+                     "reported": 0.0, "estimated": 0.0}
+    token = {key: _ledger_token(delta.get(key)) for key in (
+        "prompt_tokens", "cached_tokens", "completion_tokens",
+        "reasoning_tokens")}
+    token_complete = (token["prompt_tokens"] is not None
+                      and token["completion_tokens"] is not None)
+    aggregate_cost = ("_cost_unknown_calls" in delta
+                      or any(str(key).startswith("_cost_") for key in delta))
+    reported = _nonnegative_cost(breakdown.get("reported")) or 0.0
+    estimated = _nonnegative_cost(breakdown.get("estimated")) or 0.0
+    if aggregate_cost:
+        # Graph deltas already classify per-call cost completeness.
+        usage_complete = bool(
+            token_complete and not delta.get("_usage_incomplete_calls"))
+        cost_total = _nonnegative_cost(breakdown.get("total"))
+        cost_source = (str(breakdown.get("source") or "unknown")
+                       if cost_total is not None else "unknown")
+    else:
+        usage_complete = token_complete
+        provider_cost = _nonnegative_cost(delta.get("provider_cost_usd"))
+        if provider_cost is not None:
+            cost_total = provider_cost
+            cost_source = "reported"
+            reported = provider_cost
+            estimated = 0.0
+        elif token_complete:
+            cost_total = _nonnegative_cost(breakdown.get("total"))
+            cost_source = (str(breakdown.get("source") or "unknown")
+                           if cost_total is not None else "unknown")
+        else:
+            # Incomplete tokens make the total unknown, but the priced subset
+            # is still a known lower bound for budget/session accounting.
+            cost_total = None
+            cost_source = "unknown"
+            estimated = _nonnegative_cost(breakdown.get("total"))
+            if estimated is None:
+                estimated = _nonnegative_cost(breakdown.get("estimated")) or 0.0
     entry = {
         "id": uuid.uuid4().hex,
         "turn_id": turn_id,
@@ -106,14 +163,15 @@ def record_turn(config: Any, session_id: str, model: str,
         "session": session_id,
         "model": model,
         "steps": steps,
-        "prompt_tokens": int(delta.get("prompt_tokens") or 0),
-        "cached_tokens": int(delta.get("cached_tokens") or 0),
-        "completion_tokens": int(delta.get("completion_tokens") or 0),
-        "reasoning_tokens": int(delta.get("reasoning_tokens") or 0),
-        "cost": cost["total"],
-        "cost_source": cost["source"],
-        "reported_cost": cost["reported"],
-        "estimated_cost": cost["estimated"],
+        "prompt_tokens": token["prompt_tokens"],
+        "cached_tokens": token["cached_tokens"],
+        "completion_tokens": token["completion_tokens"],
+        "reasoning_tokens": token["reasoning_tokens"],
+        "usage_complete": usage_complete,
+        "cost": cost_total,
+        "cost_source": cost_source,
+        "reported_cost": reported,
+        "estimated_cost": estimated,
         "retries": int(retries),
         "duration": round(float(duration), 3),
         "trajectory": dict(trajectory or {}),
@@ -263,8 +321,9 @@ def session_spend(config: Any, session_id: str,
                 diffs += max(0.0, float(cost) - by_turn[str(receipt_id)])
         elif known_cost:
             fallback += float(cost)
-        elif receipt.get("tokens") or (
-                receipt.get("steps") and receipt.get("outcome") == "error"):
+        else:
+            # A missing cost is unknown even when its token count is zero or
+            # the turn ended nominally; never reload it as known zero spend.
             complete = False
     # Old ledger rows lack join IDs. Their receipts may overlap, so don't
     # add both subtotals when we can't establish that they're disjoint.
@@ -282,10 +341,13 @@ def summarize(config: Any, days: int = 0,
     totals: dict[str, float] = {"turns": 0, "steps": 0, "prompt_tokens": 0,
                                 "cached_tokens": 0, "completion_tokens": 0,
                                 "cost": 0.0, "retries": 0,
-                                "unknown_cost_turns": 0, "reported_cost": 0.0,
+                                "unknown_cost_turns": 0,
+                                "unknown_token_turns": 0,
+                                "reported_cost": 0.0,
                                 "estimated_cost": 0.0, "legacy_cost": 0.0}
     turns: set[str] = set()
     unknown_turns: set[str] = set()
+    unknown_token_turns: set[str] = set()
     for index, row in enumerate(rows):
         turn_id = str(row.get("turn_id") or f"legacy:{index}")
         if turn_id not in turns:
@@ -295,8 +357,16 @@ def summarize(config: Any, days: int = 0,
         model = str(row.get("model") or "unknown")
         slot = by_model.setdefault(model, {
             "turns": 0, "prompt_tokens": 0, "cached_tokens": 0,
-            "completion_tokens": 0, "cost": 0.0, "unknown_cost_turns": 0})
+            "completion_tokens": 0, "cost": 0.0, "unknown_cost_turns": 0,
+            "unknown_token_turns": 0})
         slot["turns"] += 1
+        tokens_complete = (
+            row.get("usage_complete") is not False
+            and _ledger_token(row.get("prompt_tokens")) is not None
+            and _ledger_token(row.get("completion_tokens")) is not None)
+        if not tokens_complete:
+            slot["unknown_token_turns"] += 1
+            unknown_token_turns.add(turn_id)
         slot["prompt_tokens"] += float(row.get("prompt_tokens") or 0)
         slot["cached_tokens"] += float(row.get("cached_tokens") or 0)
         slot["completion_tokens"] += float(row.get("completion_tokens") or 0)
@@ -320,6 +390,7 @@ def summarize(config: Any, days: int = 0,
             totals["legacy_cost"] += float(cost)
     totals["turns"] = len(turns)
     totals["unknown_cost_turns"] = len(unknown_turns)
+    totals["unknown_token_turns"] = len(unknown_token_turns)
     from .variance import report as variance_report
     return {"days": days or "all", "totals": totals, "models": by_model,
             "variance": variance_report(rows, float(getattr(

@@ -316,6 +316,15 @@ Ember reads `.env` in the launch directory. Start with just the settings you nee
 | Connectivity | `LLM_MAX_RETRIES`, `LLM_CONNECT_TIMEOUT`, `LLM_READ_TIMEOUT`, `LLM_REQUEST_TIMEOUT` |
 | Storage | `AGENT_SESSION_DIR`, `AGENT_MEMORY_FILE`, `AGENT_STATE_DIR`, `SESSION_RETENTION_DAYS`, `SESSION_MAX_COUNT` |
 
+When a provider explicitly cuts off plain text at its output limit, Ember
+continues in a tool-free request and joins the segments into one answer.
+`MAX_ANSWER_SEGMENTS=3` counts the first request (1 disables continuation,
+32 maximum). Each continuation uses a step and can incur input and output
+charges. Turn budgets and context limits still apply; Ember stops requesting
+more after 262,144 characters and labels unfinished answers as partial.
+Normal stops do not trigger another request. Exact counts still depend on
+the model. Set `SMOOTH_STREAM=0` for immediate terminal preview updates.
+
 `LLM_MAX_RETRIES` counts **total attempts per request**, including the first.
 The default is three attempts. When unset, TokenRouter's
 `deepseek/deepseek-v4.1-flash-1214-free` route can use up to six attempts

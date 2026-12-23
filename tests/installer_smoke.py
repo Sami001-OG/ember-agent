@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -36,16 +38,19 @@ def main():
                     "EMBER_PROJECT_ROOT", "AGENT_WORKDIR", "PYTHONPATH"):
             env.pop(key, None)
         windows = os.name == "nt"
-        script = (ROOT / ("install.ps1" if windows else "install.sh")).read_text()
+        base_script = (ROOT / ("install.ps1" if windows else "install.sh")).read_text()
         launcher = bin_dir / ("ember.cmd" if windows else "ember")
-        for fallback in (False, True):
+
+        def run_installer(fallback: bool) -> None:
+            script = base_script
+            if fallback:
+                archive = root / ("source.zip" if windows else "source.tar.gz")
+                subprocess.run(["git", "archive", "--prefix=release/", "-o", str(archive),
+                                "HEAD"], cwd=ROOT, check=True)
+                env["TEST_ARCHIVE"] = str(archive)
             if windows:
                 prefix = ""
                 if fallback:
-                    archive = root / "source.zip"
-                    subprocess.run(["git", "archive", "--prefix=release/", "-o", str(archive),
-                                    "HEAD"], cwd=ROOT, check=True)
-                    env["TEST_ARCHIVE"] = str(archive)
                     prefix = """
 function git { throw "Simulated clone failure" }
 function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
@@ -62,10 +67,6 @@ function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
             else:
                 cmd = ["bash"]
                 if fallback:
-                    archive = root / "source.tar.gz"
-                    subprocess.run(["git", "archive", "--prefix=release/", "-o", str(archive),
-                                    "HEAD"], cwd=ROOT, check=True)
-                    env["TEST_ARCHIVE"] = str(archive)
                     script = f'''
 git() {{ return 1; }}
 curl() {{
@@ -74,6 +75,9 @@ curl() {{
 }}
 ''' + script
             subprocess.run(cmd, cwd=work, env=env, input=script, text=True, check=True)
+
+        for fallback in (False, True):
+            run_installer(fallback)
             if not fallback:
                 assert (install / ".env").is_file()
                 (install / ".env").write_text("MAX_STEPS=137\n")
@@ -86,6 +90,33 @@ curl() {{
             assert Path(config["workdir"]).resolve() == work
             assert (install / ".env").read_text() == "MAX_STEPS=137\n"
             print(f"Verified {tag} (archive fallback: {fallback})")
+
+        # Simulate an interrupted venv creation: python exists but pip is missing.
+        # The installer must detect the incomplete env, recreate only the managed
+        # venv, and preserve the existing marker/launcher/config on retry.
+        shutil.rmtree(install / ".venv")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(install / ".venv")],
+                       check=True)
+        sentinel = install / ".venv" / "sentinel.txt"
+        sentinel.write_text("preserve me\n")
+        venv_python = install / ".venv" / ("Scripts/python.exe" if windows else "bin/python")
+        probe = subprocess.run([str(venv_python), "-m", "pip", "--version"],
+                               capture_output=True, text=True)
+        assert probe.returncode != 0, "expected a venv without pip"
+        run_installer(False)
+        assert sentinel.read_text() == "preserve me\n", "in-place repair lost sentinel file"
+        runtime = env.copy()
+        runtime.pop("EMBER_INSTALL_DIR")
+        result = subprocess.check_output([str(launcher), "config"], env=runtime, cwd=work,
+                                         text=True)
+        config = json.loads(result)
+        assert config["max_steps"] == 137
+        assert (install / ".env").read_text() == "MAX_STEPS=137\n"
+        assert (install / ".ember-install").is_file()
+        assert not (install / ".ember-install.partial").exists()
+        assert subprocess.run([str(venv_python), "-m", "pip", "--version"],
+                              capture_output=True).returncode == 0
+        print(f"Recovered incomplete venv {tag} (pip missing)")
 
 
 if __name__ == "__main__":

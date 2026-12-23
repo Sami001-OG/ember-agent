@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 import inspect
 import json
+import math
 from contextlib import nullcontext
 import os
 import re
@@ -29,7 +30,7 @@ import httpx
 from . import calibration, planner
 from . import llm as provider_llm
 from .checkpoint import CheckpointStore
-from .config import DEFAULT_HOOKS_DIR, DEFAULT_MAX_TOKENS, Config
+from .config import ANSWER_CONTINUATION_CHAR_LIMIT, DEFAULT_HOOKS_DIR, DEFAULT_MAX_TOKENS, Config
 from .cron import CronStore
 from .context import ContextManager
 from .formatter import format_file
@@ -204,7 +205,9 @@ def is_social_message(goal: str) -> bool:
 
 
 _RUN_CHECKS = re.compile(
-    r"\brun\b[^.!?]{0,80}?\b(?:checks?|tests?|test suite|verify|verification)\b",
+    r"\brun\b[^.!?]{0,80}?\b(?:checks?|tests?|test suite|verify|verification)\b"
+    r"|^\s*(?:please\s+)?verify\b[^.!?]{0,80}?"
+    r"\b(?:project|workspace|implementation|code|build|checks?|tests?)\b",
     re.IGNORECASE)
 _CHECKS_PROHIBITED = re.compile(
     r"\bread[-\s]?only\b"
@@ -214,14 +217,92 @@ _CHECKS_PROHIBITED = re.compile(
     r"\b(?:checks?|tests?|verify|verification)\b"
     r"|\bno\s+(?:tests?|checks?|verification)\b",
     re.IGNORECASE)
+_READ_ONLY_GOAL = re.compile(
+    r"\bread[-\s]?only\b"
+    r"|\b(?:do not|don'?t|never)\s+"
+    r"(?:edit|modify|change|write|create|delete|remove|patch)\s+"
+    r"(?:anything|any\s+files?|the\s+(?:workspace|project|code(?:base)?|"
+    r"repository|repo|files?))\b"
+    r"|\bno\s+(?:workspace\s+)?(?:edits?|changes?|writes?)\b",
+    re.IGNORECASE)
+_BARE_WORK_VERB = re.compile(
+    r"^\s*(?:please\s+|(?:can|could|would)\s+you\s+)?"
+    r"(?:implement|fix|repair|refactor|rewrite|scaffold|patch)\b",
+    re.IGNORECASE)
+_WORK_VERB = re.compile(
+    r"\b(?:implement|build|create|fix|repair|refactor|rewrite|scaffold|"
+    r"write|edit|modify|update|change|delete|remove|rename|move|copy|"
+    r"patch|apply|generate|save|append|replace|add|make)\b",
+    re.IGNORECASE)
+_WORK_TARGET = re.compile(
+    r"(?:[\w./~-]+/[A-Za-z0-9_.-]+|\b[\w-]+\.[A-Za-z0-9]{1,8}\b|"
+    r"\b(?:app|application|code|codebase|project|repo|repository|workspace|"
+    r"file|files|directory|folder|script|program|module|package|library|"
+    r"implementation|function|class|method|api|cli|game|website|page|html|"
+    r"wallpaper|tests?|test\s+suite|readme|config)\b)",
+    re.IGNORECASE)
+_ABSTRACT_DELIVERABLE = re.compile(
+    r"\b(?:description|explanation|summary|overview|plan|proposal|analysis|"
+    r"assessment|review|poem|story|haiku|joke|song|essay|letter|"
+    r"limerick|documentation)\b",
+    re.IGNORECASE)
+_CONCRETE_FILE = re.compile(
+    r"[\w./~-]+/[A-Za-z0-9_.-]+|\b[\w-]+\.[A-Za-z0-9]{1,8}\b")
+_CHAT_EXPLAIN_PREFIX = re.compile(
+    r"^\s*(?:(?:please\s+)?(?:can|could|would|will)\s+you\s+)?(?:"
+    r"explain\b|describe\b|teach me\b|walk me through\b|summari[sz]e\b|"
+    r"compare\b|show\s+(?:me\s+)?(?:an?\s+)?(?:example|sample)\b|"
+    r"tell me\s+(?:how|about|what|why|whether)\b|"
+    r"how\s+(?:do|does|can|could|should|would|to)\b|"
+    r"what\s+(?:does|do|is|are|can|should|would)\b|"
+    r"why\s+(?:does|do|is|are|did|can|would|should)\b|"
+    r"when\s+(?:do|does|should|is|to)\b|"
+    r"where\s+(?:do|does|is|can|should)\b|"
+    r"which\b)",
+    re.IGNORECASE)
+_IMPERATIVE_FOLLOWUP = re.compile(
+    r"(?:(?:^|[.!?;]\s*)|\b(?:and(?:\s+then)?|then|also|but)\s+"
+    r"(?:please\s+)?)"
+    r"(?:implement|build|create|write|fix|repair|refactor|rewrite|scaffold|"
+    r"edit|modify|update|change|delete|remove|rename|move|copy|patch|apply|"
+    r"generate|save|append|replace|add|make|run|execute|perform|verify)\b",
+    re.IGNORECASE)
+
+
+def _is_explanatory_chat(goal: str) -> bool:
+    """True for how-to/explanation questions without a follow-up imperative."""
+    text = str(goal or "").strip()
+    if not text or not _CHAT_EXPLAIN_PREFIX.match(text):
+        return False
+    return not _IMPERATIVE_FOLLOWUP.search(text)
 
 
 def _requests_project_checks(goal: str) -> bool:
     """True when the goal explicitly asks to run project checks, unless prohibited."""
     text = str(goal or "")
-    if _CHECKS_PROHIBITED.search(text):
+    if _CHECKS_PROHIBITED.search(text) or _is_explanatory_chat(text):
         return False
     return bool(_RUN_CHECKS.search(text) or tests_are_acceptance(text))
+
+
+def _goal_requires_workspace_change(goal: str) -> bool:
+    """True for non-chat goals that request implementation or file work."""
+    text = str(goal or "").strip()
+    if not text or is_social_message(text) or _is_explanatory_chat(text):
+        return False
+    # Fenced code is content to discuss, not a destination to write. A
+    # concrete destination outside a fence overrides the chat-intent route.
+    prose = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    concrete_file = bool(_CONCRETE_FILE.search(prose))
+    if is_self_contained(text) and not concrete_file:
+        return False
+    if _READ_ONLY_GOAL.search(text):
+        return False
+    if _ABSTRACT_DELIVERABLE.search(text) and not concrete_file:
+        return False
+    if tests_are_acceptance(text) or _BARE_WORK_VERB.match(text):
+        return True
+    return bool(_WORK_VERB.search(prose) and _WORK_TARGET.search(prose))
 
 
 def _progress_note(text: str, limit: int = 280) -> str:
@@ -360,7 +441,44 @@ def _valid_usage_measurement(usage: Any) -> bool:
         value = usage.get(key)
         if value is not None and not _valid_token_count(value):
             return False
-    return prompt + completion <= _MAX_USAGE_TOKENS and prompt + completion > 0
+    return prompt + completion <= _MAX_USAGE_TOKENS
+
+
+def _authoritative_provider_cost(usage: Any) -> float | None:
+    """Return an explicit provider-reported USD cost, including a valid zero."""
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("provider_cost_usd")
+    if (type(value) not in (int, float) or isinstance(value, bool)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _usage_lower_bound_cost(usage: Any, model: str) -> float | None:
+    """Price only the valid token counts present in an incomplete measurement."""
+    if not isinstance(usage, dict):
+        return None
+    cleaned = {
+        key: usage.get(key) for key in (
+            "prompt_tokens", "input_tokens", "completion_tokens",
+            "output_tokens", "cached_tokens", "reasoning_tokens")
+        if _valid_token_count(usage.get(key))
+    }
+    if not cleaned:
+        return None
+    try:
+        breakdown = cost_breakdown(cleaned, model)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    total = breakdown.get("total")
+    if not breakdown.get("known") or type(total) not in (int, float):
+        return None
+    value = float(total)
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def _usage_tokens_total(per_model: dict[str, dict[str, Any]]) -> int | None:
@@ -374,6 +492,31 @@ def _usage_tokens_total(per_model: dict[str, dict[str, Any]]) -> int | None:
             if total > _MAX_USAGE_TOKENS:
                 return None
     return total
+
+
+def _usage_delta(values: dict[str, Any],
+                 before: dict[str, Any]) -> dict[str, Any]:
+    """Numeric per-model delta preserving integer token measurements."""
+    delta = {
+        key: value - before.get(key, 0)
+        for key, value in values.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        and value != before.get(key, 0)
+    }
+    if not delta:
+        return {}
+    # A measured zero token count has no numeric delta. Keep observed token
+    # fields when their call marker changed, without inventing omitted fields.
+    for key in ("prompt_tokens", "completion_tokens",
+                "cached_tokens", "reasoning_tokens"):
+        seen = f"_seen_{key}_calls"
+        value = values.get(key)
+        if (values.get(seen, 0) != before.get(seen, 0)
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)):
+            delta[key] = value - before.get(key, 0)
+    delta.setdefault("_cost_unknown_calls", 0)
+    return delta
 
 
 def _calibration_route(config: Any) -> str:
@@ -756,6 +899,7 @@ class Agent:
         self.last_turn_cost_source = "unknown"
         self.last_limit: dict[str, Any] | None = None
         self.output_tokens_per_second = None
+        self._partial_answer = False
         self.steps = 0
         if self._pending_tool_calls:
             # A previous turn was interrupted between an assistant call and
@@ -804,7 +948,7 @@ class Agent:
 
         def save_receipt(answer: str, metrics: dict[str, Any]) -> None:
             self.session.record_ui_turn({
-                **metrics, "id": turn_id, "answer": scrub(answer)[:16_000],
+                **metrics, "id": turn_id, "answer": scrub(answer),
                 "milestones": presentation.milestones,
                 "checks": presentation.checks[:12],
             })
@@ -842,7 +986,7 @@ class Agent:
                     save_receipt("Interrupted by user." if interrupted else
                                  "Turn stopped with an unexpected error.", result())
                     raise
-                if self.outcome != "complete" and completion_claim(answer[:280]):
+                if self.outcome != "complete" and not self._partial_answer and completion_claim(answer[:280]):
                     answer = ("Ember stopped without accepting the model's completion "
                               f"claim. Turn outcome: {self.outcome.replace('_', ' ')}.")
                 if (not show_verdict and self.ledger is not None
@@ -856,8 +1000,9 @@ class Agent:
             answer = str(exc)
             metrics = result()
             self._emit(emit, "error", {"text": answer})
-        if self.outcome in {"complete", "incomplete", "verification_failed",
-                            "blocked", "limit_reached", "timeout"}:
+        if (self.outcome in {"complete", "incomplete", "verification_failed",
+                             "blocked", "limit_reached", "timeout"}
+                or self._partial_answer):
             self._emit(emit, "final", {"text": answer, "ok": self.outcome == "complete",
                                        "outcome": self.outcome})
         self._emit(emit, "turn_result", metrics)
@@ -1143,12 +1288,9 @@ class Agent:
             known = True
             for model, values in self.usage_by_model.items():
                 before = usage_by_model_before.get(model, {})
-                delta = {key: value - float(before.get(key, 0))
-                         for key, value in values.items()
-                         if isinstance(value, (int, float)) and value != before.get(key, 0)}
+                delta = _usage_delta(values, before)
                 if not delta:
                     continue
-                delta.setdefault("_cost_unknown_calls", 0)
                 breakdown = cost_breakdown(delta, model)
                 if breakdown.get("total") is None:
                     known = False
@@ -1213,7 +1355,12 @@ class Agent:
         checkpoint_fraction = self.config.step_checkpoint_fraction
         budget_notice_sent = False
         overflow_retried = False
-        length_retries = 0
+        answer_prefix = ""
+        segment_count = 0
+        segment_limit = min(32, max(1, self.config.max_answer_segments))
+        completion_goal = authored_goal
+        chat_preview = is_self_contained(authored_goal) or bool(re.match(
+            r"(?i)^\s*(?:please\s+)?(?:repeat|print)\b", authored_goal))
         tool_length_retries = 0
         tool_retry_note = ""
         retry_output_budget: int | None = None
@@ -1289,6 +1436,53 @@ class Agent:
                     return False
             return True
 
+        def completion_evidence_gate(*, guided: bool) -> str | None:
+            """Reject unverified completion when no requirements ledger applies."""
+            nonlocal stop_reason
+            if self.last_verification in {"passed", "failed"} or verify_failures:
+                return None
+            ledger = getattr(self, "ledger", None)
+            if guided and ledger is not None and ledger.requirements:
+                return None
+            checks_missing = explicit_check_request and (
+                not guided or not dirty or not self.config.auto_verify)
+            work_missing = (not dirty
+                            and _goal_requires_workspace_change(completion_goal))
+            if not (checks_missing or work_missing):
+                return None
+            if (verify_blocked or "verify" in denied_actions
+                    or self.last_verification == "blocked"):
+                self.outcome = "blocked"
+                self.last_verification = "blocked"
+                stop_reason = "verification_blocked"
+                self.task_state.update("verification", "blocked")
+                message = ("Verification blocked. The requested project "
+                           "checks could not run, so completion cannot "
+                           "be established.")
+            elif denied_actions:
+                self.outcome = "blocked"
+                stop_reason = "denied_no_op"
+                self.task_state.update("verification", "incomplete")
+                message = ("Stopped: one or more requested actions were "
+                           "denied, so completion could not be established.")
+            else:
+                self.outcome = "incomplete"
+                stop_reason = "unverified_no_op"
+                self.task_state.update("verification", "incomplete")
+                if explicit_check_request:
+                    message = (
+                        "Incomplete deliverable. "
+                        + ("No edits were made and the " if not dirty else "")
+                        + "requested project checks were not run, so completion "
+                          "cannot be established.")
+                else:
+                    message = (
+                        "Incomplete deliverable. No workspace changes were made "
+                        "and verification did not pass, so completion cannot be "
+                        "established.")
+            self._emit(emit, "error", {"text": message})
+            return message
+
         def recovery_verify(step: int) -> str:
             """Run the project checks after repeated denials, without bypassing policy.
 
@@ -1349,14 +1543,17 @@ class Agent:
             return "failed"
 
         def apply_steering() -> bool:
+            nonlocal answer_prefix, segment_count
             nonlocal final_answer_only, ledger_evaluated, direct, aligned_context
             nonlocal repair_tests, repair_tests_passed, explicit_check_request
-            nonlocal steering_applied
+            nonlocal steering_applied, completion_goal
             applied = False
             notes = list(steer()) if steer else []
             for note in notes:
                 if not str(note).strip():
                     continue
+                completion_goal = (f"{completion_goal}\n{note}" if completion_goal
+                                   else str(note))
                 repair_tests = None
                 repair_tests_passed = False
                 promoted = direct and not (is_social_message(note) or is_self_contained(note))
@@ -1400,6 +1597,9 @@ class Agent:
                     "text": "untrusted child result injected"})
             if applied:
                 steering_applied = True
+                if answer_prefix:
+                    answer_prefix, segment_count = "", 0
+                    self._emit(emit, "answer_segment", {"text": ""})
             return applied
 
         def usage_delta_by_model() -> dict[str, dict[str, Any]]:
@@ -1407,12 +1607,8 @@ class Agent:
             per_model: dict[str, dict[str, Any]] = {}
             for model, values in self.usage_by_model.items():
                 before = usage_by_model_before.get(model, {})
-                delta = {key: value - before.get(key, 0)
-                         for key, value in values.items()
-                         if isinstance(value, (int, float))
-                         and value != before.get(key, 0)}
+                delta = _usage_delta(values, before)
                 if delta:
-                    delta.setdefault("_cost_unknown_calls", 0)
                     per_model[model] = delta
             if not per_model:
                 delta = {key: value - usage_before.get(key, 0)
@@ -1490,9 +1686,7 @@ class Agent:
             self.last_turn_cost = turn_cost if cost_known else None
             if self.last_turn_cost is not None:
                 self.last_turn_cost_source = next(iter(cost_sources)) if len(cost_sources) == 1 else "mixed"
-            record_cost = (self.last_turn_cost
-                           if validated_tokens is not None
-                           and not turn_usage_incomplete else None)
+            record_cost = self.last_turn_cost
             if (getattr(self.config, "calibrate_effort", True)
                     and _adaptive_effort(self.config)
                     and self.config.reasoning_effort
@@ -1572,10 +1766,12 @@ class Agent:
 
         def observe_usage(usage: dict[str, Any], *, incomplete: bool = False) -> None:
             nonlocal turn_usage_incomplete
-            if incomplete or not _valid_usage_measurement(usage):
+            usage = usage if isinstance(usage, dict) else {}
+            measurement_incomplete = incomplete or not _valid_usage_measurement(usage)
+            if measurement_incomplete:
                 turn_usage_incomplete = True
             timing.observe_usage(usage, incomplete=incomplete)
-            self._accumulate(usage, incomplete=incomplete or not usage)
+            self._accumulate(usage, incomplete=measurement_incomplete)
 
         def warm_summary(full_messages: list[dict[str, Any]]) -> str | None:
             llm = self.llm
@@ -1651,7 +1847,7 @@ class Agent:
             attempt_diagnostics = getattr(llm, "last_attempt_diagnostics", None)
             if failed:
                 turn_usage_incomplete = True
-                timing.observe_usage({}, incomplete=True)
+                observe_usage({}, incomplete=True)
             if isinstance(llm, provider_llm.LLM) and attempt_diagnostics:
                 trace.provider_attempts(step, attempt_diagnostics)
             if isinstance(snapshots, list):
@@ -1727,6 +1923,10 @@ class Agent:
                     break
             elif self.config.auto_compact:
                 messages, context_report = fit_context(messages)
+                if (context_report.get("over_budget")
+                        or context_report.get("fits_budget") is False):
+                    stop_at_context(self.context.input_size(messages))
+                    break
                 if context_report.get("changed"):
                     trace.compaction(step, context_report)
                     # Compaction may have dropped the earlier copy of a file,
@@ -1748,9 +1948,14 @@ class Agent:
                     stop_for_limit(*budget)
                     break
 
+            # Allow reversible previews for chat. Keep work drafts hidden
+            # until their verification and permission gates have settled.
+            can_preview = direct or (not dirty and not denied_actions and not steering_applied
+                                     and not (self.ledger and self.ledger.requirements))
+            preview = can_preview and (direct or bool(answer_prefix) or chat_preview)
             on_delta = StreamOutput(
-                lambda text: self._emit(emit, "delta", {"text": text,
-                                                       "provisional": not social}),
+                lambda text: self._emit(emit, "delta", {
+                    "text": text, "provisional": not social, "answer_preview": preview}),
                 lambda: self._emit(emit, "stream_reset", {}),
                 cancelled,
                 lambda text: self._emit(emit, "model_activity", {"text": text}),
@@ -1769,6 +1974,22 @@ class Agent:
             )
             request_messages = (messages + [{"role": "user", "content": tool_retry_note}]
                                 if tool_retry_note else messages)
+            if answer_prefix:
+                # Request-only context: never persist a synthetic user turn or
+                # expose a tool schema while completing a cut-off text answer.
+                tool_schemas, final_schemas = [], None
+                request_messages = messages + [
+                    {"role": "assistant", "content": answer_prefix},
+                    {"role": "user", "content": (
+                        "Continue exactly where the previous answer was cut off, "
+                        "even mid-word. Output only the remaining text, including "
+                        "any necessary whitespace. No recap or tools. Preserve "
+                        "repetitions requested by the user.")},
+                ]
+                estimated = self.context.input_size(request_messages)
+                if estimated > self.context.budget:
+                    stop_at_context(estimated)
+                    break
             wire_messages = render_turn_facts(request_messages, aligned=aligned_context)
             prefix_changed = None
             if trace.enabled and previous_tools is not None:
@@ -1838,6 +2059,11 @@ class Agent:
                         "text": "context overflow — compacting and retrying once"})
                     self.context.window = max(4096, int(self.context.window * 0.6))
                     messages, context_report = fit_context(messages)
+                    if (context_report.get("over_budget")
+                            or context_report.get("fits_budget") is False):
+                        stop_at_context(self.context.input_size(messages))
+                        self._emit(emit, "stream_reset", {})
+                        break
                     if context_report.get("changed"):
                         trace.compaction(step, context_report)
                         # The retry now uses a shorter provider history. Save
@@ -1865,7 +2091,8 @@ class Agent:
                 prefix_changed=(None if prefix_changed is None else
                                 prefix_changed or previous_model != self._active_model),
                 request_profile=getattr(self.llm, "last_request_profile", None),
-                phase=("finalize" if final_answer_only else "work"),
+                phase=("answer_segment" if answer_prefix else
+                       "finalize" if final_answer_only else "work"),
                 finish_reason=response.finish_reason or "")
             if trace.enabled or self.config.warm_compaction:
                 previous_messages = list(wire_messages)
@@ -1893,11 +2120,21 @@ class Agent:
             self.context.calibrate(response.usage, request_messages)
             if self.context.calibration != calibration_before:
                 self.context.reset_estimate()
-            if (model_led or final_answer_only or direct) and apply_steering():
+            if (answer_prefix or model_led or final_answer_only or direct) and apply_steering():
                 # Do not commit an answer (or any action) generated before the
                 # late user instruction. The next step sees the updated turn.
                 self._emit(emit, "stream_reset", {})
                 continue
+            if answer_prefix and (
+                    response.tool_calls or response.tool_output_truncated
+                    or not (response.content or "").strip()
+                    or response.finish_reason not in {
+                        "", "stop", "end_turn", "stop_sequence", "eos", "length", "max_tokens"}):
+                self._emit(emit, "stream_reset", {})
+                self.outcome = "incomplete"
+                stop_reason = "invalid_answer_segment"
+                final = "The provider did not return a usable text continuation."
+                break
             if direct and response.tool_calls:
                 # Some providers can return tool calls without a schema. Do not
                 # let this turn enter the tool loop or persist a fake tool result.
@@ -1965,6 +2202,28 @@ class Agent:
                 break
             tool_retry_note = ""
             retry_output_budget = None
+            if not response.tool_calls and (
+                    answer_prefix or response.finish_reason in {"length", "max_tokens"}):
+                # Keep exact boundaries (including intentional repetitions).
+                # Only accepted segments survive a provider retry/reset.
+                text = response.content or ""
+                segment_count += 1
+                assembled = answer_prefix + text
+                if (response.finish_reason in {"length", "max_tokens"}
+                        and text.strip() and not budget_after
+                        and segment_count < segment_limit
+                        and len(assembled) < ANSWER_CONTINUATION_CHAR_LIMIT):
+                    answer_prefix = assembled
+                    if can_preview:
+                        self._emit(emit, "answer_segment", {
+                            "text": assembled, "segment": segment_count,
+                            "tokens_per_second": self.output_tokens_per_second})
+                    self._emit(emit, "status", {
+                        "answer_continuation": True,
+                        "text": f"output limit reached — continuing ({segment_count + 1}/{segment_limit})"})
+                    continue
+                response = replace(response, content=assembled)
+                answer_prefix, segment_count = "", 0
             thought = (getattr(response, "reasoning", "") or "").strip()
             assistant: dict[str, Any] = {"role": "assistant", "content": response.content,
                                          "ui_turn": turn_id}
@@ -2008,14 +2267,24 @@ class Agent:
                 if thought and not direct:
                     self._emit(emit, "thought", {"text": thought})
                     thought = ""
+                if response.finish_reason in {"length", "max_tokens"}:
+                    stop_for_limit(
+                        "output tokens", self.llm.output_budget()
+                        if isinstance(self.llm, provider_llm.LLM)
+                        else self.config.max_tokens or DEFAULT_MAX_TOKENS,
+                        f"{len(response.content or '')} chars",
+                        "Increase MAX_TOKENS or MAX_ANSWER_SEGMENTS, or request a smaller answer.",
+                        outcome="incomplete")
+                    final = response.content or ""
+                    break
                 if model_led:
                     final = response.content or ""
-                    if response.finish_reason in {"length", "max_tokens"}:
-                        self.outcome = "incomplete"
-                        self._emit(emit, "error", {
-                            "text": "The provider cut off the answer at its output limit."})
-                    elif self.last_verification == "failed":
+                    if self.last_verification == "failed":
                         self.outcome = "verification_failed"
+                    else:
+                        blocked_final = completion_evidence_gate(guided=False)
+                        if blocked_final is not None:
+                            final = blocked_final
                     break
                 ledger = getattr(self, "ledger", None)
                 missing: list[str] = []
@@ -2113,28 +2382,9 @@ class Agent:
                     self.task_state.update("verification", "incomplete")
                     self._emit(emit, "error", {"text": final})
                     break
-                if (response.finish_reason == "length" and length_retries < 2):
-                    length_retries += 1
-                    self._emit(emit, "status", {
-                        "text": f"output limit reached — continuing ({length_retries}/2)"})
-                    messages.append({
-                        "role": "user",
-                        "content": "Continue exactly where you stopped. Do not repeat "
-                                   "completed text.",
-                    })
-                    self.session.append(messages[-1])
-                    continue
-                if response.finish_reason in {"length", "max_tokens"}:
-                    output_budget = (
-                        self.llm.output_budget()
-                        if isinstance(self.llm, provider_llm.LLM)
-                        else self.config.max_tokens or DEFAULT_MAX_TOKENS)
-                    stop_for_limit(
-                        "output tokens", output_budget,
-                        f"{len(response.content or '')} chars",
-                        "Increase MAX_TOKENS, lower reasoning effort, or ask for a smaller final answer.",
-                        outcome="incomplete")
-                    final = response.content or ""
+                blocked_final = completion_evidence_gate(guided=True)
+                if blocked_final is not None:
+                    final = blocked_final
                     break
                 if not (response.content or "").strip():
                     self.outcome = "incomplete"
@@ -2382,16 +2632,11 @@ class Agent:
                     args = {}
                 name = call.name
                 resolved = args
+                from .tools.catalog import CONTROL_TOOLS
                 if name == "dispatch_action":
-                    from .tools.catalog import CONTROL_TOOLS
-
                     target_id = str(args.get("id") or "")
                     tool = get(target_id)
-                    enabled_sets = self.config.toolsets
-                    if tool is not None and (
-                            tool.name in CONTROL_TOOLS
-                            or ("all" not in enabled_sets
-                                and tool.toolset not in enabled_sets)):
+                    if tool is not None and tool.name in CONTROL_TOOLS:
                         tool = None
                     name = target_id
                     resolved = args.get("args") or {}
@@ -2400,10 +2645,15 @@ class Agent:
                 else:
                     tool = get(name)
                 allowed_set = getattr(self.config, "allowed_tools", set()) or set()
-                if model_led and tool is not None and (
+                deferred_controls = (
+                    self.config.tool_catalog_mode == "deferred"
+                    and bool(self.config.toolsets))
+                if tool is not None and (
                         not tool.available()
                         or ("all" not in self.config.toolsets
-                            and tool.toolset not in self.config.toolsets)
+                            and tool.toolset not in self.config.toolsets
+                            and not (deferred_controls
+                                     and tool.name in CONTROL_TOOLS))
                         or (allowed_set and tool.name not in allowed_set)
                         or (name.startswith("mcp__") and name not in self.mcp.tools)):
                     tool = None
@@ -2899,6 +3149,13 @@ class Agent:
                 "max steps", step_limit, self.steps,
                 "Increase MAX_STEPS, resume the session, or narrow the task.")
 
+        if answer_prefix:
+            # A later request was interrupted, rejected or never started.
+            self._partial_answer = True
+            final = (final + "\n\nPartial answer:\n" if final and not limit_hit else "") + answer_prefix
+            partial = {"role": "assistant", "content": answer_prefix, "ui_turn": turn_id}
+            messages.append(partial)
+            self.session.append(partial)
         if limit_hit:
             self.last_limit = limit_hit
             stop_reason = str(limit_hit.get("name") or "budget")
@@ -2983,6 +3240,7 @@ class Agent:
                         self._emit(emit, "error", {"text": final[-1000:]})
         if limit_hit:
             self.outcome = str(limit_hit.get("outcome") or "limit_reached")
+            self._partial_answer = bool(final)
             if (self.ledger is not None and self.ledger.requirements
                     and not ledger_evaluated
                     and limit_hit.get("name") != "turn time"):
@@ -3037,9 +3295,15 @@ class Agent:
                                  first_request=first_request)
         self._finish_turn(ctx)
         if self.config.auto_compact and self.config.context_overflow != "stop":
-            messages, _ = fit_context(messages, allow_llm=False)
-            self.session.finish(self.todos.as_dict(),
-                                [m for m in messages if m.get("role") != "system"])
+            messages, context_report = fit_context(messages, allow_llm=False)
+            if (context_report.get("over_budget")
+                    or context_report.get("fits_budget") is False):
+                # Irreducible instructions do not fit: keep the existing
+                # transcript rather than persisting an over-budget rewrite.
+                self.session.finish(self.todos.as_dict())
+            else:
+                self.session.finish(self.todos.as_dict(),
+                                    [m for m in messages if m.get("role") != "system"])
         record_usage()
         trace.finish(self.outcome, final, verification=self.last_verification,
                      stop_reason=stop_reason)
@@ -3267,9 +3531,8 @@ class Agent:
                 lines.append("Unsatisfied requirements: " + ", ".join(missing[:8]))
         if name == "turn time":
             lines.append("Stopped: task time budget reached.")
-        text = str(final or "").strip()
-        if text and "STOPPED AT LIMIT" not in text:
-            lines.append("Partial answer:\n" + text[:4000])
+        if final and final.strip():
+            lines.append("Partial answer:\n" + final)
         lines.append("Next: " + str(limit.get("suggestion")
                                     or "Resume with a higher limit or a narrower task."))
         return "\n".join(lines)
@@ -3823,6 +4086,8 @@ class Agent:
         return "\n\n".join(parts)
 
     def _accumulate(self, usage: dict[str, Any], *, incomplete: bool = False) -> None:
+        usage = usage if isinstance(usage, dict) else {}
+        measurement_incomplete = incomplete or not _valid_usage_measurement(usage)
         if not usage and not incomplete:
             return
         model = getattr(getattr(self, "llm", None), "usage_model", None)
@@ -3831,12 +4096,38 @@ class Agent:
         slot = self.usage_by_model.setdefault(model, {})
         if type(usage.get("cached_tokens")) is not int:
             slot["_cache_unknown_calls"] = slot.get("_cache_unknown_calls", 0) + 1
+        token_fields = {
+            "prompt_tokens", "completion_tokens", "input_tokens",
+            "output_tokens", "cached_tokens", "reasoning_tokens",
+            "cache_write_tokens", "total_tokens",
+        }
         for key, value in usage.items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                self.total_usage[key] = self.total_usage.get(key, 0) + value
-                slot[key] = slot.get(key, 0) + value
-        if incomplete:
+            if key in token_fields:
+                if not _valid_token_count(value):
+                    continue
+            elif (type(value) not in (int, float) or isinstance(value, bool)
+                  or not math.isfinite(float(value)) or value < 0):
+                continue
+            self.total_usage[key] = self.total_usage.get(key, 0) + value
+            slot[key] = slot.get(key, 0) + value
+            if key in ("prompt_tokens", "completion_tokens",
+                       "cached_tokens", "reasoning_tokens"):
+                seen_key = f"_seen_{key}_calls"
+                slot[seen_key] = slot.get(seen_key, 0) + 1
+        provider_cost = _authoritative_provider_cost(usage)
+        if measurement_incomplete:
+            slot["_usage_incomplete_calls"] = slot.get("_usage_incomplete_calls", 0) + 1
+        if provider_cost is not None:
+            slot.setdefault("_cost_unknown_calls", 0)
+            slot["_cost_reported_calls"] = slot.get("_cost_reported_calls", 0) + 1
+            slot["_cost_reported_usd"] = slot.get("_cost_reported_usd", 0.0) + provider_cost
+            return
+        if measurement_incomplete:
             slot["_cost_unknown_calls"] = slot.get("_cost_unknown_calls", 0) + 1
+            lower_bound = _usage_lower_bound_cost(usage, model)
+            if lower_bound is not None:
+                slot["_cost_estimated_usd"] = (
+                    slot.get("_cost_estimated_usd", 0.0) + lower_bound)
             return
         cost = cost_breakdown(usage, model)
         source = cost["source"]
@@ -4032,15 +4323,31 @@ class Agent:
         def observe(usage: dict[str, Any], *, incomplete: bool = False) -> None:
             self._accumulate(usage, incomplete=incomplete)
 
+        goal = next((str(m.get("content") or "") for m in messages[:2]
+                     if m.get("role") == "user"), "")
+        max_chars = self.context._summary_char_budget()
+
+        def compacted_messages(summary_text: str) -> list[dict[str, Any]]:
+            return [
+                {"role": "user",
+                 "content": f"CONVERSATION SUMMARY:\n{summary_text}"}
+            ] + messages[-6:]
+
+        # Check that preserved constraints can fit before asking an LLM
+        # summarizer or changing the session.
+        guard_summary = self.context._compose_summary(
+            None, older, goal=goal, guided=not self.config.model_led,
+            max_chars=max_chars)
+        if self.context.input_size(compacted_messages(guard_summary)) > self.context.budget:
+            return ("Could not compact: preserved user instructions exceed the "
+                    "context budget; session was not changed.")
+
         summary = self.context._summarize(older, observe_usage=observe)
         if self.total_usage != usage_before:
             turn_id = uuid.uuid4().hex
             for model, values in self.usage_by_model.items():
                 before = models_before.get(model, {})
-                delta = {key: value - float(before.get(key, 0))
-                         for key, value in values.items()
-                         if isinstance(value, (int, float))
-                         and value != before.get(key, 0)}
+                delta = _usage_delta(values, before)
                 if not delta:
                     continue
                 try:
@@ -4048,16 +4355,16 @@ class Agent:
                                 0, "manual compaction", turn_id=turn_id)
                 except OSError as exc:
                     logger.warning("compaction ledger write failed: %s", exc)
-        if not summary:
-            goal = next((str(m.get("content") or "") for m in messages[:2]
-                         if m.get("role") == "user"), "")
-            summary = self.context._deterministic_summary(
-                older, goal, guided=not self.config.model_led)
+        summary = self.context._compose_summary(
+            summary or None, older, goal=goal,
+            guided=not self.config.model_led, max_chars=max_chars)
         if not summary:
             return "Could not generate a summary (LLM error)."
-        self.session.messages = [
-            {"role": "user", "content": f"CONVERSATION SUMMARY:\n{summary}"}
-        ] + messages[-6:]
+        compacted = compacted_messages(summary)
+        if self.context.input_size(compacted) > self.context.budget:
+            return ("Could not compact: preserved user instructions exceed the "
+                    "context budget; session was not changed.")
+        self.session.messages = compacted
         self.session.save()
         self.context.invalidate_history()
         self.hooks.emit("after_compaction",

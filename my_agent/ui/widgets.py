@@ -17,9 +17,10 @@ from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.binding import Binding
-from textual.widgets import Markdown, Static, TextArea
+from textual.widgets import Static, TextArea
 
 from .theme import ACCENT, DIM, ERROR, FAINT, SUCCESS, _one_line
+from .markdown_view import LazyMarkdown
 
 
 
@@ -113,7 +114,7 @@ class AnswerBlock(Vertical):
 
     def __init__(self, answer: str | Static) -> None:
         super().__init__(
-            Markdown(answer, classes="answer") if isinstance(answer, str) else answer,
+            LazyMarkdown(answer, classes="answer") if isinstance(answer, str) else answer,
             classes="answer-row",
         )
 
@@ -123,7 +124,7 @@ class AnswerBlock(Vertical):
         async def swap() -> None:
             if not self.is_attached:
                 return
-            markdown = Markdown(answer, classes="answer")
+            markdown = LazyMarkdown(answer, classes="answer")
             markdown.display = False
             await self.mount(markdown)
             # Markdown renders its constructor source on mount. Only parse

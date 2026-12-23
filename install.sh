@@ -51,6 +51,7 @@ log "Using $("${PY_CMD[@]}" --version 2>/dev/null || echo "${PY_CMD[*]}")"
 
 # ----------------------------------------------------------------- source ---
 if [[ -e "$INSTALL_DIR" && ! -f "$INSTALL_DIR/.ember-install" &&
+      ! -f "$INSTALL_DIR/.ember-install.partial" &&
       ! -f "$INSTALL_DIR/my_agent/main.py" && -n "$(ls -A "$INSTALL_DIR")" ]]; then
   die "$INSTALL_DIR is not an Ember installation. Choose another EMBER_INSTALL_DIR."
 fi
@@ -87,15 +88,53 @@ fi
 [ -f "$SOURCE/pyproject.toml" ] && [ -f "$SOURCE/my_agent/main.py" ] ||
   die "Downloaded source is missing Ember package files."
 mkdir -p "$INSTALL_DIR"
-touch "$INSTALL_DIR/.ember-install"
+if [ ! -f "$INSTALL_DIR/.ember-install.partial" ]; then
+  : > "$INSTALL_DIR/.ember-install.partial"
+fi
 
 # ------------------------------------------------------------------- venv ---
-if [ ! -x "$VENV/bin/python" ]; then
-  log "Creating virtual environment ..."
-  "${PY_CMD[@]}" -m venv "$VENV"
+venv_ok() {
+  [ -f "$VENV/pyvenv.cfg" ] && [ -x "$VENV/bin/python" ] || return 1
+  # Verify this interpreter is really the venv (not a broken stub resolving to
+  # the host interpreter) before trusting its pip.
+  "$VENV/bin/python" -c 'import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)' >/dev/null 2>&1 || return 1
+  "$VENV/bin/python" -m pip --version >/dev/null 2>&1
+}
+venv_recognizable() {
+  [ -d "$VENV" ] || return 1
+  if [ -f "$VENV/pyvenv.cfg" ] || [ -e "$VENV/bin/python" ] || [ -L "$VENV/bin/python" ]; then
+    return 0
+  fi
+  local entries
+  entries=$(ls -A "$VENV" 2>/dev/null) || return 1
+  [ -z "$entries" ]
+}
+# Refuse a linked .venv before any readiness probe can execute through it.
+if [ -L "$VENV" ]; then
+  die "$VENV is a symlink; refusing to modify or follow it. Move it aside and re-run."
+fi
+if ! venv_ok; then
+  if [ -e "$VENV" ]; then
+    if ! venv_recognizable; then
+      die "$VENV exists but is not a recognizable virtual environment; refusing to modify it. Move it aside and re-run."
+    fi
+    # Repair in place without --clear so unrelated files and any previous
+    # environment contents are preserved if creation fails.
+    log "Existing virtual environment is incomplete; repairing in place ..."
+  else
+    log "Creating virtual environment ..."
+  fi
+  if ! "${PY_CMD[@]}" -m venv "$VENV"; then
+    die "Creating or repairing the virtual environment failed. Install your Python's venv/ensurepip support (on Debian/Ubuntu: apt install python3-venv) and re-run; existing files in $VENV were left in place."
+  fi
+  if ! venv_ok; then
+    die "The virtual environment at $VENV is missing pip or unusable. Install your Python's venv/ensurepip support and re-run; existing files in $VENV were left in place."
+  fi
 fi
 log "Installing Ember (this can take a minute) ..."
-"$VENV/bin/python" -m pip install --quiet "$SOURCE"
+if ! "$VENV/bin/python" -m pip install --quiet "$SOURCE"; then
+  die "Installing Ember failed (see output above). Existing settings are kept; re-run this installer to retry."
+fi
 
 if [ ! -e "$INSTALL_DIR/.env" ] && [ ! -L "$INSTALL_DIR/.env" ] && [ -f "$SOURCE/.env.example" ]; then
   cp "$SOURCE/.env.example" "$INSTALL_DIR/.env"
@@ -142,6 +181,8 @@ esac
 
 # ----------------------------------------------------------------- verify ---
 "$BIN_DIR/ember" --version >/dev/null || die "Installed launcher failed verification."
+: > "$INSTALL_DIR/.ember-install"
+rm -f "$INSTALL_DIR/.ember-install.partial"
 log "Installed $version"
 log ""
 log "Next steps:"

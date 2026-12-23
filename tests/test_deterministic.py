@@ -15,6 +15,7 @@ from my_agent.graph import Agent
 from my_agent.llm import ChatResponse, ToolCall
 from my_agent.planner import build, should_plan
 from my_agent.requirements import parse_requirements
+from my_agent.session import Session
 from my_agent.trajectory import analyze
 
 
@@ -79,6 +80,92 @@ class DeterministicLoopTests(unittest.TestCase):
         agent.llm = scripted
         agent.context.llm = scripted
         return agent, scripted
+
+    def test_segmented_answer_is_one_exact_turn(self) -> None:
+        line = "A repeated sentence with enough text to exercise the entire saved answer, including spaces. 🌱\n"
+        expected = line * 200
+        parts = [expected[:51], expected[51:len(line)*100], line*50, line*50]
+        for model_led in (True, False):
+            with self.subTest(model_led=model_led):
+                agent, scripted = self.agent_with([
+                    response(parts[0], finish="length"),
+                    response(parts[1], finish="max_tokens"),
+                    response(parts[2], finish="length"), response(parts[3]),
+                    response("yes"),
+                ], model_led=model_led, max_answer_segments=4)
+                self.addCleanup(agent.close)
+                events = []
+                answer = agent.run("Repeat the sentence 200 times.",
+                                   emit=lambda k, d: events.append((k, d)))
+                self.assertEqual(answer, expected)
+                self.assertEqual(agent.outcome, "complete")
+                restored = Session.load(agent.config.session_dir, agent.session.id)
+                self.assertEqual(restored.ui_turns()[-1]["answer"], expected)
+                self.assertEqual([m["content"] for m in restored.messages
+                                  if m["role"] == "assistant"], [expected])
+                self.assertEqual([d["text"] for k, d in events if k == "final"], [expected])
+                self.assertEqual([d["text"] for k, d in events if k == "answer_segment"],
+                                 ["".join(parts[:i]) for i in range(1, 4)])
+                self.assertEqual(scripted.tool_schemas[1:], [[], [], []])
+                self.assertEqual(scripted.calls[3][-2]["content"], "".join(parts[:3]))
+                self.assertEqual(agent.total_usage["completion_tokens"], 20)
+                agent.run("Did you finish?")
+                history = [m["content"] for m in scripted.calls[-1]]
+                self.assertEqual(history.count(expected), 1)
+                self.assertNotIn("Continue exactly where", str(history))
+
+    def test_segment_rejects_tools_empty_and_filtered_tails(self) -> None:
+        for tail in (response(calls=[call("write_file", path="bad", content="no")]),
+                     ChatResponse("discard", tool_output_truncated=True),
+                     ChatResponse("", reasoning="private", finish_reason="length"),
+                     response("discard", finish="content_filter")):
+            with self.subTest(tail=tail):
+                agent, scripted = self.agent_with([
+                    response("prefix", finish="length"), tail], model_led=True)
+                self.addCleanup(agent.close)
+                answer = agent.run("Tell me a long story")
+                self.assertEqual(agent.outcome, "incomplete")
+                self.assertEqual(len(scripted.calls), 2)
+                self.assertIn("prefix", answer)
+                self.assertNotIn("discard", answer)
+                self.assertEqual(agent.session.messages[-1]["content"], "prefix")
+                self.assertFalse((self.root / "bad").exists())
+
+    def test_answer_prefix_survives_stop_conditions(self) -> None:
+        prefix = "long text\n" * 1800
+        for settings, outcome in [
+                ({"max_steps": 1}, "limit_reached"),
+                ({"max_turn_tokens": 15}, "limit_reached"),
+                ({"max_answer_segments": 1}, "incomplete"),
+                ({}, "error")]:
+            with self.subTest(settings=settings):
+                agent, scripted = self.agent_with([response(prefix, finish="length")], **settings)
+                self.addCleanup(agent.close)
+                answer = agent.run("Tell me a long story")
+                self.assertEqual(agent.outcome, outcome)
+                self.assertIn(prefix, answer)
+                self.assertEqual(agent.session.messages[-1]["content"], prefix)
+                self.assertEqual(len(scripted.calls), 1 if settings else 2)
+
+    def test_cancel_and_steer_between_segments(self) -> None:
+        for cancel in (True, False):
+            agent, scripted = self.agent_with([
+                response("first", finish="length"), response("replacement")], model_led=True)
+            self.addCleanup(agent.close)
+            notes = []
+            def handle(kind, data):
+                if kind == "answer_segment" and data["text"]:
+                    notes.append("Change the answer")
+            answer = agent.run("Tell me a long story", emit=handle,
+                               cancelled=lambda: cancel and bool(notes),
+                               steer=lambda: [notes.pop()] if notes else [])
+            if cancel:
+                self.assertEqual(agent.outcome, "cancelled")
+                self.assertIn("first", answer)
+                self.assertEqual(len(scripted.calls), 1)
+            else:
+                self.assertEqual(answer, "replacement")
+                self.assertNotIn("Continue exactly where", str(scripted.calls[-1]))
 
     def test_write_then_final_completes(self) -> None:
         agent, scripted = self.agent_with([
