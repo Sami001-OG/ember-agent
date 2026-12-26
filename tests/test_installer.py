@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+TAG = f"v{VERSION}"
 
 STUB = r'''
 import os, shutil, sys
@@ -25,7 +28,7 @@ if name == "ember":
     if "--root" in args:
         print(os.environ.get("EMBER_INSTALL_DIR", "missing"))
     else:
-        print("Ember 0.2.1 (stub)")
+        print("Ember __VERSION__ (stub)")
     raise SystemExit(0)
 if name == "git":
     if args and args[0] == "clone":
@@ -34,12 +37,12 @@ if name == "git":
             os.makedirs(dest)
             open(os.path.join(dest, "partial"), "w").close()
             raise SystemExit(128)
-        assert args[args.index("--branch")+1] == "v0.2.1"
+        assert args[args.index("--branch")+1] == "__TAG__"
         shutil.copytree(fixture, dest)
         os.makedirs(os.path.join(dest, ".git"), exist_ok=True)
     raise SystemExit(0)
 if name == "curl":
-    assert "https://github.com/Sami001-OG/ember-agent/archive/refs/tags/v0.2.1.tar.gz" in args
+    assert "https://github.com/Sami001-OG/ember-agent/archive/refs/tags/__TAG__.tar.gz" in args
     open(os.path.join(os.environ["HOME"], "archive-used"), "w").close()
     shutil.copyfile(os.environ["ARCHIVE"], args[args.index("-o")+1])
     raise SystemExit(0)
@@ -85,7 +88,8 @@ else:
 
 def _write_stub(directory: Path, name: str) -> Path:
     path = directory / name
-    path.write_text(f"#!{sys.executable}\n" + STUB, encoding="utf-8")
+    stub = STUB.replace("__VERSION__", VERSION).replace("__TAG__", TAG)
+    path.write_text(f"#!{sys.executable}\n" + stub, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
 
@@ -134,17 +138,43 @@ class InstallerStaticTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_both_installers_and_docs_pin_the_package_release(self):
-        version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        tag = f"v{version}"
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        posix = (ROOT / "install.sh").read_text(encoding="utf-8")
+        windows = (ROOT / "install.ps1").read_text(encoding="utf-8")
         for script in ("install.sh", "install.ps1"):
-            url = f"raw.githubusercontent.com/Sami001-OG/ember-agent/v{version}/{script}"
-            text = (ROOT / script).read_text()
+            url = f"raw.githubusercontent.com/Sami001-OG/ember-agent/{tag}/{script}"
+            text = (ROOT / script).read_text(encoding="utf-8")
             self.assertIn(url, text)
-            self.assertIn(url, (ROOT / "README.md").read_text(encoding="utf-8"))
+            self.assertIn(url, readme)
             self.assertIn("archive/refs/tags/", text)
             self.assertNotIn("refs/heads/main", text)
             self.assertNotIn("git pull", text)
-            self.assertIn("--branch", text)
             self.assertIn("EMBER_INSTALL_DIR=", text)
+        # The tag, archive URL and clone branch must all resolve to v{version},
+        # not merely to some valid-looking tag.
+        self.assertEqual(re.findall(r"(?m)^TAG=(.+)$", posix), [tag])
+        self.assertIn(
+            'ARCHIVE_URL="https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$TAG.tar.gz"',
+            posix)
+        self.assertEqual(re.findall(r"--branch\s+(\S+)", posix), ['"$TAG"'])
+        self.assertEqual(re.findall(r"--match\s+(\S+)", posix), ['"$TAG"'])
+        self.assertIn("--branch", posix)
+        self.assertIn('--branch "$TAG" -- "$REPO_URL" "$SOURCE"', posix)
+        self.assertIn('describe --tags --exact-match --match "$TAG" HEAD', posix)
+        self.assertEqual(re.findall(r'(?m)^\$Tag\s*=\s*"([^"]+)"$', windows), [tag])
+        self.assertIn(
+            '$ArchiveUrl = "https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$Tag.zip"',
+            windows)
+        self.assertIn("--branch $Tag -- $RepoUrl $source", windows)
+        self.assertIn("describe --tags --exact-match --match $Tag HEAD", windows)
+        self.assertIn("EMBER_INSTALL_DIR=$cmdDir", windows)
+        self.assertEqual(
+            set(re.findall(r"raw\.githubusercontent\.com/Sami001-OG/ember-agent/(v[^/]+)/", readme)),
+            {tag})
+        wheels = set(re.findall(r"ember_agent-([0-9][^-]*)-py3-none-any\.whl", readme))
+        self.assertLessEqual(wheels, {version})
 
 
 @unittest.skipIf(os.name == "nt", "POSIX launcher test")
@@ -193,7 +223,7 @@ class InstallerSandboxTests(unittest.TestCase):
             version = subprocess.run([str(wrapper), "--version"],
                                      capture_output=True, text=True, timeout=30)
             self.assertEqual(version.returncode, 0, version.stderr)
-            self.assertIn("Ember 0.2.1 (stub)", version.stdout)
+            self.assertIn(f"Ember {VERSION} (stub)", version.stdout)
             self.assertEqual(subprocess.check_output(
                 [str(wrapper), "--root"], cwd=base, env={"PATH":env["PATH"]},
                 text=True, timeout=10).strip(), str(install_dir))
@@ -210,7 +240,7 @@ class InstallerSandboxTests(unittest.TestCase):
             # A partially created clone must not contaminate the archive install.
             archive = base / "fixture.tar.gz"
             with tarfile.open(archive, "w:gz") as out:
-                out.add(fixture, arcname="ember-agent-0.2.1")
+                out.add(fixture, arcname=f"ember-agent-{VERSION}")
             env.update(FAIL_CLONE="1", ARCHIVE=str(archive))
             script = (ROOT / "install.sh").read_text()
             fallback = subprocess.run(["bash"], input=script, env=env, cwd=base,

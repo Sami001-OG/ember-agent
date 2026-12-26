@@ -1,6 +1,6 @@
 # Ember one-command installer (Windows PowerShell).
 #
-#   irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.3.0/install.ps1 | iex
 #
 # Downloads Ember into a per-user folder, creates an isolated virtual
 # environment, installs the package, puts `ember` on your PATH, seeds a
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoUrl    = if ($env:EMBER_REPO_URL)    { $env:EMBER_REPO_URL }    else { "https://github.com/Sami001-OG/ember-agent.git" }
 $DefaultRepo = "https://github.com/Sami001-OG/ember-agent.git"
-$Tag = "v0.2.1"
+$Tag = "v0.3.0"
 $ArchiveUrl = "https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$Tag.zip"
 $InstallDir = if ($env:EMBER_INSTALL_DIR) { $env:EMBER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA)  { Join-Path $env:LOCALAPPDATA "Programs\EmberAgent" }

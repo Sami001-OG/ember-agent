@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ember one-command installer (Linux, macOS, Termux).
 #
-#   curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.3.0/install.sh | bash
 #
 # Downloads Ember into a per-user folder, creates an isolated virtual
 # environment, installs the package, puts `ember` on your PATH, seeds a
@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO_URL="${EMBER_REPO_URL:-https://github.com/Sami001-OG/ember-agent.git}"
 DEFAULT_REPO_URL="https://github.com/Sami001-OG/ember-agent.git"
-TAG=v0.2.1
+TAG=v0.3.0
 ARCHIVE_URL="https://github.com/Sami001-OG/ember-agent/archive/refs/tags/$TAG.tar.gz"
 INSTALL_DIR="${EMBER_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ember-agent}"
 BIN_DIR="${EMBER_BIN_DIR:-$HOME/.local/bin}"

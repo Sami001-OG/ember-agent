@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ember-agent"
-version = "0.2.1"
+version = "0.3.0"
 description = "Ember — same model. fewer tokens. more finished work."
 readme = "README.md"
 license = "MIT"

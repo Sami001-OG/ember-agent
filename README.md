@@ -1,6 +1,6 @@
 # Ember
 
-![Version](https://img.shields.io/badge/version-0.2.1-blue)
+![Version](https://img.shields.io/badge/version-0.3.0-blue)
 [![CI](https://github.com/Sami001-OG/ember-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami001-OG/ember-agent/actions/workflows/ci.yml)
 
 **A coding agent for your terminal.** Explore a repository, review a plan, approve changes and inspect the checks that ran. Keep working in the same session tomorrow, or run a task from a script.
@@ -12,13 +12,13 @@
 **One command** — macOS, Linux or Termux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.3.0/install.sh | bash
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.2.1/install.ps1 | iex
+irm https://raw.githubusercontent.com/Sami001-OG/ember-agent/v0.3.0/install.ps1 | iex
 ```
 
 The installer needs Python 3.11+ (on Termux: `pkg install python`). It fetches the tagged release, falling back to the same tag's archive if Git is unavailable or cloning fails. It creates a per-user virtual environment, adds `ember` to `PATH`, and checks `ember --version`. Open a **new terminal** and continue with [Your first task](#your-first-task).
@@ -46,7 +46,7 @@ py -3 -m venv "$HOME\.venvs\ember"
 
 **Choose one installation source:**
 
-- **Released build:** Download the `.whl` and `SHA256SUMS` from [Releases](https://github.com/Sami001-OG/ember-agent/releases). In the download folder, compare `sha256sum -c SHA256SUMS` (Linux/Termux), `shasum -a 256 -c SHA256SUMS` (macOS) or `Get-FileHash *.whl` (PowerShell) with the published hash. Install with `python -m pip install ./ember_agent-0.2.0-py3-none-any.whl`, substituting the downloaded filename.
+- **Released build:** Download the `.whl` and `SHA256SUMS` from [Releases](https://github.com/Sami001-OG/ember-agent/releases). In the download folder, compare `sha256sum -c SHA256SUMS` (Linux/Termux), `shasum -a 256 -c SHA256SUMS` (macOS) or `Get-FileHash *.whl` (PowerShell) with the published hash. Install with `python -m pip install ./ember_agent-0.3.0-py3-none-any.whl`, substituting the downloaded filename.
 - **Current source:** For everything documented on `main`, including the newest UI and caching controls, use:
 
 ```sh
@@ -182,6 +182,8 @@ When you resume a session, Ember can restore the provider data needed to continu
 - While Ember works, `/steer TEXT` supplies guidance, `/followup TEXT` queues another turn and `/queue` shows pending work. `/busy queue`, `/busy steer` and `/busy interrupt` change what happens when you submit a new prompt. `/btw QUESTION` asks a side question and can use additional inference.
 
 ## Permissions and verification
+
+**Release note:** Security and admin-platform hardening is still in progress; this release does not claim a completed security audit or universal sandbox isolation.
 
 | Mode | Use it for |
 |---|---|
