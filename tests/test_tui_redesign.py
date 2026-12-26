@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,16 +11,33 @@ from unittest import mock
 
 from rich.cells import cell_len
 from rich.color import Color
+from rich.console import Console
 from rich.style import Style
 
 from my_agent.config import Config
+from my_agent.session import Session
 from my_agent.tui import AgentApp
 from my_agent.ui.branding import (
     COMPACT_HERO_WIDTH, FIRE_FRAMES, LANDING_HERO_WIDTH, LANDING_WIDTH, landing_hero,
 )
 from my_agent.ui.palette import CommandPaletteScreen, PickerScreen
 from my_agent.ui.verification import VerificationScreen
-from my_agent.ui.widgets import ActivityGroup, Composer, ThoughtRow, ToolCard, WaitRow
+from my_agent.ui.widgets import (
+    ActivityGroup, Composer, ProgressRow, ThoughtRow, ToolCard, WaitRow,
+)
+
+
+def screen_text(app) -> str:
+    """Actual composed terminal text (what the user sees), not widget .render()."""
+    render = app.screen._compositor.render_update(
+        full=True, screen_stack=app._background_screens, simplify=True)
+    console = Console(
+        width=app.size[0], height=app.size[1], file=io.StringIO(),
+        force_terminal=True, color_system="truecolor", record=True,
+        legacy_windows=False, safe_box=False,
+    )
+    console.print(render)
+    return console.export_text()
 
 
 class RedesignTests(unittest.TestCase):
@@ -595,6 +613,311 @@ class RedesignTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertIn("and then patch", rows[0].full_text)
             self.assertEqual(group.summary.render().plain, "1 thought")
+
+        self.run_app(scenario)
+
+    def test_streamed_reasoning_with_preview_and_final_stays_one_thought(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Inspect the parser")
+            app._begin_work("Thinking")
+            app._on_event("reasoning", {"text": "Inspect the parser "})
+            app._on_event("reasoning", {"text": "carefully."})
+            await pilot.pause(0.1)
+            app._on_event("delta", {
+                "text": "Draft preview answer.",
+                "provisional": True, "answer_preview": True})
+            await pilot.pause(0.1)
+            group = app.query_one(ActivityGroup)
+            answer_row = app.query_one(".answer-row")
+            self.assertGreater(answer_row.region.y, group.region.bottom)
+            self.assertEqual(len(list(app.query(ThoughtRow))), 1)
+
+            final_thought = "Inspect the parser carefully before patching."
+            app._on_event("thought", {"text": final_thought})
+            app._on_event("final", {"text": "Patched the parser."})
+            async with asyncio.timeout(5):
+                while app.query(".stream"):
+                    await pilot.pause()
+            await pilot.pause(0.05)
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0].summary.render().plain, "1 thought")
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].full_text, final_thought)
+            self.assertEqual(
+                [item for item in app._history if item.startswith("(")],
+                [f"({final_thought})"])
+            self.assertEqual(app._history.count("Patched the parser."), 1)
+            groups[0].set_expanded(True)
+            await pilot.pause()
+            rendered = screen_text(app)
+            self.assertEqual(rendered.count(final_thought), 1)
+            self.assertEqual(rendered.count("1 thought"), 1)
+            self.assertEqual(rendered.count("Patched the parser."), 1)
+
+        self.run_app(scenario)
+
+    def test_streamed_reasoning_with_answer_segment_stays_one_thought(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Explain the result")
+            app._begin_work("Thinking")
+            app._on_event("reasoning", {"text": "Think through "})
+            app._on_event("reasoning", {"text": "the details."})
+            await pilot.pause(0.1)
+            app._on_event("answer_segment", {
+                "text": "Partial accepted answer ", "tokens_per_second": 50})
+            await pilot.pause(0.1)
+            final_thought = "Think through the details."
+            app._on_event("thought", {"text": final_thought})
+            await pilot.pause(0.1)
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0].summary.render().plain, "1 thought")
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].full_text, final_thought)
+            self.assertEqual(
+                [item for item in app._history if item.startswith("(")],
+                [f"({final_thought})"])
+            answer_row = app.query_one(".answer-row")
+            self.assertGreater(answer_row.region.y, groups[0].region.bottom)
+
+        self.run_app(scenario)
+
+    def test_preview_progress_thought_then_tool_share_one_new_group(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Fix the parser")
+            app._begin_work("Thinking")
+            app._on_event("delta", {
+                "text": "Checking the parser first.",
+                "provisional": True, "answer_preview": True})
+            await pilot.pause(0.1)
+            app._on_event("progress", {"text": "I'll inspect parser.py."})
+            await pilot.pause(0.05)
+            app._on_event("thought", {"text": "Read parser.py before patching."})
+            app._on_event("tool_start", {
+                "id": "t1", "name": "read_file", "args": {"path": "parser.py"}})
+            app._on_event("tool_result", {
+                "id": "t1", "name": "read_file",
+                "result": '{"total_lines": 42}'})
+            await pilot.pause(0.1)
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0].summary.render().plain,
+                             "1 thought · 1 read")
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].full_text, "Read parser.py before patching.")
+            self.assertEqual(groups[0].query_one(ThoughtRow), rows[0])
+            cards = list(app.query(ToolCard))
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(groups[0].query_one(ToolCard), cards[0])
+            self.assertEqual(len(list(app.query(ProgressRow))), 1)
+            self.assertEqual(app._history.count("✻ I'll inspect parser.py."), 1)
+            self.assertEqual(
+                app._history.count("(Read parser.py before patching.)"), 1)
+            self.assertEqual(
+                sum(1 for item in app._history if item.startswith("● ")), 1)
+            app._busy = False
+
+        self.run_app(scenario)
+
+    def test_non_streaming_thought_baseline_has_one_row_and_history(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Baseline turn")
+            app._on_event("thought", {"text": "Baseline distinct thought."})
+            app._on_event("final", {"text": "Baseline final answer."})
+            async with asyncio.timeout(5):
+                while app.query(".stream"):
+                    await pilot.pause()
+            await pilot.pause(0.05)
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0].summary.render().plain, "1 thought")
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].full_text, "Baseline distinct thought.")
+            self.assertEqual(
+                [item for item in app._history if item.startswith("(")],
+                ["(Baseline distinct thought.)"])
+            self.assertEqual(app._history.count("Baseline final answer."), 1)
+            groups[0].set_expanded(True)
+            await pilot.pause()
+            rendered = screen_text(app)
+            self.assertEqual(rendered.count("Baseline distinct thought."), 1)
+            self.assertEqual(rendered.count("Baseline final answer."), 1)
+
+        self.run_app(scenario)
+
+    def test_hidden_streamed_reasoning_has_no_phantom_thought(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._command("/think hide")
+            await pilot.pause()
+            self.assertFalse(app._show_thinking)
+            app._add_user("Inspect quietly")
+            app._begin_work("Thinking")
+            app._on_event("reasoning", {"text": "Private hidden reasoning."})
+            await pilot.pause(0.1)
+            app._on_event("delta", {
+                "text": "Visible preview answer.",
+                "provisional": True, "answer_preview": True})
+            await pilot.pause(0.1)
+            self.assertEqual(len(list(app.query(ThoughtRow))), 0)
+            app._on_event("thought", {
+                "text": "Private hidden reasoning final."})
+            app._on_event("final", {"text": "Final answer."})
+            async with asyncio.timeout(5):
+                while app.query(".stream"):
+                    await pilot.pause()
+            await pilot.pause(0.05)
+            self.assertEqual(len(list(app.query(ThoughtRow))), 0)
+            self.assertEqual(len(list(app.query(ActivityGroup))), 0)
+            self.assertEqual(
+                [item for item in app._history if item.startswith("(")],
+                ["(Private hidden reasoning final.)"])
+            self.assertEqual(app._history.count("Final answer."), 1)
+            rendered = screen_text(app)
+            self.assertNotIn("Private hidden reasoning", rendered)
+            self.assertNotIn("1 thought", rendered)
+            self.assertIn("Final answer.", rendered)
+
+        self.run_app(scenario)
+
+    def test_preview_after_reasoning_places_answer_below_old_group_and_tool_new_group(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("Inspect the project")
+            app._begin_work("Thinking")
+            app._on_event("reasoning", {"text": "Initial reasoning."})
+            await pilot.pause(0.1)
+            old_group = app.query_one(ActivityGroup)
+            app._on_event("delta", {
+                "text": "Draft answer preview.",
+                "provisional": True, "answer_preview": True})
+            await pilot.pause(0.1)
+            answer_row = app.query_one(".answer-row")
+            self.assertGreater(answer_row.region.y, old_group.region.bottom)
+            self.assertEqual(len(list(app.query(ActivityGroup))), 1)
+            app._on_event("thought", {"text": "Initial reasoning final."})
+            await pilot.pause(0.1)
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].full_text, "Initial reasoning final.")
+            app._on_event("tool_start", {
+                "id": "t1", "name": "read_file", "args": {"path": "tui.py"}})
+            app._on_event("tool_result", {
+                "id": "t1", "name": "read_file",
+                "result": '{"total_lines": 10}'})
+            await pilot.pause(0.1)
+            groups = list(app.query(ActivityGroup))
+            self.assertEqual(len(groups), 2)
+            self.assertIs(groups[0], old_group)
+            self.assertEqual(list(groups[0].query(ToolCard)), [])
+            self.assertEqual(len(list(groups[1].query(ToolCard))), 1)
+            self.assertIs(app._activity, groups[1])
+            self.assertGreaterEqual(groups[1].region.y, old_group.region.bottom)
+            self.assertFalse(app.query(".stream"))
+            app._busy = False
+
+        self.run_app(scenario)
+
+    def test_distinct_thoughts_stay_separate_across_true_boundaries(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("First turn")
+            app._on_event("reasoning", {"text": "First thought."})
+            app._on_event("thought", {"text": "First thought."})
+            await pilot.pause(0.1)
+            app._add_user("Second turn")
+            app._on_event("reasoning", {"text": "Second thought."})
+            app._on_event("thought", {"text": "Second thought."})
+            await pilot.pause(0.1)
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual([row.full_text for row in rows],
+                             ["First thought.", "Second thought."])
+            self.assertEqual(len(list(app.query(ActivityGroup))), 2)
+            self.assertEqual(app._history.count("(First thought.)"), 1)
+            self.assertEqual(app._history.count("(Second thought.)"), 1)
+
+            app._end_activity()
+            app._on_event("reasoning", {"text": "Third thought."})
+            app._on_event("thought", {"text": "Third thought."})
+            await pilot.pause(0.1)
+            app._end_activity()
+            app._on_event("reasoning", {"text": "Fourth thought."})
+            app._on_event("thought", {"text": "Fourth thought."})
+            await pilot.pause(0.1)
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(
+                [row.full_text for row in rows],
+                ["First thought.", "Second thought.",
+                 "Third thought.", "Fourth thought."])
+            self.assertEqual(len(list(app.query(ActivityGroup))), 4)
+            for text in ("First thought.", "Second thought.",
+                         "Third thought.", "Fourth thought."):
+                self.assertEqual(app._history.count(f"({text})"), 1)
+
+        self.run_app(scenario)
+
+    def test_reset_and_resume_without_final_thought_leave_no_phantom(self) -> None:
+        async def scenario(app, pilot):
+            app._set_landing(False)
+            app._add_user("First attempt")
+            app._begin_work("Thinking")
+            app._on_event("reasoning", {"text": "Unfinished reasoning."})
+            app._on_event("delta", {
+                "text": "Draft preview.",
+                "provisional": True, "answer_preview": True})
+            await pilot.pause(0.1)
+            self.assertEqual(len(list(app.query(ThoughtRow))), 1)
+            app._on_event("stream_reset", {})
+            await pilot.pause(0.1)
+            self.assertNotIn("(Unfinished reasoning.)", app._history)
+            app._on_event("reasoning", {"text": "Fresh reasoning."})
+            app._on_event("thought", {"text": "Fresh reasoning final."})
+            await pilot.pause(0.1)
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual(
+                [row.full_text for row in rows],
+                ["Unfinished reasoning.", "Fresh reasoning final."])
+            self.assertEqual(app._history.count("(Fresh reasoning final.)"), 1)
+            self.assertNotIn("(Unfinished reasoning.)", app._history)
+
+            # Switching/resuming a session while a reasoning pointer is active
+            # must not leave the new transcript missing its final thought.
+            app._on_event("reasoning", {"text": "Stale pointer text."})
+            await pilot.pause(0.1)
+            other = Session.new(app.config.session_dir, title="saved")
+            other.append({"role": "user", "content": "Saved prompt",
+                          "ui_turn": "turn-saved"})
+            other.append({"role": "assistant", "content": "Saved answer",
+                          "ui_turn": "turn-saved"})
+            other.record_ui_turn({
+                "id": "turn-saved", "answer": "Saved answer",
+                "outcome": "complete", "verification": "unverified",
+                "show_verdict": False,
+            })
+            other.finish([])
+            app._activate_session(other)
+            await pilot.pause(0.1)
+            self.assertIsNone(app._reasoning_row)
+            self.assertFalse(app._reasoning_streamed)
+            app._on_event("reasoning", {"text": "New session reasoning."})
+            app._on_event("thought", {"text": "New session reasoning final."})
+            await pilot.pause(0.1)
+            rows = list(app.query(ThoughtRow))
+            self.assertEqual([row.full_text for row in rows],
+                             ["New session reasoning final."])
+            self.assertEqual(
+                app._history.count("(New session reasoning final.)"), 1)
+            self.assertNotIn("Stale pointer text.", "\n".join(app._history))
+            app._busy = False
 
         self.run_app(scenario)
 

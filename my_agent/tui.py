@@ -2359,18 +2359,20 @@ class AgentApp(App[None]):
             self._add(self._activity)
         self._activity.add(widget, category)
 
-    def _end_activity(self) -> None:
+    def _end_activity_group(self) -> None:
+        """Close the current activity group without clearing active reasoning.
+
+        Answer previews can begin while the current step's reasoning row is
+        still waiting for its final thought event. The preview must start a
+        new transcript section, but the reasoning pointer still belongs to
+        that thought row so the final event updates it instead of duplicating
+        it. True turn/step boundaries keep using ``_end_activity``.
+        """
         self._activity = None
-        self._reasoning_row = None
-        self._reasoning_text = ""
-        self._reasoning_streamed = False
-        if self._reasoning_timer is not None:
-            try:
-                self._reasoning_timer.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("swallowed exception", exc_info=exc)
-            self._reasoning_timer = None
-            self._reasoning_flush_pending = False
+
+    def _end_activity(self) -> None:
+        self._end_activity_group()
+        self._reset_reasoning()
 
     def _stream_reasoning(self, text: str) -> None:
         """Put provider thinking in the normal, collapsible thought row."""
@@ -2952,7 +2954,10 @@ class AgentApp(App[None]):
     def _start_live(self) -> None:
         if self._live_row is not None:
             return
-        self._end_activity()
+        # A preview starts the answer section below the current activity
+        # group, but it is not a turn/step boundary: keep any active
+        # streamed-reasoning row pointer so its final thought updates in place.
+        self._end_activity_group()
         self._live = LivePreview("", classes="stream", markup=False)
         self._live_row = AnswerBlock(self._live)
         self._add(self._live_row)
@@ -3513,16 +3518,7 @@ class AgentApp(App[None]):
         self._turn_started = time.monotonic()
         # Clear any previous turn's rate before the worker starts Agent.run.
         self.agent.output_tokens_per_second = None
-        self._reasoning_row = None
-        self._reasoning_text = ""
-        self._reasoning_streamed = False
-        if self._reasoning_timer is not None:
-            try:
-                self._reasoning_timer.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("swallowed exception", exc_info=exc)
-            self._reasoning_timer = None
-            self._reasoning_flush_pending = False
+        self._reset_reasoning()
         self._turn_checks.clear()
         self.cancelled.clear()
         self._last_visible = time.monotonic()
@@ -3662,7 +3658,7 @@ class AgentApp(App[None]):
         self._hide_suggestions()
         self._tools.clear()
         self._clear_live(remove_row=False)
-        self._activity = None
+        self._end_activity()
         if self._approval_event is not None:
             self._resolve_permission("d")
         if self._plan:
@@ -5324,6 +5320,7 @@ class AgentApp(App[None]):
     # ------------------------------------------------------------------ #
     def _refresh_transcript(self) -> None:
         """Redraw the visible transcript after history is replaced."""
+        self._end_activity()
         view = self._view()
         view.remove_children()
         view.follow_end()
